@@ -3,19 +3,13 @@
 //! 每条记录一个目录：`image.png` 为贴图当前底图（含旋转、翻转等变换），`state.json` 为可编辑标注、
 //! 位置与显示状态。目录名是关闭时刻的毫秒时间戳，越大越新。
 //! “已关闭”最多保留 [`MAX_ENTRIES`] 条且不超过 [`MAX_BYTES`]；“上次退出”每次退出时整体替换。
-use crate::annotations::Annotation;
+use crate::{annotations::Annotation, history_store::DirStore};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::PathBuf;
 
 pub const MAX_ENTRIES: usize = 20;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
-const IMAGE: &str = "image.png";
-const STATE: &str = "state.json";
 
 /// 重新贴出所需的状态；位置为图片首像素的全局物理坐标与所在屏缩放。
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,15 +39,15 @@ pub struct Entry {
     pub image: PathBuf,
 }
 
-/// 一个历史目录（“已关闭”或“上次退出”）。
+/// 一个历史目录（“已关闭”或“上次退出”），存储格式见 [`crate::history_store`]。
 #[derive(Clone, Debug)]
 pub struct Store {
-    dir: PathBuf,
+    inner: DirStore,
 }
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self { inner: DirStore::new(dir, "贴图历史") }
     }
 
     /// 关闭的贴图：`app_local_data_dir/pins/closed`。
@@ -86,107 +80,48 @@ impl Store {
         if image.width() == 0 || image.height() == 0 {
             return Err("贴图为空。".into());
         }
-        let id = unique_id(state.closed_at);
-        let dir = self.dir.join(&id);
-        // 先写临时目录再改名：中途失败不会留下缺文件的记录。
-        let partial = self.dir.join(format!(".{id}.partial"));
-        let _ = fs::remove_dir_all(&partial);
-        fs::create_dir_all(&partial).map_err(|e| format!("无法创建贴图历史目录：{e}"))?;
-        let result = (|| {
-            image.save(partial.join(IMAGE)).map_err(|e| format!("无法保存贴图历史图片：{e}"))?;
-            let json = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-            fs::write(partial.join(STATE), json).map_err(|e| format!("无法保存贴图历史：{e}"))?;
-            fs::rename(&partial, &dir).map_err(|e| format!("无法保存贴图历史：{e}"))
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&partial);
-        }
-        result.map(|()| id)
+        self.inner.write(state.closed_at, state, |path| {
+            image.save(path).map_err(|e| format!("无法保存贴图历史图片：{e}"))
+        })
     }
 
-    /// 最新的在前；损坏的记录跳过。
+    /// 最新的在前；损坏的记录跳过。只读 `state.json` 与 PNG 头，不解码整张图。
     pub fn list(&self) -> Vec<Entry> {
-        let Ok(read) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut entries: Vec<Entry> = read
-            .flatten()
-            .filter_map(|item| {
-                let id = item.file_name().to_str()?.to_owned();
-                if id.starts_with('.') {
-                    return None;
-                }
-                let state = read_state(&item.path()).ok()?;
-                let image = item.path().join(IMAGE);
+        self.inner
+            .ids()
+            .into_iter()
+            .filter_map(|id| {
+                let state: State = self.inner.read_state(&id).ok()?;
+                let image = self.inner.image_path(&id).ok()?;
                 let (width, height) = image::image_dimensions(&image).ok()?;
                 Some(Entry { id, closed_at: state.closed_at, width, height, image })
             })
-            .collect();
-        entries.sort_by(|a, b| b.id.cmp(&a.id));
-        entries
+            .collect()
     }
 
     /// 读取一条记录；id 只能是本目录下的条目名。
     pub fn load(&self, id: &str) -> Result<(RgbaImage, State), String> {
-        let dir = self.entry_dir(id)?;
-        let state = read_state(&dir)?;
-        let image = super::content::read_image(&dir.join(IMAGE))?;
+        let state = self.inner.read_state(id)?;
+        let image = super::content::read_image(&self.inner.image_path(id)?)?;
         Ok((image, state))
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let dir = self.entry_dir(id)?;
-        fs::remove_dir_all(dir).map_err(|e| format!("无法删除贴图历史：{e}"))
+        self.inner.remove(id)
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        match fs::remove_dir_all(&self.dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("无法清空贴图历史：{error}")),
-        }
+        self.inner.clear()
     }
 
-    fn entry_dir(&self, id: &str) -> Result<PathBuf, String> {
-        if id.is_empty() || id.starts_with('.') || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err("贴图历史条目无效。".into());
-        }
-        Ok(self.dir.join(id))
-    }
-
-    /// 保留最新的 `entries` 条，且总大小不超过 `bytes`（最新一条总是保留）。
     fn trim(&self, entries: usize, bytes: u64) {
-        let mut used = 0;
-        for (index, entry) in self.list().into_iter().enumerate() {
-            used += dir_size(&self.dir.join(&entry.id));
-            if index >= entries || (index > 0 && used > bytes) {
-                let _ = self.remove(&entry.id);
-            }
-        }
+        self.inner.trim(entries, bytes);
     }
-}
-
-fn read_state(dir: &Path) -> Result<State, String> {
-    let bytes = fs::read(dir.join(STATE)).map_err(|e| format!("无法读取贴图历史：{e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("贴图历史已损坏：{e}"))
-}
-
-fn dir_size(dir: &Path) -> u64 {
-    fs::read_dir(dir)
-        .map(|read| read.flatten().filter_map(|item| item.metadata().ok()).map(|m| m.len()).sum())
-        .unwrap_or(0)
-}
-
-/// 毫秒时间戳补零到 16 位（按字符串排序即按时间排序），同一毫秒内再加序号。
-fn unique_id(closed_at: i64) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed) % 10_000;
-    format!("{:016}-{sequence:04}", closed_at.max(0))
 }
 
 /// 当前 Unix 毫秒。
 pub fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::history_store::now_millis()
 }
 
 #[cfg(test)]
