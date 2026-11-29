@@ -2,7 +2,13 @@
 # 应用为 apps/desktop-gpui（主程序 snap-desk-gpui，打包时复制为 snap-desk），业务核心在 crates/snap-core。
 [workspace]
 members = ["crates/snap-core", "apps/desktop-gpui", "tools/release-sign"]
+exclude = ["vendor"]
 resolver = "2"
+
+# GPUI 的 Windows 平台层：无系统标题栏的窗口（截图浮层、贴图、录屏框）整体高出半个边框（100% 缩放下 4 px），
+# 这里换成修正过的副本，改动见 vendor/gpui-pre-windows/SNAP_DESK_PATCH.md。上游修复后删除。
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 # 发布版在依赖之间做链接优化，减少重复代码；沿用 target/release，不创建额外构建目录。
 # 保留速度优化等级和 unwind，避免为缩体积改变截图/录屏性能策略及异常清理行为。

@@ -971,7 +971,13 @@ fn open_overlays(cx: &mut App, session: &Entity<Session>) {
             }
             cx.new(|cx| Overlay::new(shared, index, frame, cx))
         }) {
-            Ok(handle) => handles.push(handle.into()),
+            Ok(handle) => {
+                let rect = (display.x, display.y, display.width, display.height);
+                let _ = handle.update(cx, |_, window, _| {
+                    crate::native::cover_display(window, rect, display.scale)
+                });
+                handles.push(handle.into());
+            }
             Err(error) => log::error!("event=gpui.overlay_failed display={index} message={error}"),
         }
     }

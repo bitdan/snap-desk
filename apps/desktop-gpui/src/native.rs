@@ -202,6 +202,23 @@ pub fn set_click_through(window: &Window, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 让窗口铺满整块显示器（`rect` 为左上角原点的全局物理像素，`scale` 为该屏缩放），含菜单栏区域。
+/// macOS：GPUI 的无标题栏窗口仍带 Titled 样式，显示时被系统挪到菜单栏下方，全屏的截图浮层因此整体
+/// 下移一个菜单栏高度；`setFrame:display:` 不做这项限制，窗口显示后再按显示器边界设一次。其他平台无需处理。
+pub fn cover_display(window: &Window, rect: (i32, i32, u32, u32), scale: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        let ns_window = ns_window(window);
+        if ns_window.is_null() || !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        // SAFETY: 指针来自存活窗口，GPUI 回调在 Cocoa 主线程上运行；缩放已校验为正有限数。
+        unsafe { snap_core::macos::set_ns_window_frame(ns_window, rect, scale) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, rect, scale);
+}
+
 /// 切换置顶。PopUp 窗口创建时即为置顶；取消后变为普通层级，仍不出现在任务栏。
 pub fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
     #[cfg(windows)]
