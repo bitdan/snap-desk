@@ -13,3 +13,5 @@ release-assets/
 *.log
 # 官网下载清单在 Pages 部署时按最新正式版生成（scripts/site-downloads.mjs）。
 docs/_data/downloads.json
+# 应用内更新的渠道索引同样在部署时生成（scripts/update-channels.mjs）。
+docs/updates/

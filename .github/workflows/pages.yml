@@ -2,16 +2,17 @@ name: Pages
 run-name: 官网 · ${{ github.event_name == 'workflow_run' && format('发布 {0} 后更新', github.event.workflow_run.head_branch) || github.event_name }}
 
 # 官网（docs/）由 Actions 构建部署（仓库设置 Pages 来源为 GitHub Actions）。构建前按最新正式版 Release 生成
-# docs/_data/downloads.json（scripts/site-downloads.mjs），终端安装脚本读取的 install/downloads.tsv 因此随发版更新。
+# docs/_data/downloads.json（scripts/site-downloads.mjs），终端安装脚本读取的 install/downloads.tsv 因此随发版更新；
+# 同时按全部应用发布生成 docs/updates/{stable,preview}.json（scripts/update-channels.mjs），应用内检查更新先读它们。
 # - docs 或生成脚本改动推送到 master 时部署；PR 中只构建，检查清单生成与 Jekyll 能通过。
-# - 正式版发布流水线结束后重新部署。workflow_run 总在默认分支上运行：github-pages 环境只允许 master 部署，
+# - 正式版与测试版发布流水线结束后都重新部署（测试版只会改变 preview.json）。workflow_run 总在默认分支上运行：github-pages 环境只允许 master 部署，
 #   由标签触发的发布流水线不能直接部署。流水线失败也照常运行，数据只取已公开的最新正式版。
 on:
   push:
     branches: [master]
-    paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
+    paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/update-channels.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
   pull_request:
-    paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
+    paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/update-channels.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
   workflow_run:
     workflows: [Release]
     types: [completed]
@@ -27,8 +28,6 @@ concurrency:
 jobs:
   build:
     name: Build site
-    # 测试版标签（含连字符）不会改变最新正式版，跳过。
-    if: github.event_name != 'workflow_run' || !contains(github.event.workflow_run.head_branch, '-')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -48,6 +47,14 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
           node scripts/site-downloads.mjs "$RUNNER_TEMP/release.json" docs/_data/downloads.json
 
+      # 只收录已公开、带固定 updater.json 的应用发布；一个都找不到时构建失败，线上保留上一次的索引。
+      - name: Generate update channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp > "$RUNNER_TEMP/releases.json"
+          node scripts/update-channels.mjs "$RUNNER_TEMP/releases.json" docs/updates
+
       - uses: actions/configure-pages@v6
         if: github.event_name != 'pull_request'
 
@@ -63,6 +70,7 @@ jobs:
           rows=$(grep -c "$(printf '\t')https://github.com/bitdan/snap-desk/releases/download/" _site/install/downloads.tsv)
           test "$rows" -eq "$(jq '.assets | length' docs/_data/downloads.json)"
           cat _site/install/downloads.tsv
+          jq -e '.version | type == "string"' _site/updates/stable.json _site/updates/preview.json
 
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'

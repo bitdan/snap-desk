@@ -228,12 +228,7 @@ fn discover(
     include_preview: bool,
 ) -> Result<Option<Package>, String> {
     let network = Network::from_settings(&settings.update_network)?;
-    let Some(found) = updates::latest(
-        &current(),
-        include_preview,
-        Some(&settings.update_network.proxy),
-    )?
-    else {
+    let Some(found) = updates::latest(&current(), include_preview, &network)? else {
         return Ok(None);
     };
     let platform = PLATFORM.ok_or("在线更新仅支持已发布平台的正式构建。")?;
