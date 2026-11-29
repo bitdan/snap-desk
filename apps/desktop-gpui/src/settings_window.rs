@@ -1886,6 +1886,13 @@ impl SettingsView {
                     }),
                 ),
                 row(
+                    t("重启后保留截图历史"),
+                    Some(t("截图浮层里按 , . 回看的整屏画面存在本机；关闭时每次退出都清空")),
+                    self.toggle("history-persist", s.screenshot_history_persist, cx, |s, v| {
+                        s.screenshot_history_persist = v
+                    }),
+                ),
+                row(
                     t("框选完成后"),
                     (s.screenshot_after != "none").then(|| {
                         t("按住 {0} 框选可保留工具栏").replace(

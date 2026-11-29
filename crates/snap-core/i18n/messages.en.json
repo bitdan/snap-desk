@@ -100,6 +100,8 @@
   "显示原文": "Show original",
   "显示译文": "Show translation",
   "沿用上次选区": "Reuse last region",
+  "重启后保留截图历史": "Keep screenshot history after restart",
+  "截图浮层里按 , . 回看的整屏画面存在本机；关闭时每次退出都清空": "Full-screen captures you browse with , and . in the overlay are stored on this device. When off, they're cleared on every exit",
   "保存格式": "Export format",
   "PNG · 无损透明": "PNG · lossless, transparent",
   "JPEG · 白底": "JPEG · white background",

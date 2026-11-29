@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 #[path = "desktop_windows.rs"]
 pub mod windows;
+pub mod history;
 pub mod recent;
 pub mod regions;
 pub mod sizing;
@@ -99,7 +100,7 @@ pub fn compose_shaped(
     Ok(image)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Display {
     pub x: i32,

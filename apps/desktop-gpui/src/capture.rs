@@ -39,7 +39,7 @@ use snap_core::{
 use std::{sync::Arc, time::{Duration, Instant}};
 
 #[path = "capture_history.rs"]
-mod history;
+pub(crate) mod history;
 
 /// 选区边框与吸附框（#60a5fa）。
 const ACCENT: u32 = 0x60a5fa;

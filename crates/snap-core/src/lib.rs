@@ -11,6 +11,7 @@ pub mod desktop_support;
 pub mod diagnostics;
 pub mod drag;
 pub mod export;
+pub mod history_store;
 pub mod i18n;
 #[cfg(target_os = "macos")]
 pub mod macos;

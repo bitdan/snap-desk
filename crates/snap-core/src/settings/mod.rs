@@ -536,6 +536,8 @@ pub struct Settings {
     pub screenshot_snap: bool,
     /// 打开普通截图时预先选中上次成功导出的选区；屏幕布局或分辨率变化时不恢复。
     pub screenshot_reuse_last: bool,
+    /// 截图历史跨重启保留；关闭时每次启动与退出都清空（整屏画面可能含敏感内容，默认关闭）。
+    pub screenshot_history_persist: bool,
     /// 框选完成后的动作：none 显示工具栏，copy / pin / save 直接执行并结束截图。
     pub screenshot_after: String,
     pub export: ExportSettings,
@@ -578,6 +580,8 @@ struct SettingsWire {
     screenshot_snap: bool,
     #[serde(default)]
     screenshot_reuse_last: bool,
+    #[serde(default)]
+    screenshot_history_persist: bool,
     #[serde(default = "no_after_action")]
     screenshot_after: String,
     #[serde(default)]
@@ -617,6 +621,7 @@ impl TryFrom<SettingsWire> for Settings {
             screenshot_cursor: wire.screenshot_cursor,
             screenshot_snap: wire.screenshot_snap,
             screenshot_reuse_last: wire.screenshot_reuse_last,
+            screenshot_history_persist: wire.screenshot_history_persist,
             screenshot_after: wire.screenshot_after,
             export: wire.export,
             recording_export: wire.recording_export,
@@ -654,6 +659,7 @@ impl Default for Settings {
             screenshot_cursor: false,
             screenshot_snap: true,
             screenshot_reuse_last: false,
+            screenshot_history_persist: false,
             screenshot_after: no_after_action(),
             export: ExportSettings::default(),
             recording_export: RecordingExportSettings::default(),

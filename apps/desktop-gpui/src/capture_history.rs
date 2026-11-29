@@ -1,5 +1,5 @@
-//! 截图会话回放：只在内存保留成功截图的压缩底图、选区和标注，
-//! 独立于剪贴板历史。`,` 回到上一张、`.` 前往下一张，越过最新一张时回到本次现场，不重新抓屏。
+//! 截图会话回放：成功截图的整屏底图存在磁盘（[`snap_core::capture::history`]），内存只留选区、标注等元数据，
+//! 独立于剪贴板历史。设置“重启后保留截图历史”关闭时，启动与退出都清空磁盘记录。`,` 回到上一张、`.` 前往下一张，越过最新一张时回到本次现场，不重新抓屏。
 //! F5 刷新（[`refresh`]）则重新抓屏替换现场画面，与回放共用换图逻辑。
 //!
 //! 回放的画面没有吸附候选与窗口来源（历史 HWND 已失效），不执行“截图后动作”，也不再计入历史。
@@ -8,12 +8,10 @@ use gpui_kit::*;
 use image::RgbaImage;
 use snap_core::{
     annotations::{edit::Bounds as ImageBounds, Annotation},
-    capture::{Display, Rect},
+    capture::{history::Store, Display, Rect},
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 
-const MAX_ENTRIES: usize = 20;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
 /// 超过该像素数的截图不加入历史。
 const MAX_PIXELS: u64 = 32_000_000;
 
@@ -31,11 +29,23 @@ struct Frame {
     layout_key: String,
 }
 
+/// 一条磁盘记录的元数据；底图回看时再从磁盘读取。
 struct Snapshot {
+    id: String,
     frame: Frame,
-    png: Arc<Vec<u8>>,
     rect: Rect,
     shapes: Vec<Annotation>,
+}
+
+impl Snapshot {
+    fn from_saved((id, state): (String, snap_core::capture::history::State)) -> Self {
+        Self {
+            id,
+            frame: Frame { origin: state.origin, displays: state.displays, layout_key: state.layout_key },
+            rect: state.rect,
+            shapes: state.shapes,
+        }
+    }
 }
 
 /// 开始回放前的现场；向前越过最新历史时恢复。
@@ -48,29 +58,49 @@ struct Live {
     shapes: Vec<Annotation>,
 }
 
+/// 最旧的在前。
 #[derive(Default)]
 struct History {
-    entries: VecDeque<Snapshot>,
+    entries: Vec<Snapshot>,
     cursor: Option<usize>,
     live: Option<Live>,
 }
 impl Global for History {}
 
-impl History {
-    /// 始终保留较新的条目；容量按压缩字节计，绝不靠条数掩盖大图内存。
-    fn trim(&mut self) {
-        trim(&mut self.entries, |s| s.png.len(), MAX_ENTRIES, MAX_BYTES);
-    }
+/// 启动时调用：保留历史时读入磁盘记录，否则清空上次运行留下的记录。
+pub fn init(cx: &mut App, persist: bool) {
+    let Some(store) = Store::default_location() else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let entries = cx
+            .background_executor()
+            .spawn(async move {
+                if persist {
+                    store.list()
+                } else {
+                    if let Err(error) = store.clear() {
+                        log::warn!("event=gpui.capture_history_clear_failed message={error}");
+                    }
+                    Vec::new()
+                }
+            })
+            .await;
+        cx.update(|cx| {
+            log::info!("event=gpui.capture_history_loaded entries={} persist={persist}", entries.len());
+            cx.default_global::<History>().entries = entries.into_iter().map(Snapshot::from_saved).collect();
+        });
+    })
+    .detach();
 }
 
-fn trim<T>(
-    entries: &mut VecDeque<T>,
-    size: impl Fn(&T) -> usize,
-    max_entries: usize,
-    max_bytes: usize,
-) {
-    while entries.len() > max_entries || entries.iter().map(&size).sum::<usize>() > max_bytes {
-        entries.pop_front();
+/// 退出前调用：不保留历史时清空磁盘记录。
+pub fn shutdown(cx: &App) {
+    if crate::shell::settings(cx).screenshot_history_persist {
+        return;
+    }
+    if let Some(Err(error)) = Store::default_location().map(|store| store.clear()) {
+        log::warn!("event=gpui.capture_history_clear_failed message={error}");
     }
 }
 
@@ -125,28 +155,44 @@ pub fn remember(cx: &mut App, session: &Entity<Session>) {
         layout_key: s.layout_key.clone(),
     };
     let shapes = s.editor.shapes().to_vec();
+    let Some(store) = Store::default_location() else {
+        return;
+    };
     cx.spawn(async move |cx| {
-        let encoded = cx
+        // 编码、写盘与按上限清理都在后台；完成后用磁盘上的列表替换内存元数据。
+        let saved = cx
             .background_executor()
-            .spawn(async move { super::png(&image) })
-            .await;
-        match encoded {
-            Ok(png) if png.len() <= MAX_BYTES => cx.update(|cx| {
-                let history = cx.default_global::<History>();
-                history.entries.push_back(Snapshot {
-                    frame,
-                    png: Arc::new(png),
+            .spawn(async move {
+                let png = super::png(&image)?;
+                if png.len() as u64 > snap_core::capture::history::MAX_BYTES {
+                    return Ok(None);
+                }
+                let state = snap_core::capture::history::State {
+                    origin: frame.origin,
+                    displays: frame.displays,
+                    layout_key: frame.layout_key,
                     rect,
                     shapes,
-                });
-                history.trim();
-                let bytes: usize = history.entries.iter().map(|s| s.png.len()).sum();
+                    saved_at: snap_core::history_store::now_millis(),
+                };
+                store.push(&png, &state)?;
+                Ok::<_, String>(Some((store.list(), store.bytes())))
+            })
+            .await;
+        match saved {
+            Ok(Some((entries, bytes))) => cx.update(|cx| {
+                // 回看中不替换列表，免得游标指向别的记录；本次运行结束前不会出现（回看时不记录）。
+                if position(cx).is_some() {
+                    return;
+                }
+                let history = cx.default_global::<History>();
+                history.entries = entries.into_iter().map(Snapshot::from_saved).collect();
                 log::info!(
                     "event=gpui.capture_history_added entries={} bytes={bytes}",
                     history.entries.len()
                 );
             }),
-            Ok(_) => log::info!("event=gpui.capture_history_skipped reason=too_large"),
+            Ok(None) => log::info!("event=gpui.capture_history_skipped reason=too_large"),
             Err(error) => log::warn!("event=gpui.capture_history_failed message={error}"),
         }
     })
@@ -173,12 +219,16 @@ pub fn replay(cx: &mut App, direction: Direction) {
     }
     match next {
         Some(index) => {
-            let png = history.entries[index].png.clone();
+            let id = history.entries[index].id.clone();
+            let Some(store) = Store::default_location() else {
+                return;
+            };
             session.update(cx, |s, _| s.busy = true);
             cx.spawn(async move |cx| {
                 let decoded = cx
                     .background_executor()
                     .spawn(async move {
+                        let png = store.load_png(&id)?;
                         image::load_from_memory(&png)
                             .map(|image| image.to_rgba8())
                             .map_err(|e| format!("读取截图历史失败：{e}"))
@@ -428,8 +478,7 @@ fn annotate_editor(shapes: Vec<Annotation>) -> crate::annotate::Editor {
 #[cfg(test)]
 mod tests {
     // 不用 `super::*`：gpui 的 glob 导入带有同名 `test` 宏。
-    use super::{destination, trim, Direction};
-    use std::collections::VecDeque;
+    use super::{destination, Direction};
 
     #[test]
     fn previous_and_next_walk_entries_then_return_to_live() {
@@ -440,14 +489,5 @@ mod tests {
         assert_eq!(destination(3, Some(1), Direction::Next), Some(2));
         assert_eq!(destination(3, Some(2), Direction::Next), None);
         assert_eq!(destination(3, None, Direction::Next), None);
-    }
-
-    #[test]
-    fn trim_keeps_newest_within_count_and_bytes() {
-        let mut entries: VecDeque<usize> = (1..=5).collect();
-        trim(&mut entries, |v| *v, 3, usize::MAX);
-        assert_eq!(entries, VecDeque::from([3, 4, 5]));
-        trim(&mut entries, |v| *v, 10, 9);
-        assert_eq!(entries, VecDeque::from([4, 5]));
     }
 }
