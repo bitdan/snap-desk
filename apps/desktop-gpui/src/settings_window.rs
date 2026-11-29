@@ -1014,19 +1014,6 @@ fn shortcut_label(value: &str) -> String {
 // ---- 控件 ----
 
 /// 设置行（`.setting-row`）：左侧标签与一行说明，右侧控件；最小高 44，行间细分隔线（最后一行由卡片裁掉）。
-/// 贴图关闭时间：当天只显示时刻，更早的带“月/日”。
-fn closed_label(millis: i64) -> String {
-    use chrono::{Local, TimeZone};
-    let Some(date) = Local.timestamp_millis_opt(millis).single() else {
-        return String::new();
-    };
-    if date.date_naive() == Local::now().date_naive() {
-        date.format("%H:%M").to_string()
-    } else {
-        date.format("%-m/%-d %H:%M").to_string()
-    }
-}
-
 fn row(label: String, hint: Option<String>, control: impl IntoElement) -> Div {
     div()
         .flex()
@@ -2165,42 +2152,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let a = &s.pin_appearance;
-        let history = cx.try_global::<crate::pins::HistoryList>().map(|list| list.0.clone()).unwrap_or_default();
-        let mut history_rows = vec![row(
-            t("启动时恢复贴图"),
-            Some(t("退出时仍打开的贴图，下次启动时原位贴回")),
-            self.toggle("pin-restore-startup", s.pin_restore_on_startup, cx, |s, v| s.pin_restore_on_startup = v),
-        )];
-        for entry in &history {
-            let (restore_id, remove_id) = (entry.id.clone(), entry.id.clone());
-            history_rows.push(row(
-                format!("{} × {}", entry.width, entry.height),
-                Some(closed_label(entry.closed_at)),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        img(entry.image.clone())
-                            .w(px(72.0))
-                            .h(px(40.0))
-                            .rounded(px(4.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
-                        button(SharedString::from(format!("pin-history-restore-{}", entry.id)), t("贴图"), ButtonKind::Outline, true)
-                            .on_click(move |_, _, cx| crate::pins::restore(cx, restore_id.clone())),
-                    )
-                    .child(
-                        button(SharedString::from(format!("pin-history-remove-{}", entry.id)), t("删除"), ButtonKind::Outline, true)
-                            .on_click(move |_, _, cx| crate::pins::remove_history(cx, &remove_id)),
-                    ),
-            ));
-        }
-        let clear = (!history.is_empty()).then(|| {
-            button("pin-history-clear", t("清空"), ButtonKind::Outline, true)
-                .on_click(|_, _, cx| crate::pins::clear_history(cx))
-        });
+        let has_closed = cx.try_global::<crate::pins::HistoryList>().is_some_and(|list| !list.0.is_empty());
         vec![
             hero(
                 icons::PIN,
@@ -2216,7 +2168,7 @@ impl SettingsView {
                     )
                     .on_click(|_, _, cx| crate::pins::open_file(cx))
                     .into_any_element(),
-                    button("hero-pin-restore", t("恢复关闭的贴图"), ButtonKind::Outline, !history.is_empty())
+                    button("hero-pin-restore", t("恢复关闭的贴图"), ButtonKind::Outline, has_closed)
                         .on_click(|_, _, cx| {
                             crate::pins::restore_last(cx);
                         })
@@ -2254,13 +2206,12 @@ impl SettingsView {
                 ),
             ])
             .into_any_element(),
-            heading(t("贴图历史")).children(clear).into_any_element(),
-            card(history_rows).into_any_element(),
-            note(if history.is_empty() {
-                t("关闭的贴图会出现在这里，最多保留 20 张")
-            } else {
-                t("最多保留最近关闭的 20 张；重新贴出后从列表移除")
-            })
+            heading(t("启动")).into_any_element(),
+            card(vec![row(
+                t("启动时恢复贴图"),
+                Some(t("退出时仍打开的贴图，下次启动时原位贴回")),
+                self.toggle("pin-restore-startup", s.pin_restore_on_startup, cx, |s, v| s.pin_restore_on_startup = v),
+            )])
             .into_any_element(),
         ]
     }
