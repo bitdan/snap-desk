@@ -201,7 +201,7 @@ pub fn create(
             let mut layers = Layers::default();
             layers.update(&editor);
             let pin = cx.new(|cx| {
-                // 关闭（非退出）时存入“已关闭”历史，供“恢复上次关闭的贴图”与贴图历史使用。
+                // 关闭（非退出）时存入“已关闭”历史，供“恢复关闭的贴图”使用。
                 cx.on_release(|pin: &mut Pin, cx| {
                     if !cx.default_global::<Quitting>().0 {
                         remember_closed(pin, cx);
@@ -545,24 +545,6 @@ pub fn restore_last(cx: &mut App) -> bool {
     };
     restore(cx, id);
     true
-}
-
-pub fn remove_history(cx: &mut App, id: &str) {
-    if let Some(store) = core_pins::history::Store::closed() {
-        if let Err(error) = store.remove(id) {
-            log::warn!("event=gpui.pin_history_remove_failed message={error}");
-        }
-    }
-    refresh_history(cx);
-}
-
-pub fn clear_history(cx: &mut App) {
-    if let Some(store) = core_pins::history::Store::closed() {
-        if let Err(error) = store.clear() {
-            log::warn!("event=gpui.pin_history_clear_failed message={error}");
-        }
-    }
-    refresh_history(cx);
 }
 
 /// 剪贴板贴图：图片优先，其次文件路径、文字（排成图片）。解码与排版在后台线程进行。
