@@ -32,7 +32,7 @@ fn x11_window(window: &Window) -> Option<u32> {
 pub fn release_free_memory() {
     #[cfg(target_os = "macos")]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
         }
         // SAFETY: 空 zone 表示所有分配区，goal 为 0 表示尽量释放；系统函数线程安全。
