@@ -100,6 +100,7 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 - 安装包由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 生成（`scripts/package-gpui.mjs`，需先 `cargo install cargo-packager --version 0.11.8 --locked`），产物在 `target/release/packages/`；macOS 的 `.app.tar.gz` 由该脚本压缩 `.app` 得到。Windows 安装包默认装到当前用户目录，不需要管理员权限，也不再检查 WebView2。
 - 更新签名由 `tools/release-sign`（minisign）生成，可信注释写入 `version:<版本>`，客户端据此拒绝版本不符的包；私钥经 `SNAP_DESK_SIGNING_PRIVATE_KEY`（及可选的 `SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD`）传入，CI 中取自 `TAURI_SIGNING_PRIVATE_KEY` Secret，公钥为 `SNAP_DESK_UPDATER_PUBLIC_KEY` Variable，编译时嵌入程序。
 - 发布流水线分三段：校验标签 / 更新说明 / 签名配置 → 三个平台各自测试、打包并上传附件 → 汇总签名、生成 `updater.json` 并公开。任一平台失败都不会创建 Release。
+- 检查更新不依赖 GitHub API 限额（未认证每个 IP 每小时 60 次）：Pages 部署时 `scripts/update-channels.mjs` 按全部已公开的应用发布生成 `updates/stable.json` 与 `updates/preview.json`（测试版渠道取全部版本中最新的一个），发布流水线结束后（正式版与测试版）都会重新部署。客户端（`crates/snap-core/src/updates.rs`）依次读取官网索引、正式版的 `releases/latest/download/updater.json` 及其镜像，全部失败才回退到 API 发布列表。索引只给版本号，清单地址按版本固定拼出，签名照常校验。
 - macOS 使用固定的自签名证书签名（`.github/actions/macos-signing`，证书由 `scripts/macos-signing-cert.sh` 生成一次：公钥 `resources/macos-signing.pem` 随仓库提交，`.p12` 与密码存入 `MACOS_SIGNING_CERTIFICATE` / `MACOS_SIGNING_CERTIFICATE_PASSWORD` secrets），签名身份跨版本不变，“屏幕录制”等系统授权在更新后仍然有效；未经公证，首次打开仍需在系统设置中放行。未配置 secrets 时回退到临时签名（ad-hoc），每次构建签名都会变化，更新后需重新授权。ONNX Runtime 不提供 Intel Mac 预编译库，因此不构建 macOS x64。
 - Linux 在 Ubuntu 22.04 上构建，生成的程序与 AppImage 内置库最高要求 glibc 2.35（发布流水线用 `scripts/ci/check-glibc.sh` 检查），可在 Ubuntu 22.04 及同期以后的发行版运行；截图依赖 X11，Wayland 会话会给出提示。
 
