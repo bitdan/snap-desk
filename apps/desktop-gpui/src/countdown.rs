@@ -86,7 +86,7 @@ pub async fn run(
         let mut view = None;
         let handle = cx.open_window(options, |window, cx| {
             if let Err(error) = crate::native::set_click_through(window, true) {
-                log::warn!("event=gpui.countdown_click_through_failed message={error}");
+                crate::logging::event("gpui.countdown_click_through_failed").message(&error).warn();
             }
             let entity = cx.new(|_| View { remaining: seconds, hint });
             view = Some(entity.clone());
@@ -96,7 +96,7 @@ pub async fn run(
             Ok(handle) => Some((AnyWindowHandle::from(handle), view)),
             Err(error) => {
                 // 提示窗失败不影响延时截图本身。
-                log::warn!("event=gpui.countdown_window_failed message={error}");
+                crate::logging::event("gpui.countdown_window_failed").message(&error).warn();
                 None
             }
         }

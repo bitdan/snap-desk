@@ -232,14 +232,14 @@ fn open_border(cx: &mut App, region: Bounds<Pixels>) -> Option<AnyWindowHandle> 
     );
     match cx.open_window(crate::recording::popup(bounds), |window, cx| {
         if let Err(error) = crate::native::set_click_through(window, true) {
-            log::warn!("event=gpui.scroll_border_click_through_failed message={error}");
+            crate::logging::event("gpui.scroll_border_click_through_failed").message(&error).warn();
         }
         crate::recording::protect(window);
         cx.new(|_| Border)
     }) {
         Ok(handle) => Some(handle.into()),
         Err(error) => {
-            log::warn!("event=gpui.scroll_border_failed message={error}");
+            crate::logging::event("gpui.scroll_border_failed").message(&error).warn();
             None
         }
     }
@@ -272,7 +272,7 @@ fn open_preview(
     match result {
         Ok(handle) => Some(handle.into()),
         Err(error) => {
-            log::warn!("event=gpui.scroll_preview_failed message={error}");
+            crate::logging::event("gpui.scroll_preview_failed").message(&error).warn();
             None
         }
     }
@@ -310,7 +310,7 @@ fn open_controls(
     match result {
         Ok(handle) => Some(handle.into()),
         Err(error) => {
-            log::error!("event=gpui.scroll_controls_failed message={error}");
+            crate::logging::event("gpui.scroll_controls_failed").message(&error).error();
             None
         }
     }
@@ -358,7 +358,7 @@ fn set_visible(cx: &mut App, visible: bool) {
         for handle in handles {
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::native::set_visible_async(window, visible) {
-                    log::warn!("event=gpui.scroll_visibility_failed message={error}");
+                    crate::logging::event("gpui.scroll_visibility_failed").message(&error).warn();
                 }
             });
         }
@@ -868,7 +868,13 @@ impl Host for GpuiHost {
         Ok(())
     }
     fn report_error(&self, message: String) {
-        log::error!("event=gpui.scroll_error message={message}");
+        // 与 core 的 `op=scroll-N` 对应，便于串起同一次长截图。
+        let id = self.state.session.lock().ok().and_then(|s| s.as_ref().map(|s| s.id));
+        crate::logging::event("gpui.scroll_error")
+            .some("sid", id.map(|id| format!("scroll-{id}")))
+            .field("layout", snap_core::diagnostics::environment::layout_summary())
+            .message(&message)
+            .error();
         self.with(|s| s.error = Some(message));
     }
     fn close_session(&self, id: u64) -> Result<(), String> {

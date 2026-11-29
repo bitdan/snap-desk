@@ -207,7 +207,7 @@ pub fn pdf_with_font<W: Write>(
     let pdf_font = if items.iter().any(|item| matches!(item, Snapshot::Text(_))) {
         Some(
             doc.add_external_font(Cursor::new(font_bytes))
-                .map_err(|_| "PDF 字体嵌入失败。")?,
+                .map_err(|e| crate::diagnostics::report::fail_text("core.pdf_font_failed", "PDF 字体嵌入失败。", format!("{e:?}")))?,
         )
     } else {
         None
@@ -251,7 +251,9 @@ pub fn pdf_with_font<W: Write>(
             }
         }
     }
-    let bytes = doc.save_to_bytes().map_err(|_| "PDF 编码失败。")?;
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|e| crate::diagnostics::report::fail_text("core.pdf_encode_failed", "PDF 编码失败。", format!("{e:?}")))?;
     file.write_all(&bytes).map_err(io_error)
 }
 

@@ -3,7 +3,7 @@
 use super::logs;
 use std::{io::Write, path::Path};
 
-pub const README: &str = "Snap Desk local diagnostics\nThis package contains a bounded, allowlisted log snapshot and minimal runtime metadata only.\nNo configuration files, credentials, clipboard database, OCR/translation text, screenshots or recordings are included.\nUnknown/legacy messages and unapproved fields were omitted. Review before sharing; no automatic upload occurs.\nThe error count and date range refer only to this bounded snapshot, not the complete history.\n";
+pub const README: &str = "Snap Desk local diagnostics\nThis package contains a bounded, allowlisted log snapshot and runtime metadata (versions, OS, display layout and scale, permissions) only.\nNo configuration files, credentials, clipboard database, OCR/translation text, screenshots or recordings are included.\nUnknown/legacy messages, paths, names and unapproved fields were omitted; error descriptions were redacted (home folder, URL queries, tokens, file names). Review before sharing; no automatic upload occurs.\nThe error count and date range refer only to this bounded snapshot, not the complete history.\n";
 
 /// 诊断包文件名（含本地时间）。
 pub fn filename() -> String {

@@ -1385,7 +1385,7 @@ pub fn open(cx: &mut App, text: Option<String>) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             log::info!("event=gpui.translation_window_opened");
         }
-        Err(error) => log::error!("event=gpui.translation_window_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.translation_window_failed").message(&error).error(),
     }
 }
 

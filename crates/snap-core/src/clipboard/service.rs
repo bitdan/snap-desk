@@ -258,7 +258,7 @@ impl Service {
                     }
                 }
             })
-            .map_err(|_| "无法启动历史存储线程。")?;
+            .map_err(|e| crate::diagnostics::report::fail("core.clipboard_thread_failed", "无法启动历史存储线程。", e))?;
         *running = Some(Running {
             watcher: Some(watcher),
             stop,
@@ -490,11 +490,13 @@ impl Service {
             let _guard = d.operation.lock().map_err(|_| "历史存储忙碌。")?;
             let item = d.repo.get(id)?;
             let path = d.blobs.path(&item.thumb.ok_or("此条目不是图片。")?)?;
-            std::fs::File::open(path).map_err(|_| "缩略图不可用。")?
+            std::fs::File::open(path).map_err(|e| crate::diagnostics::report::fail("core.clipboard_thumbnail_failed", "缩略图不可用。", e))?
         };
         let limit = 256 * 1024;
         let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "缩略图读取失败。")?;
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| crate::diagnostics::report::fail("core.clipboard_thumbnail_failed", "缩略图读取失败。", e))?;
         if bytes.len() as u64 > limit {
             return Err("缩略图大小异常。".into());
         }

@@ -340,7 +340,7 @@ pub fn hide_pins(cx: &mut App, except: Option<AnyWindowHandle>) -> Vec<AnyWindow
                 pin.update(cx, |pin, _| pin.hidden = true);
                 hidden.push(handle);
             }
-            Ok(Err(error)) => log::warn!("event=gpui.pin_hide_failed message={error}"),
+            Ok(Err(error)) => crate::logging::event("gpui.pin_hide_failed").message(&error).warn(),
             Err(_) => {}
         }
     }
@@ -361,7 +361,7 @@ pub fn show_pins(cx: &mut App, hidden: Vec<AnyWindowHandle>) {
             let _ = toolbar.update(cx, |_, window, _| crate::native::set_visible(window, true));
         }
         if let Ok(Err(error)) = result {
-            log::warn!("event=gpui.pin_show_failed message={error}");
+            crate::logging::event("gpui.pin_show_failed").message(&error).warn();
         }
         pin.update(cx, |pin, _| pin.hidden = false);
     }
@@ -448,7 +448,7 @@ pub fn init(cx: &mut App, restore_session: bool) {
             let count = records.len();
             for (image, state) in records {
                 if let Err(error) = create(cx, image, state.annotations.clone(), Placement::Restored(state.clone()), state.drag_text) {
-                    log::warn!("event=gpui.pin_session_restore_failed message={error}");
+                    crate::logging::event("gpui.pin_session_restore_failed").message(&error).warn();
                 }
             }
             if count > 0 {
@@ -475,7 +475,7 @@ fn remember_closed(pin: &Pin, cx: &mut App) {
         let result = cx.background_executor().spawn(async move { store.push(&image, &state) }).await;
         cx.update(|cx| match result {
             Ok(_) => refresh_history(cx),
-            Err(error) => log::warn!("event=gpui.pin_history_save_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.pin_history_save_failed").message(&error).warn(),
         });
     })
     .detach();
@@ -503,7 +503,7 @@ pub fn save_session(cx: &mut App) {
     let refs: Vec<_> = records.iter().map(|(image, state)| (image.as_ref(), state)).collect();
     match session.replace(&refs) {
         Ok(()) => log::info!("event=gpui.pins_session_saved count={}", refs.len()),
-        Err(error) => log::warn!("event=gpui.pins_session_save_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.pins_session_save_failed").message(&error).warn(),
     }
 }
 
@@ -529,7 +529,7 @@ pub fn restore(cx: &mut App, id: String) {
             });
             match result {
                 Ok(()) => log::info!("event=gpui.pin_created source=history"),
-                Err(error) => log::error!("event=gpui.pin_failed source=history message={error}"),
+                Err(error) => crate::logging::event("gpui.pin_failed").field("source", "history").message(&error).error(),
             }
             refresh_history(cx);
         });
@@ -580,7 +580,7 @@ pub fn from_clipboard(cx: &mut App) {
             Ok(Some(html)) => Some(Source::Html(html, plain.clone())),
             Ok(None) => None,
             Err(error) => {
-                log::warn!("event=gpui.pin_clipboard_html_unreadable message={error}");
+                crate::logging::event("gpui.pin_clipboard_html_unreadable").message(&error).warn();
                 None
             }
         })
@@ -611,7 +611,7 @@ pub fn from_clipboard(cx: &mut App) {
             .await;
         cx.update(|cx| match image.and_then(|(image, drag)| create(cx, image, Vec::new(), Placement::Centered, drag)) {
             Ok(()) => log::info!("event=gpui.pin_created source=clipboard"),
-            Err(error) => log::error!("event=gpui.pin_failed source=clipboard message={error}"),
+            Err(error) => crate::logging::event("gpui.pin_failed").field("source", "clipboard").message(&error).error(),
         });
     })
     .detach();
@@ -640,7 +640,7 @@ pub fn open_file(cx: &mut App) {
             .await;
         cx.update(|cx| match image.and_then(|image| create(cx, image, Vec::new(), Placement::Centered, None)) {
             Ok(()) => log::info!("event=gpui.pin_created source=file"),
-            Err(error) => log::error!("event=gpui.pin_failed source=file message={error}"),
+            Err(error) => crate::logging::event("gpui.pin_failed").field("source", "file").message(&error).error(),
         });
     })
     .detach();
@@ -1098,7 +1098,7 @@ impl Pin {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                 self.menu = Some(handle);
             }
-            Err(error) => log::warn!("event=gpui.pin_menu_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.pin_menu_failed").message(&error).warn(),
         }
         cx.notify();
     }
@@ -1106,7 +1106,7 @@ impl Pin {
     fn set_click_through(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         match crate::native::set_click_through(window, enabled) {
             Ok(()) => self.click_through = enabled,
-            Err(error) => log::warn!("event=gpui.pin_click_through_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.pin_click_through_failed").message(&error).warn(),
         }
         cx.notify();
     }
@@ -1122,7 +1122,7 @@ impl Pin {
             Item::Save => self.save(window, cx),
             Item::Topmost => match crate::native::set_topmost(window, !self.topmost) {
                 Ok(()) => self.topmost = !self.topmost,
-                Err(error) => log::warn!("event=gpui.pin_topmost_failed message={error}"),
+                Err(error) => crate::logging::event("gpui.pin_topmost_failed").message(&error).warn(),
             },
             Item::Lock => {
                 self.locked = !self.locked;
@@ -1178,7 +1178,7 @@ impl Pin {
             match result {
                 Ok(()) => log::info!("event=gpui.pin_drag_finished"),
                 Err(error) => {
-                    log::warn!("event=gpui.pin_drag_failed message={error}");
+                    crate::logging::event("gpui.pin_drag_failed").message(&error).warn();
                     let _ = this.update(cx, |pin, cx| pin.flash(error, cx));
                 }
             }
@@ -1196,7 +1196,7 @@ impl Pin {
             let composed = cx.background_executor().spawn(async move { composed(&image, &shapes) }).await;
             cx.update(|cx| match composed {
                 Ok(image) => crate::recognition::open(cx, image, mode),
-                Err(error) => log::error!("event=gpui.pin_recognize_failed message={error}"),
+                Err(error) => crate::logging::event("gpui.pin_recognize_failed").message(&error).error(),
             });
         })
         .detach();
@@ -1222,7 +1222,7 @@ impl Pin {
                         let message = pin.text("已复制");
                         pin.flash(message, cx);
                     }
-                    Err(error) => log::error!("event=gpui.pin_copy_failed message={error}"),
+                    Err(error) => crate::logging::event("gpui.pin_copy_failed").message(&error).error(),
                 }
             });
         })
@@ -1247,7 +1247,7 @@ impl Pin {
         ) {
             Ok(name) => name,
             Err(error) => {
-                log::error!("event=gpui.pin_save_failed message={error}");
+                crate::logging::event("gpui.pin_save_failed").message(&error).error();
                 return;
             }
         };
@@ -1294,7 +1294,7 @@ impl Pin {
                         let message = pin.text("图片已保存");
                         pin.flash(message, cx);
                     }
-                    Err(error) => log::error!("event=gpui.pin_save_failed message={error}"),
+                    Err(error) => crate::logging::event("gpui.pin_save_failed").message(&error).error(),
                 }
             });
         })
@@ -1328,7 +1328,7 @@ impl Pin {
             match core_pins::transform_annotations(self.editor.shapes(), self.image.width(), self.image.height(), action) {
                 Ok(shapes) => shapes,
                 Err(error) => {
-                    log::warn!("event=gpui.pin_transform_rejected message={error}");
+                    crate::logging::event("gpui.pin_transform_rejected").message(&error).warn();
                     return;
                 }
             }
@@ -1538,7 +1538,7 @@ impl Pin {
             match cx.open_window(options, |window, cx| cx.new(|cx| PinToolbar::new(view, window, cx))) {
                 Ok(handle) => pin.update(cx, |pin, _| pin.toolbar_window = Some(handle.into())),
                 Err(error) => {
-                    log::warn!("event=gpui.pin_toolbar_failed message={error}");
+                    crate::logging::event("gpui.pin_toolbar_failed").message(&error).warn();
                     pin.update(cx, |pin, cx| {
                         pin.toolbar = false;
                         cx.notify();
@@ -1959,7 +1959,7 @@ impl Pin {
                 TextLayer::new(&result, width, height).map_err(|reason| self.text(reason.message()))
             }
             Err(error) => {
-                log::warn!("event=gpui.pin_text_recognize_failed message={error}");
+                crate::logging::event("gpui.pin_text_recognize_failed").message(&error).warn();
                 Err(snap_core::i18n::for_language(&self.language, &error).to_owned())
             }
         };

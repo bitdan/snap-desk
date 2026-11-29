@@ -42,7 +42,7 @@ pub fn init(cx: &mut App) {
         .ok_or_else(|| "应用数据目录不可用。".to_string())
         .and_then(Preferences::load);
     if let Err(error) = &prefs {
-        log::warn!("event=gpui.shelf_preferences_failed message={error}");
+        crate::logging::event("gpui.shelf_preferences_failed").message(&error).warn();
     }
     cx.set_global(ShelfState {
         prefs,
@@ -222,7 +222,7 @@ fn show(cx: &mut App, grace_ms: u64) {
     let (snapshot, service) = match snapshot(cx) {
         Ok(value) => value,
         Err(error) => {
-            log::warn!("event=gpui.shelf_show_failed message={error}");
+            crate::logging::event("gpui.shelf_show_failed").message(&error).warn();
             return;
         }
     };
@@ -298,7 +298,7 @@ fn show(cx: &mut App, grace_ms: u64) {
             cx.global_mut::<ShelfState>().window = Some(handle);
             log::info!("event=gpui.shelf_shown");
         }
-        Err(error) => log::error!("event=gpui.shelf_open_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.shelf_open_failed").message(&error).error(),
     }
 }
 

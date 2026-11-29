@@ -319,7 +319,7 @@ pub fn check(cx: &mut App, background: bool, done: impl FnOnce(bool) + 'static) 
                     });
                 }
                 Err(error) => {
-                    log::warn!("event=gpui.update_check_failed message={error}");
+                    crate::logging::event("gpui.update_check_failed").message(&error).warn();
                     if !quiet {
                         with_session(cx, |s| {
                             s.phase = Phase::Error;
@@ -409,7 +409,7 @@ pub fn download(cx: &mut App) {
                     s.phase = Phase::Ready;
                 }
                 Err(error) => {
-                    log::warn!("event=gpui.update_download_failed message={error}");
+                    crate::logging::event("gpui.update_download_failed").message(&error).warn();
                     s.phase = Phase::Error;
                     s.error = Some(error);
                 }
@@ -468,7 +468,7 @@ pub fn install(cx: &mut App) {
             }
         }
         Err(error) => {
-            log::warn!("event=gpui.update_install_failed message={error}");
+            crate::logging::event("gpui.update_install_failed").message(&error).warn();
             // 安装失败保留已验证的包，允许用户结束当前任务后重试。
             with_session(cx, |s| {
                 s.phase = Phase::Ready;

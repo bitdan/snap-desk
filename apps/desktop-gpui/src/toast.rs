@@ -49,7 +49,7 @@ impl Render for Toast {
             )
             .on_click(cx.listener(|toast, _: &ClickEvent, window, _| {
                 if let Err(error) = snap_core::platform::reveal_path(&toast.path) {
-                    log::warn!("event=gpui.toast_reveal_failed message={error}");
+                    crate::logging::event("gpui.toast_reveal_failed").message(&error).warn();
                 }
                 window.remove_window();
             }))
@@ -85,14 +85,14 @@ pub fn saved(cx: &mut App, path: PathBuf) {
     };
     let opened = cx.open_window(options, |window, cx| {
         if let Err(error) = crate::native::set_topmost(window, true) {
-            log::warn!("event=gpui.toast_topmost_failed message={error}");
+            crate::logging::event("gpui.toast_topmost_failed").message(&error).warn();
         }
         cx.new(|_| Toast { title, name, path })
     });
     let handle: AnyWindowHandle = match opened {
         Ok(handle) => handle.into(),
         Err(error) => {
-            log::warn!("event=gpui.toast_failed message={error}");
+            crate::logging::event("gpui.toast_failed").message(&error).warn();
             return;
         }
     };

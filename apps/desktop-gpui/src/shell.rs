@@ -84,7 +84,7 @@ pub fn start(
         settings.appearance.language = language.clone();
     }
     if let Some(warning) = warning {
-        log::warn!("event=gpui.settings_warning message={warning}");
+        crate::logging::event("gpui.settings_warning").message(&warning).warn();
     }
     log::info!(
         "event=gpui.settings_loaded path={} shortcuts_enabled={}",
@@ -147,7 +147,7 @@ pub fn start(
         });
         match saved {
             Ok(_) => log::info!("event=gpui.first_launch version={ONBOARDING_VERSION}"),
-            Err(error) => log::warn!("event=gpui.first_launch_save_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.first_launch_save_failed").message(&error).warn(),
         }
         crate::settings_window::open(cx);
     }
@@ -174,8 +174,8 @@ impl Shell {
                 "event=gpui.shortcuts_registered count={}",
                 self.registered.len()
             ),
-            Ok(Some(warning)) => log::warn!("event=gpui.shortcuts_unavailable message={warning}"),
-            Err(error) => log::error!("event=gpui.shortcuts_failed message={error}"),
+            Ok(Some(warning)) => crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn(),
+            Err(error) => crate::logging::event("gpui.shortcuts_failed").message(&error).error(),
         }
     }
 
@@ -205,7 +205,7 @@ impl Shell {
         } else {
             let warning = self.apply(&old, &next, |value| settings::persist(path, value))?;
             if let Some(warning) = warning {
-                log::warn!("event=gpui.shortcuts_unavailable message={warning}");
+                crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn();
             }
         }
         self.bindings = bindings(&next);
@@ -229,7 +229,7 @@ impl Shell {
         match result {
             Ok(warning) => {
                 if let Some(warning) = warning {
-                    log::warn!("event=gpui.shortcuts_unavailable message={warning}");
+                    crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn();
                 }
                 self.settings = next;
                 log::info!(
@@ -238,7 +238,7 @@ impl Shell {
                     self.registered.len()
                 );
             }
-            Err(error) => log::error!("event=gpui.shortcuts_toggle_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.shortcuts_toggle_failed").message(&error).error(),
         }
         // 原生勾选菜单点击时已自行切换外观；以实际生效的设置为准纠正。
         self.tray.set_checked(self.settings.shortcuts_enabled);
@@ -353,7 +353,7 @@ pub fn update_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) -> Resu
             cx.background_executor()
                 .spawn(async move {
                     if let Err(error) = service.configure(clipboard) {
-                        log::warn!("event=gpui.clipboard_configure_failed message={error}");
+                        crate::logging::event("gpui.clipboard_configure_failed").message(&error).warn();
                         service.report(error);
                     }
                 })
@@ -367,7 +367,7 @@ fn save(cx: &mut App, change: impl FnOnce(&mut Settings)) -> Result<Settings, St
     let path = cx.global::<Shell>().path.clone().ok_or("无法定位设置目录。")?;
     let (mut fresh, warning) = settings::load(&path);
     if let Some(warning) = warning {
-        log::warn!("event=gpui.settings_warning message={warning}");
+        crate::logging::event("gpui.settings_warning").message(&warning).warn();
     }
     change(&mut fresh);
     fresh.validate()?;
@@ -420,7 +420,7 @@ pub fn import_backup(cx: &mut App, mut backup: snap_core::settings::backup::Back
         match warning {
             Ok(warning) => {
                 if let Some(warning) = warning {
-                    log::warn!("event=gpui.shortcuts_unavailable message={warning}");
+                    crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn();
                 }
                 shell.bindings = bindings(&next);
                 shell.settings = next.clone();
@@ -490,7 +490,7 @@ pub fn suspend_shortcuts(cx: &mut App, suspend: bool) {
         if suspend {
             for key in &shell.registered {
                 if let Err(error) = shell.hotkeys.unregister(*key) {
-                    log::warn!("event=gpui.shortcut_suspend_failed message={error}");
+                    crate::logging::event("gpui.shortcut_suspend_failed").message(&error).warn();
                 }
             }
             log::info!("event=gpui.shortcuts_suspended count={}", shell.registered.len());
@@ -499,7 +499,7 @@ pub fn suspend_shortcuts(cx: &mut App, suspend: bool) {
             for key in keys {
                 match shell.hotkeys.register(key) {
                     Ok(()) => shell.registered.push(key),
-                    Err(error) => log::warn!("event=gpui.shortcut_resume_failed message={error}"),
+                    Err(error) => crate::logging::event("gpui.shortcut_resume_failed").message(&error).warn(),
                 }
             }
             log::info!("event=gpui.shortcuts_resumed count={}", shell.registered.len());
@@ -776,10 +776,10 @@ pub fn restart(cx: &mut App) {
                     .arg(format!("{RELAUNCH_ARG}{}", std::process::id()))
                     .spawn()
                 {
-                    log::error!("event=gpui.restart_failed message={error}");
+                    crate::logging::event("gpui.restart_failed").message(&error).error();
                 }
             }
-            Err(error) => log::error!("event=gpui.restart_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.restart_failed").message(&error).error(),
         }
         finish(cx);
     });

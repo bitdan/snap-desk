@@ -1292,7 +1292,7 @@ fn draw(shapes: &[Annotation], rect: (i64, i64, u32, u32)) -> Option<RgbaImage> 
     match annotations::render(&mut image, shapes, origin) {
         Ok(()) => Some(image),
         Err(error) => {
-            log::warn!("event=gpui.annotation_preview_failed message={error}");
+            crate::logging::event("gpui.annotation_preview_failed").message(&error).warn();
             None
         }
     }

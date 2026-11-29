@@ -165,7 +165,7 @@ pub fn open(cx: &mut App, image: RgbaImage, mode: Mode) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             log::info!("event=gpui.recognition_opened mode={mode:?}");
         }
-        Err(error) => log::error!("event=gpui.recognition_open_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.recognition_open_failed").message(&error).error(),
     }
 }
 
@@ -408,7 +408,7 @@ impl Panel {
                         }
                     }
                     Err(error) => {
-                        log::warn!("event=gpui.ocr_failed message={error}");
+                        crate::logging::event("gpui.ocr_failed").message(&error).warn();
                         panel.error = Some(error);
                     }
                 }

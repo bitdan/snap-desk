@@ -23,6 +23,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # 校验用户导出字体能否用于文字贴图；版本与 core 一致。
 ab_glyph = "=0.2.32"
 log = "0.4"
+# panic 时逐帧取指令地址，记为“程序名+偏移”（剥离符号的 release 构建也能离线还原）；版本与依赖树中已有的一致。
+backtrace = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 # 剪贴板分类顺序等小偏好的读写。
