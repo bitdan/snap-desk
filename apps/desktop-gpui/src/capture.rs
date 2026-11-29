@@ -1070,6 +1070,17 @@ fn finish(cx: &mut App) {
     crate::shelf::resume(cx);
     // 录屏中截图结束：重新显示录屏红框与控制条。
     crate::recording::set_overlays_visible(cx, true);
+    // 等浮层窗口销毁、截图历史压缩完成后再归还空闲堆页；期间又开了新截图就跳过。
+    if cfg!(target_os = "macos") {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let idle = cx.update(|cx| current(cx).is_none());
+            if idle {
+                cx.background_executor().spawn(async { crate::native::release_free_memory() }).await;
+            }
+        })
+        .detach();
+    }
 }
 
 /// 选择光标所在的整个屏幕（Ctrl/⌘+A 或工具栏）；已有标注时选区固定。
