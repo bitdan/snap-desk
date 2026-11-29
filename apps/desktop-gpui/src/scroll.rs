@@ -113,7 +113,7 @@ pub fn start(cx: &mut App, request: Request) -> Result<(), String> {
         .ok_or("请选择单个显示器内的区域；跨屏录制与滚动截图暂不支持。")?;
     let screen = core::screen_at(display.x, display.y)?;
     // 冻结后显示器分辨率改变时，选区与首帧已不对应。
-    if (screen.width, screen.height) != (display.width, display.height) {
+    if screen.pixels() != (display.width, display.height) {
         return Err("显示器布局、尺寸或 DPI 发生变化，请重新截图。".into());
     }
     let seed = image::imageops::crop_imm(

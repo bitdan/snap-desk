@@ -129,10 +129,17 @@ pub fn font_bytes(preferred: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
         let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
         vec![std::path::PathBuf::from(windows).join("Fonts/msyh.ttc")]
     };
+    // 新版 macOS 的苹方随系统资源按需下载，不在 /System/Library/Fonts；依次回退到系统自带的中文字体。
     #[cfg(target_os = "macos")]
-    let paths = vec![std::path::PathBuf::from(
+    let paths = [
         "/System/Library/Fonts/PingFang.ttc",
-    )];
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ]
+    .map(std::path::PathBuf::from);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let paths = vec![
         std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),

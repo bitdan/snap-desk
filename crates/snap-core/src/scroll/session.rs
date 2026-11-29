@@ -39,6 +39,26 @@ pub struct Screen {
     pub layout: Vec<(i32, i32, u32, u32, u64)>,
 }
 
+impl Screen {
+    /// 截屏位图的像素尺寸。Windows 与 Linux 的显示器尺寸就是像素；macOS 报告的是点，
+    /// Retina 屏需乘以缩放（像素宽 ÷ 点宽），否则 2× 屏上永远与截图尺寸不符。
+    pub fn pixels(&self) -> (u32, u32) {
+        if cfg!(target_os = "macos") {
+            pixels_of(self.width, self.height, f64::from_bits(self.scale))
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+fn pixels_of(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return (width, height);
+    }
+    let scaled = |v: u32| (f64::from(v) * scale).round() as u32;
+    (scaled(width), scaled(height))
+}
+
 /// 空洞默认白底；透明选项仅影响导出，预览始终保留透明覆盖信息。
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -228,7 +248,7 @@ pub fn new_session(
     archive_root: Option<&Path>,
     background: ExportBackground,
 ) -> Result<ScrollSession, String> {
-    let source_size = (screen.width, screen.height);
+    let source_size = screen.pixels();
     // 先校验选区容量，非法选区不创建持久化目录。
     let stitch = Stitch::with_mode(seed, ScrollMode::Auto)?;
     let mut archive = archive_root.and_then(|root| match Archive::new(root) {
@@ -804,6 +824,15 @@ pub fn launch(host: Arc<dyn Host>, id: u64, first_delay: u64) -> Result<(), Stri
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn retina_points_convert_to_capture_pixels() {
+        assert_eq!(super::pixels_of(1470, 956, 2.0), (2940, 1912));
+        let scale = f64::from(2880.0f32 / 1440.0);
+        assert_eq!(super::pixels_of(1440, 900, scale), (2880, 1800));
+        assert_eq!(super::pixels_of(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(super::pixels_of(1920, 1080, f64::NAN), (1920, 1080));
+    }
 
     fn session(id: u64) -> ScrollSession {
         ScrollSession {
