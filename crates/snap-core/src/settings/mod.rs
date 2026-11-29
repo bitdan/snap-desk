@@ -536,8 +536,10 @@ pub struct Settings {
     pub screenshot_snap: bool,
     /// 打开普通截图时预先选中上次成功导出的选区；屏幕布局或分辨率变化时不恢复。
     pub screenshot_reuse_last: bool,
-    /// 截图历史跨重启保留；关闭时每次启动与退出都清空（整屏画面可能含敏感内容，默认关闭）。
+    /// 截图历史跨重启保留；关闭时每次启动与退出都清空。
     pub screenshot_history_persist: bool,
+    /// 截图历史最多保留的张数（[`SCREENSHOT_HISTORY_LIMITS`]）。
+    pub screenshot_history_limit: u32,
     /// 框选完成后的动作：none 显示工具栏，copy / pin / save 直接执行并结束截图。
     pub screenshot_after: String,
     pub export: ExportSettings,
@@ -580,8 +582,10 @@ struct SettingsWire {
     screenshot_snap: bool,
     #[serde(default)]
     screenshot_reuse_last: bool,
-    #[serde(default)]
+    #[serde(default = "enabled_by_default")]
     screenshot_history_persist: bool,
+    #[serde(default = "default_screenshot_history_limit")]
+    screenshot_history_limit: u32,
     #[serde(default = "no_after_action")]
     screenshot_after: String,
     #[serde(default)]
@@ -622,6 +626,7 @@ impl TryFrom<SettingsWire> for Settings {
             screenshot_snap: wire.screenshot_snap,
             screenshot_reuse_last: wire.screenshot_reuse_last,
             screenshot_history_persist: wire.screenshot_history_persist,
+            screenshot_history_limit: wire.screenshot_history_limit,
             screenshot_after: wire.screenshot_after,
             export: wire.export,
             recording_export: wire.recording_export,
@@ -638,6 +643,11 @@ impl TryFrom<SettingsWire> for Settings {
 }
 fn enabled_by_default() -> bool {
     true
+}
+/// 截图历史可设置的张数范围。
+pub const SCREENSHOT_HISTORY_LIMITS: std::ops::RangeInclusive<u32> = 1..=100;
+fn default_screenshot_history_limit() -> u32 {
+    20
 }
 /// 可选的后台检查更新间隔；最短 30 分钟，每次只请求一次发布列表，远低于 GitHub 匿名接口每小时 60 次的限额。
 pub const UPDATE_CHECK_MINUTES: [u32; 4] = [30, 60, 360, 1440];
@@ -659,7 +669,8 @@ impl Default for Settings {
             screenshot_cursor: false,
             screenshot_snap: true,
             screenshot_reuse_last: false,
-            screenshot_history_persist: false,
+            screenshot_history_persist: true,
+            screenshot_history_limit: default_screenshot_history_limit(),
             screenshot_after: no_after_action(),
             export: ExportSettings::default(),
             recording_export: RecordingExportSettings::default(),
@@ -699,6 +710,9 @@ pub fn parse_shortcut(value: &str) -> Result<Option<Shortcut>, String> {
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         crate::recognition::services::validate(self)?;
+        if !SCREENSHOT_HISTORY_LIMITS.contains(&self.screenshot_history_limit) {
+            return Err("截图历史张数必须为 1～100。".into());
+        }
         self.ai.validate()?;
         self.ocr.validate()?;
         self.export.validate()?;

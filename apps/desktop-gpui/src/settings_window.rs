@@ -293,16 +293,18 @@ enum Number {
     Timeout,
     JpegQuality,
     PinRadius,
+    CaptureHistory,
 }
 
 impl Number {
-    const ALL: [Number; 6] = [
+    const ALL: [Number; 7] = [
         Number::ClipItems,
         Number::ClipStorage,
         Number::ClipDays,
         Number::Timeout,
         Number::JpegQuality,
         Number::PinRadius,
+        Number::CaptureHistory,
     ];
     fn range(self) -> (u32, u32) {
         match self {
@@ -312,6 +314,10 @@ impl Number {
             Number::Timeout => (5, 120),
             Number::JpegQuality => (1, 100),
             Number::PinRadius => (0, 24),
+            Number::CaptureHistory => (
+                *snap_core::settings::SCREENSHOT_HISTORY_LIMITS.start(),
+                *snap_core::settings::SCREENSHOT_HISTORY_LIMITS.end(),
+            ),
         }
     }
     fn suffix(self) -> &'static str {
@@ -320,6 +326,7 @@ impl Number {
             Number::ClipDays => "天",
             Number::Timeout => "秒",
             Number::PinRadius => "px",
+            Number::CaptureHistory => "张",
             _ => "",
         }
     }
@@ -331,6 +338,7 @@ impl Number {
             Number::Timeout => s.ai.timeout_seconds as u32,
             Number::JpegQuality => u32::from(s.export.jpeg_quality),
             Number::PinRadius => u32::from(s.pin_appearance.corner_radius),
+            Number::CaptureHistory => s.screenshot_history_limit,
         }
     }
     fn set(self, s: &mut Settings, value: u32) {
@@ -341,6 +349,7 @@ impl Number {
             Number::Timeout => s.ai.timeout_seconds = u64::from(value),
             Number::JpegQuality => s.export.jpeg_quality = value as u8,
             Number::PinRadius => s.pin_appearance.corner_radius = value as u8,
+            Number::CaptureHistory => s.screenshot_history_limit = value,
         }
     }
 }
@@ -1886,8 +1895,13 @@ impl SettingsView {
                     }),
                 ),
                 row(
+                    t("截图历史"),
+                    Some(t("截图浮层里按 , . 回看最近的截图，超出时删去最旧的")),
+                    self.number(Number::CaptureHistory, t),
+                ),
+                row(
                     t("重启后保留截图历史"),
-                    Some(t("截图浮层里按 , . 回看的整屏画面存在本机；关闭时每次退出都清空")),
+                    Some(t("关闭时每次退出都清空截图历史")),
                     self.toggle("history-persist", s.screenshot_history_persist, cx, |s, v| {
                         s.screenshot_history_persist = v
                     }),

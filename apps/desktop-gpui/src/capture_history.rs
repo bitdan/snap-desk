@@ -67,8 +67,8 @@ struct History {
 }
 impl Global for History {}
 
-/// 启动时调用：保留历史时读入磁盘记录，否则清空上次运行留下的记录。
-pub fn init(cx: &mut App, persist: bool) {
+/// 启动时调用：保留历史时读入磁盘记录（按当前张数上限裁剪），否则清空上次运行留下的记录。
+pub fn init(cx: &mut App, persist: bool, limit: u32) {
     let Some(store) = Store::default_location() else {
         return;
     };
@@ -77,6 +77,7 @@ pub fn init(cx: &mut App, persist: bool) {
             .background_executor()
             .spawn(async move {
                 if persist {
+                    store.trim(limit as usize);
                     store.list()
                 } else {
                     if let Err(error) = store.clear() {
@@ -158,6 +159,7 @@ pub fn remember(cx: &mut App, session: &Entity<Session>) {
     let Some(store) = Store::default_location() else {
         return;
     };
+    let limit = crate::shell::settings(cx).screenshot_history_limit as usize;
     cx.spawn(async move |cx| {
         // 编码、写盘与按上限清理都在后台；完成后用磁盘上的列表替换内存元数据。
         let saved = cx
@@ -175,7 +177,7 @@ pub fn remember(cx: &mut App, session: &Entity<Session>) {
                     shapes,
                     saved_at: snap_core::history_store::now_millis(),
                 };
-                store.push(&png, &state)?;
+                store.push(&png, &state, limit)?;
                 Ok::<_, String>(Some((store.list(), store.bytes())))
             })
             .await;
