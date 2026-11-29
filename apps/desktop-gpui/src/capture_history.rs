@@ -140,6 +140,11 @@ pub fn remember(cx: &mut App, session: &Entity<Session>) {
                     shapes,
                 });
                 history.trim();
+                let bytes: usize = history.entries.iter().map(|s| s.png.len()).sum();
+                log::info!(
+                    "event=gpui.capture_history_added entries={} bytes={bytes}",
+                    history.entries.len()
+                );
             }),
             Ok(_) => log::info!("event=gpui.capture_history_skipped reason=too_large"),
             Err(error) => log::warn!("event=gpui.capture_history_failed message={error}"),

@@ -27,6 +27,20 @@ fn x11_window(window: &Window) -> Option<u32> {
     }
 }
 
+/// 把分配器里已释放、仍驻留的空闲堆页还给系统。截图浮层关闭后整屏位图刚释放，macOS 的默认分配器
+/// 常把这些大块页留在进程内，活动监视器里的内存因此长时间不回落。只影响驻留量，不改变任何数据。
+pub fn release_free_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: 空 zone 表示所有分配区，goal 为 0 表示尽量释放；系统函数线程安全。
+        let released = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        log::info!("event=gpui.memory_released bytes={released}");
+    }
+}
+
 /// macOS GPUI PopUp 窗口的层级（NSPopUpWindowLevel）；取消置顶时降为普通层级。
 #[cfg(target_os = "macos")]
 const POPUP_LEVEL: isize = 101;
