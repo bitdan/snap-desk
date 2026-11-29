@@ -81,7 +81,7 @@ pub fn init(cx: &mut App, persist: bool, limit: u32) {
                     store.list()
                 } else {
                     if let Err(error) = store.clear() {
-                        log::warn!("event=gpui.capture_history_clear_failed message={error}");
+                        crate::logging::event("gpui.capture_history_clear_failed").message(&error).warn();
                     }
                     Vec::new()
                 }
@@ -101,7 +101,7 @@ pub fn shutdown(cx: &App) {
         return;
     }
     if let Some(Err(error)) = Store::default_location().map(|store| store.clear()) {
-        log::warn!("event=gpui.capture_history_clear_failed message={error}");
+        crate::logging::event("gpui.capture_history_clear_failed").message(&error).warn();
     }
 }
 
@@ -195,7 +195,7 @@ pub fn remember(cx: &mut App, session: &Entity<Session>) {
                 );
             }),
             Ok(None) => log::info!("event=gpui.capture_history_skipped reason=too_large"),
-            Err(error) => log::warn!("event=gpui.capture_history_failed message={error}"),
+            Err(error) => crate::logging::event("gpui.capture_history_failed").message(&error).warn(),
         }
     })
     .detach();
@@ -241,7 +241,7 @@ pub fn replay(cx: &mut App, direction: Direction) {
                     match decoded {
                         Ok(image) => show_entry(cx, &session, index, image),
                         Err(error) => {
-                            log::warn!("event=gpui.capture_replay_failed message={error}")
+                            crate::logging::event("gpui.capture_replay_failed").message(&error).warn()
                         }
                     }
                 });
@@ -380,7 +380,7 @@ pub fn refresh(cx: &mut App) {
                     deferred
                 }
                 Err(error) => {
-                    log::warn!("event=gpui.capture_refresh_failed message={error}");
+                    crate::logging::event("gpui.capture_refresh_failed").message(&error).warn();
                     None
                 }
             };

@@ -80,6 +80,8 @@ enum ShapeMode {
 
 /// 一次截图会话；由所有浮层共享。
 pub struct Session {
+    /// 本次截图的会话 id（`cap-N`），同一次截图的日志都带 `sid=`；随会话丢弃而注销。
+    sid: snap_core::diagnostics::report::ActiveSession,
     /// 整个虚拟桌面的冻结画面（RGBA，物理像素）；合成时只读克隆 Arc。
     image: Arc<RgbaImage>,
     /// 截图左上角的全局物理坐标；`Display::x - origin.0` 即该屏在截图中的偏移。
@@ -165,6 +167,15 @@ struct SizeEditor {
 }
 
 impl Session {
+    /// 本会话的结构化日志：带会话 id 与截图时的显示器布局。
+    #[track_caller]
+    fn report(&self, event: &str) -> snap_core::diagnostics::report::Report {
+        crate::logging::event(event)
+            .sid(self.sid.id())
+            .field("layout", layout(&self.displays))
+            .field("image", format!("{}x{}", self.image.width(), self.image.height()))
+    }
+
     /// 选区所在屏的缩放：按左上角所在屏，找不到时为 1。
     fn scale_at(&self, rect: Rect) -> f64 {
         let corner = (i64::from(rect.x), i64::from(rect.y));
@@ -196,7 +207,7 @@ impl Session {
         if let Some(path) = sizing::default_path()
             && let Err(error) = sizing::save(&path, &self.sizing)
         {
-            log::warn!("event=gpui.capture_sizing_save_failed message={error}");
+            crate::logging::event("gpui.capture_sizing_save_failed").message(&error).warn();
         }
     }
 
@@ -472,7 +483,7 @@ fn run_job(cx: &mut App, session: Entity<Session>, job: Job) {
             })
             .await;
         if let Err(error) = &result {
-            log::warn!("event=gpui.annotation_raster_failed message={error}");
+            crate::logging::event("gpui.annotation_raster_failed").message(&error).warn();
         }
         cx.update(|cx| {
             session.update(cx, |s, cx| {
@@ -818,6 +829,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
         if hidden {
             cx.background_executor().timer(Duration::from_millis(120)).await;
         }
+        let sid = snap_core::diagnostics::report::begin("cap");
         let started = Instant::now();
         let result = cx
             .background_executor()
@@ -830,13 +842,15 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                 Ok(mut grabbed) => {
                     let deferred = grabbed.deferred.take();
                     log::info!(
-                        "event=gpui.capture_ready width={} height={} displays={} targets={} capture_ms={capture_ms}",
+                        "event=gpui.capture_ready sid={} width={} height={} displays={} targets={} capture_ms={capture_ms}",
+                        sid.id(),
                         grabbed.image.width(),
                         grabbed.image.height(),
                         grabbed.displays.len(),
                         grabbed.targets.len()
                     );
                     let session = cx.new(|_| Session {
+                        sid,
                         image: Arc::new(grabbed.image),
                         origin: grabbed.origin,
                         displays: grabbed.displays,
@@ -900,7 +914,15 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                     deferred.map(|request| (session, request))
                 }
                 Err(error) => {
-                    log::error!("event=gpui.capture_failed message={error}");
+                    // 失败时记录当前显示器布局与截图选项，排查换屏、改缩放或授权失效。
+                    crate::logging::event("gpui.capture_failed")
+                        .sid(sid.id())
+                        .field("include_cursor", include_cursor)
+                        .field("snap", snap)
+                        .field("capture_ms", capture_ms)
+                        .field("layout", snap_core::diagnostics::environment::layout_summary())
+                        .message(&error)
+                        .error();
                     crate::shelf::resume(cx);
                     crate::recording::set_overlays_visible(cx, true);
                     None
@@ -912,6 +934,21 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
         }
     })
     .detach();
+}
+
+/// 显示器布局摘要：`0:0,0,2560x1440@1.5*;1:2560,0,1920x1080@1`（物理像素，`*` 为主屏）。
+fn layout(displays: &[Display]) -> String {
+    displays
+        .iter()
+        .enumerate()
+        .map(|(i, d)| format!("{i}:{},{},{}x{}@{}{}", d.x, d.y, d.width, d.height, d.scale, if d.primary { "*" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 选区摘要 `x,y,宽x高`（截图物理像素）。
+fn rect_text(rect: Rect) -> String {
+    format!("{},{},{}x{}", rect.x, rect.y, rect.width, rect.height)
 }
 
 /// 截图里某屏的画面转为 GPUI 需要的 BGRA 帧。
@@ -927,10 +964,10 @@ fn display_frame(image: &RgbaImage, region: Rect) -> Arc<RenderImage> {
 /// 每屏一个浮层。GPUI 的显示器边界是“物理像素 ÷ 该屏缩放”的逻辑坐标，据此匹配截图里的显示器；
 /// 匹配不到时按同样规则自行换算，不指定显示器。
 fn open_overlays(cx: &mut App, session: &Entity<Session>) {
-    let (displays, regions, image) = {
+    let (displays, regions, image, sid) = {
         let s = session.read(cx);
         let regions: Vec<_> = (0..s.displays.len()).map(|i| s.region(i)).collect();
-        (s.displays.clone(), regions, s.image.clone())
+        (s.displays.clone(), regions, s.image.clone(), s.sid.id().to_string())
     };
     let platform_displays = cx.displays();
     let mut handles: Vec<AnyWindowHandle> = Vec::new();
@@ -966,7 +1003,7 @@ fn open_overlays(cx: &mut App, session: &Entity<Session>) {
             crate::native::disable_transitions(window);
             if exclude {
                 if let Err(error) = crate::native::exclude_from_capture(window) {
-                    log::warn!("event=gpui.overlay_exclude_failed message={error}");
+                    crate::logging::event("gpui.overlay_exclude_failed").sid(&sid).field("display", index).message(&error).warn();
                 }
             }
             cx.new(|cx| Overlay::new(shared, index, frame, cx))
@@ -974,17 +1011,25 @@ fn open_overlays(cx: &mut App, session: &Entity<Session>) {
             Ok(handle) => {
                 let rect = (display.x, display.y, display.width, display.height);
                 let _ = handle.update(cx, |_, window, _| {
+                    crate::logging::log_gpu_once(window);
                     crate::native::cover_display(window, rect, display.scale)
                 });
                 handles.push(handle.into());
             }
-            Err(error) => log::error!("event=gpui.overlay_failed display={index} message={error}"),
+            Err(error) => crate::logging::event("gpui.overlay_failed")
+                .sid(&sid)
+                .field("display", index)
+                .field("bounds", format!("{},{},{}x{}@{}", display.x, display.y, display.width, display.height, display.scale))
+                .field("matched", matched.is_some())
+                .field("platform_displays", platform_displays.len())
+                .message(&error)
+                .error(),
         }
     }
     // 一个浮层都没打开时会话无处可操作，却仍算“截图中”：快捷键只会取消一个看不见的会话，
     // 导入配置、安装更新等也会被拒绝。直接结束会话（issue #71）。
     if handles.is_empty() {
-        log::error!("event=gpui.capture_aborted reason=no_overlay");
+        crate::logging::event("gpui.capture_aborted").sid(&sid).field("reason", "no_overlay").field("layout", layout(&displays)).error();
         finish(cx);
         return;
     }
@@ -1062,7 +1107,7 @@ fn remember(cx: &mut App) {
         return;
     };
     if let Err(error) = recent::save(&path, rect, s.image.width(), s.image.height(), s.layout_key.clone()) {
-        log::warn!("event=gpui.recent_selection_save_failed message={error}");
+        crate::logging::event("gpui.recent_selection_save_failed").message(&error).warn();
     }
 }
 
@@ -1182,7 +1227,7 @@ fn native_window(cx: &mut App, _owner: isize) {
                     log::info!("event=gpui.capture_native_replaced");
                 }
                 Err(error) => {
-                    log::warn!("event=gpui.capture_native_failed message={error}");
+                    crate::logging::event("gpui.capture_native_failed").message(&error).warn();
                     session.update(cx, |s, cx| {
                         s.editor.error = Some(error);
                         cx.notify();
@@ -1399,7 +1444,7 @@ fn copy(cx: &mut App, owner: isize) {
                     finish(cx);
                 }
                 Err(error) => {
-                    log::error!("event=gpui.capture_copy_failed message={error}");
+                    session.read(cx).report("gpui.capture_copy_failed").field("rect", rect_text(rect)).message(&error).error();
                     session.update(cx, |s, _| s.busy = false);
                 }
             }
@@ -1485,7 +1530,7 @@ pub fn pin(cx: &mut App) {
                     finish(cx);
                 }
                 Err(error) => {
-                    log::error!("event=gpui.capture_pin_failed message={error}");
+                    session.read(cx).report("gpui.capture_pin_failed").field("rect", rect_text(rect)).message(&error).error();
                     session.update(cx, |s, _| s.busy = false);
                 }
             }
@@ -1513,7 +1558,7 @@ pub fn recognize(cx: &mut App, mode: RecognitionMode) {
                 crate::recognition::open(cx, image, mode);
             }
             Err(error) => {
-                log::error!("event=gpui.capture_recognize_failed message={error}");
+                session.read(cx).report("gpui.capture_recognize_failed").field("rect", rect_text(rect)).message(&error).error();
                 session.update(cx, |s, _| s.busy = false);
             }
         });
@@ -1540,8 +1585,10 @@ fn save(cx: &mut App) {
         let image = match composed {
             Ok(image) => image,
             Err(error) => {
-                log::error!("event=gpui.capture_save_failed message={error}");
-                cx.update(|cx| reopen(cx, &session));
+                cx.update(|cx| {
+                    session.read(cx).report("gpui.capture_save_failed").field("stage", "compose").field("rect", rect_text(rect)).message(&error).error();
+                    reopen(cx, &session)
+                });
                 return;
             }
         };
@@ -1554,8 +1601,10 @@ fn save(cx: &mut App) {
         ) {
             Ok(name) => name,
             Err(error) => {
-                log::error!("event=gpui.capture_save_failed message={error}");
-                cx.update(|cx| reopen(cx, &session));
+                cx.update(|cx| {
+                    session.read(cx).report("gpui.capture_save_failed").field("stage", "filename").field("format", format!("{:?}", export.format)).message(&error).error();
+                    reopen(cx, &session)
+                });
                 return;
             }
         };
@@ -1596,7 +1645,15 @@ fn save(cx: &mut App) {
                 finish(cx);
             }
             Err(error) => {
-                log::error!("event=gpui.capture_save_failed message={error}");
+                session
+                    .read(cx)
+                    .report("gpui.capture_save_failed")
+                    .field("stage", "write")
+                    .field("format", format!("{:?}", export.format))
+                    .field("size", format!("{width}x{height}"))
+                    .path("path", &path)
+                    .message(&error)
+                    .error();
                 reopen(cx, &session);
             }
         });
@@ -1614,6 +1671,7 @@ pub(crate) fn quick_save(cx: &mut App) {
         let s = session.read(cx);
         (s.export.clone(), s.source_for(rect))
     };
+    let export_remember = export.remember_directory;
     cx.spawn(async move |cx| {
         let saved = cx
             .background_executor()
@@ -1632,7 +1690,7 @@ pub(crate) fn quick_save(cx: &mut App) {
                 crate::toast::saved(cx, path);
             }
             Err(error) => {
-                log::error!("event=gpui.capture_quick_save_failed message={error}");
+                session.read(cx).report("gpui.capture_quick_save_failed").field("rect", rect_text(rect)).field("remember_directory", export_remember).message(&error).error();
                 session.update(cx, |s, cx| {
                     s.busy = false;
                     s.editor.error = Some(snap_core::i18n::for_language(&s.language, &error).to_owned());
@@ -1659,7 +1717,7 @@ pub(crate) fn auto_save(cx: &App, image: Arc<RgbaImage>) {
             };
             match snap_core::auto_save::save(&image, &export, &directory) {
                 Ok(_) => log::info!("event=gpui.auto_saved width={} height={}", image.width(), image.height()),
-                Err(error) => log::warn!("event=gpui.auto_save_failed message={error}"),
+                Err(error) => crate::logging::event("gpui.auto_save_failed").message(&error).warn(),
             }
             clean_expired(export.auto_clean_days);
         })
@@ -1676,9 +1734,9 @@ fn auto_save_composed(cx: &App, source: Arc<RgbaImage>, rect: Rect, shapes: Vec<
             match (composed, directory) {
                 (Ok(image), Some(directory)) => match snap_core::auto_save::save(&image, &export, &directory) {
                     Ok(_) => log::info!("event=gpui.auto_saved width={} height={}", image.width(), image.height()),
-                    Err(error) => log::warn!("event=gpui.auto_save_failed message={error}"),
+                    Err(error) => crate::logging::event("gpui.auto_save_failed").message(&error).warn(),
                 },
-                (Err(error), _) => log::warn!("event=gpui.auto_save_failed message={error}"),
+                (Err(error), _) => crate::logging::event("gpui.auto_save_failed").message(&error).warn(),
                 (_, None) => log::warn!("event=gpui.auto_save_failed message=no_directory"),
             }
             clean_expired(export.auto_clean_days);
@@ -1691,7 +1749,7 @@ pub(crate) fn clean_expired(days: u16) {
     match snap_core::auto_save::clean(days) {
         Ok(0) => {}
         Ok(count) => log::info!("event=gpui.auto_save_cleaned count={count}"),
-        Err(error) => log::warn!("event=gpui.auto_save_clean_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.auto_save_clean_failed").message(&error).warn(),
     }
 }
 
@@ -1764,7 +1822,7 @@ impl SaveDialog {
             match receiver.await {
                 Ok(Ok(path)) => path,
                 Ok(Err(error)) => {
-                    log::error!("event=gpui.save_dialog_failed message={error}");
+                    crate::logging::event("gpui.save_dialog_failed").message(&error).error();
                     None
                 }
                 Err(_) => None,

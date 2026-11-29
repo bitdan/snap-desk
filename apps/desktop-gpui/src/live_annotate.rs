@@ -92,7 +92,7 @@ pub fn open(cx: &mut App, target: Target, editing: bool) -> Option<WindowHandle<
             Some(handle)
         }
         Err(error) => {
-            log::error!("event=gpui.live_annotations_failed message={error}");
+            crate::logging::event("gpui.live_annotations_failed").message(&error).error();
             None
         }
     }
@@ -217,7 +217,7 @@ impl Annotator {
             live.editing = editing;
         }
         if let Err(error) = crate::native::set_click_through(window, !editing) {
-            log::warn!("event=gpui.live_annotations_click_through_failed message={error}");
+            crate::logging::event("gpui.live_annotations_click_through_failed").message(&error).warn();
         }
         if editing {
             window.activate_window();
@@ -274,7 +274,7 @@ impl Annotator {
                     })
             });
         if let Err(error) = result {
-            log::warn!("event=gpui.live_annotations_rejected message={error}");
+            crate::logging::event("gpui.live_annotations_rejected").message(&error).warn();
             self.error = Some(error);
             self.layers.update(&self.editor);
         }

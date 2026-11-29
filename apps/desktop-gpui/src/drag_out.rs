@@ -22,7 +22,7 @@ pub fn files(payload: Result<snap_core::drag::Payload, String>) -> Option<Extern
         Ok(paths) if !paths.is_empty() => paths,
         Ok(_) => return None,
         Err(error) => {
-            log::warn!("event=gpui.drag_out_failed message={error}");
+            crate::logging::event("gpui.drag_out_failed").message(&error).warn();
             return None;
         }
     };

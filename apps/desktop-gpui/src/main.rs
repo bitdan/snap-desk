@@ -57,6 +57,7 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         log_path.map(|p| p.display().to_string()).unwrap_or_default()
     );
+    logging::log_environment();
 
     native::consume_startup_show_state();
     let (sender, receiver) = mpsc::unbounded();
@@ -70,7 +71,7 @@ fn main() {
         // 只有托盘、没有窗口时也不退出；退出只走托盘菜单。
         cx.set_quit_mode(QuitMode::Explicit);
         if let Err(error) = shell::start(cx, sender, receiver) {
-            log::error!("event=gpui.shell_failed message={error}");
+            crate::logging::event("gpui.shell_failed").message(&error).error();
             cx.quit();
             return;
         }

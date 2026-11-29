@@ -66,22 +66,34 @@ pub fn validate_font(bytes: &[u8]) -> Result<(), String> {
     if directory.chunks_exact(16).any(|t| &t[..4] == b"fvar") {
         return Err("请先将可变字体转换为静态 TTF，或下载推荐字体。".into());
     }
-    ab_glyph::FontRef::try_from_slice(bytes).map_err(|_| "字体文件不可用。")?;
+    ab_glyph::FontRef::try_from_slice(bytes).map_err(|e| crate::diagnostics::report::fail_text("core.font_parse_failed", "字体文件不可用。", e))?;
     // 同时验证 PDF 引擎，避免字体能画长图却不能嵌入 PDF。
     printpdf::PdfDocument::empty("font validation")
         .add_external_font(std::io::Cursor::new(bytes))
-        .map_err(|_| "该字体无法嵌入 PDF。")?;
+        .map_err(|e| crate::diagnostics::report::fail_text("core.font_pdf_failed", "该字体无法嵌入 PDF。", format!("{e:?}")))?;
     Ok(())
 }
 
 /// 读取并校验字体（有上限地读取）。
 pub fn read_font(path: &Path) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|_| "请先在通用设置下载或选择导出字体。")?;
+    let file = fs::File::open(path).map_err(|e| {
+        crate::diagnostics::report::report("core.font_open_failed").path("path", path).cause(&e).warn();
+        "请先在通用设置下载或选择导出字体。".to_string()
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_FONT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    validate_font(&bytes)?;
+        .map_err(|e| crate::diagnostics::report::fail_io("core.font_read_failed", "read", path, e))?;
+    validate_font(&bytes).inspect_err(|error| {
+        // 只记大小与文件头（区分 TTF / OTF / TTC / 损坏），不记字体内容。
+        let magic: String = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        crate::diagnostics::report::report("core.font_rejected")
+            .path("path", path)
+            .field("bytes", bytes.len())
+            .field("magic", magic)
+            .message(error)
+            .warn();
+    })?;
     Ok(bytes)
 }
 

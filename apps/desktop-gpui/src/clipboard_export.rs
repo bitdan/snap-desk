@@ -99,7 +99,7 @@ pub fn open(cx: &mut App, service: Service, items: Vec<Item>) {
             });
             log::info!("event=gpui.clipboard_export_opened");
         }
-        Err(error) => log::error!("event=gpui.clipboard_export_open_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.clipboard_export_open_failed").message(&error).error(),
     }
 }
 
@@ -259,7 +259,7 @@ impl Composer {
                     }
                     Ok(None) => view.message = Some(view.t("已取消导出。")),
                     Err(error) => {
-                        log::warn!("event=gpui.clipboard_export_failed message={error}");
+                        crate::logging::event("gpui.clipboard_export_failed").message(&error).warn();
                         view.error = Some(error);
                     }
                 }

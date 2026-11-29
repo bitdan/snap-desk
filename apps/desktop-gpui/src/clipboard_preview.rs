@@ -90,7 +90,7 @@ pub fn open(cx: &mut App, service: Service, item: Item) {
         Ok(handle) => cx.set_global(PreviewState {
             window: Some(handle.into()),
         }),
-        Err(error) => log::error!("event=gpui.clipboard_preview_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.clipboard_preview_failed").message(&error).error(),
     }
 }
 

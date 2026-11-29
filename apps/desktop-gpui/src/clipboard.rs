@@ -57,7 +57,7 @@ pub fn init(cx: &mut App, settings: &ClipboardSettings) {
     });
     let service = Service::new(root(), notify);
     if let Err(error) = service.data() {
-        log::error!("event=gpui.clipboard_unavailable message={error}");
+        crate::logging::event("gpui.clipboard_unavailable").message(&error).error();
     }
     cx.set_global(History { service: service.clone(), view: None, window: None, target: 0 });
     // 变化与错误回到主线程，刷新已打开的历史窗口。
@@ -76,7 +76,7 @@ pub fn init(cx: &mut App, settings: &ClipboardSettings) {
     let settings = settings.clone();
     std::thread::spawn(move || {
         if let Err(error) = worker.configure(settings) {
-            log::warn!("event=gpui.clipboard_configure_failed message={error}");
+            crate::logging::event("gpui.clipboard_configure_failed").message(&error).warn();
             worker.report(error);
         }
         // 过期淘汰与素材修复逐个核对文件，放在后台。
@@ -188,13 +188,13 @@ pub fn open(cx: &mut App) {
             history.view = created;
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::native::utility_window(window) {
-                    log::warn!("event=gpui.clipboard_window_style_failed message={error}");
+                    crate::logging::event("gpui.clipboard_window_style_failed").message(&error).warn();
                 }
                 window.activate_window();
             });
             log::info!("event=gpui.clipboard_window_opened");
         }
-        Err(error) => log::error!("event=gpui.clipboard_window_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.clipboard_window_failed").message(&error).error(),
     }
 }
 
@@ -739,7 +739,7 @@ impl HistoryView {
                 window.remove_window();
             }
             if let Err(error) = platform::send_paste(target) {
-                log::warn!("event=gpui.clipboard_paste_failed message={error}");
+                crate::logging::event("gpui.clipboard_paste_failed").message(&error).warn();
             }
             log::info!("event=gpui.clipboard_pasted count={}", ids.len());
             return;
@@ -790,7 +790,7 @@ impl HistoryView {
             match result {
                 Ok(()) => log::info!("event=gpui.clipboard_drag_finished"),
                 Err(error) => {
-                    log::warn!("event=gpui.clipboard_drag_failed message={error}");
+                    crate::logging::event("gpui.clipboard_drag_failed").message(&error).warn();
                     let _ = this.update(cx, |view, cx| {
                         view.error = Some(error);
                         cx.notify();

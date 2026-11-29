@@ -198,7 +198,7 @@ pub fn preferences() -> Preferences {
 pub fn save_preferences(preferences: &Preferences) {
     if let Some(path) = preferences_path() {
         if let Err(error) = preferences.save(&path) {
-            log::warn!("event=gpui.recording_preferences_save_failed message={error}");
+            crate::logging::event("gpui.recording_preferences_save_failed").message(&error).warn();
         }
     }
 }
@@ -414,11 +414,19 @@ pub async fn prepare(cx: &mut AsyncApp, request: Request) -> Result<Prepared, St
         if let Ok(mut session) = state.0.lock() {
             *session = None;
         }
-        log::error!("event=gpui.recording_prepare_failed message={error}");
+        crate::logging::event("gpui.recording_prepare_failed")
+            .field("sid", format!("rec-{id}"))
+            .field("region", format!("{},{},{}x{}", config.region.x, config.region.y, config.region.width, config.region.height))
+            .field("fps", config.fps)
+            .field("format", format!("{:?}", config.format))
+            .field("window", request.window.is_some())
+            .field("display", format!("{},{},{}x{}@{}", display.x, display.y, display.width, display.height, display.scale))
+            .message(&error)
+            .error();
         return Err(error);
     }
     log::info!(
-        "event=gpui.recording_prepared id={id} width={} height={} fps={} format={:?}",
+        "event=gpui.recording_prepared sid=rec-{id} width={} height={} fps={} format={:?}",
         config.region.width,
         config.region.height,
         config.fps,
@@ -457,7 +465,7 @@ pub fn launch(cx: &mut App, prepared: Prepared) {
             *session = None;
         }
         crate::shelf::resume(cx);
-        log::info!("event=gpui.recording_abandoned_for_quit id={id}");
+        log::info!("event=gpui.recording_abandoned_for_quit sid=rec-{id}");
         return;
     }
     let logical = logical_region(cx, &display, region);
@@ -490,13 +498,13 @@ pub fn launch(cx: &mut App, prepared: Prepared) {
     recorder.annotation = annotation;
     recorder.annotator = annotator;
     if go.send(true).is_err() {
-        log::error!("event=gpui.recording_worker_gone id={id}");
+        log::error!("event=gpui.recording_worker_gone sid=rec-{id}");
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SETTLE).await;
         match state.control(Some(id), RecordingAction::Start, |_| Ok(())) {
-            Ok(_) => log::info!("event=gpui.recording_started id={id}"),
-            Err(error) => log::warn!("event=gpui.recording_start_failed message={error}"),
+            Ok(_) => log::info!("event=gpui.recording_started sid=rec-{id}"),
+            Err(error) => crate::logging::event("gpui.recording_start_failed").field("sid", format!("rec-{id}")).message(&error).warn(),
         }
         let _ = cx.update(|_| ());
     })
@@ -572,14 +580,14 @@ fn open_border(cx: &mut App, region: Bounds<Pixels>) -> Option<AnyWindowHandle> 
     );
     match cx.open_window(popup(bounds), |window, cx| {
         if let Err(error) = crate::native::set_click_through(window, true) {
-            log::warn!("event=gpui.recording_border_click_through_failed message={error}");
+            crate::logging::event("gpui.recording_border_click_through_failed").message(&error).warn();
         }
         protect(window);
         cx.new(|_| Border)
     }) {
         Ok(handle) => Some(handle.into()),
         Err(error) => {
-            log::warn!("event=gpui.recording_border_failed message={error}");
+            crate::logging::event("gpui.recording_border_failed").message(&error).warn();
             None
         }
     }
@@ -643,10 +651,10 @@ fn close_annotations(cx: &mut App) {
 /// 录屏辅助窗口置顶（切换到其他应用后仍可见）且不进入录像；失败只记日志（控制条通常在选区外）。
 pub fn protect(window: &Window) {
     if let Err(error) = crate::native::set_topmost(window, true) {
-        log::warn!("event=gpui.recording_topmost_failed message={error}");
+        crate::logging::event("gpui.recording_topmost_failed").message(&error).warn();
     }
     if let Err(error) = crate::native::exclude_from_capture(window) {
-        log::warn!("event=gpui.recording_exclude_failed message={error}");
+        crate::logging::event("gpui.recording_exclude_failed").message(&error).warn();
     }
 }
 
@@ -711,7 +719,7 @@ fn open_controls(
     match result {
         Ok(handle) => Some(handle.into()),
         Err(error) => {
-            log::error!("event=gpui.recording_controls_failed message={error}");
+            crate::logging::event("gpui.recording_controls_failed").message(&error).error();
             None
         }
     }
@@ -753,7 +761,7 @@ pub fn set_overlays_visible(cx: &mut App, visible: bool) -> bool {
         for handle in handles {
             let _ = handle.update(cx, |_, window, _| {
                 if let Err(error) = crate::native::set_visible_async(window, visible) {
-                    log::warn!("event=gpui.recording_overlay_visibility_failed message={error}");
+                    crate::logging::event("gpui.recording_overlay_visibility_failed").message(&error).warn();
                 }
             });
         }
@@ -1132,7 +1140,7 @@ impl Host for GpuiHost {
     }
     fn changed(&self) {}
     fn finished(&self, id: u64, _message: &str) {
-        log::info!("event=gpui.recording_pipeline_finished id={id}");
+        log::info!("event=gpui.recording_pipeline_finished sid=rec-{id}");
     }
 }
 

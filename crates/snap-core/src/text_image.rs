@@ -4,7 +4,10 @@ use image::{Rgba, RgbaImage};
 
 /// 排版前校验字体，导出和贴图使用相同字形度量。
 pub fn font(bytes: &[u8]) -> Result<FontRef<'_>, String> {
-    FontRef::try_from_slice(bytes).map_err(|_| "导出字体不可用，请在通用设置重新选择。".into())
+    FontRef::try_from_slice(bytes).map_err(|e| {
+        crate::diagnostics::report::report("core.font_invalid").field("bytes", bytes.len()).text("cause", &e.to_string()).warn();
+        "导出字体不可用，请在通用设置重新选择。".into()
+    })
 }
 
 /// CJK 按字换行，保留空行；不支持的字形明确报错，不能静默导出方框。

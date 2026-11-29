@@ -64,7 +64,9 @@ fn decode(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|_| "剪贴板图片编码无效。")?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| crate::diagnostics::report::fail("core.clipboard_image_invalid", "剪贴板图片编码无效。", e))?;
     let (w, h) = decoder.dimensions();
     if w == 0
         || h == 0
@@ -75,7 +77,7 @@ fn decode(
     }
     image::DynamicImage::from_decoder(decoder)
         .map(|i| i.to_rgba8())
-        .map_err(|_| "剪贴板图片解码失败。".into())
+        .map_err(|e| crate::diagnostics::report::fail("core.clipboard_image_decode_failed", "剪贴板图片解码失败。", e))
 }
 /// CF_DIB 没有 BMP 文件头；根据 DIB 头、掩码和调色板计算像素偏移，禁止按来源路径读取。
 fn bmp(dib: Vec<u8>) -> Result<Vec<u8>, String> {

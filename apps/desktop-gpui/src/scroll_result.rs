@@ -148,7 +148,7 @@ fn open_window(
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             log::info!("event=gpui.scroll_result_opened width={w} height={h} auto_start={} auto_end={}", auto.0, auto.1);
         }
-        Err(error) => log::error!("event=gpui.scroll_result_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.scroll_result_failed").message(&error).error(),
     }
 }
 
@@ -284,7 +284,7 @@ impl ResultView {
                     close(handle, cx);
                 }
                 Err(error) => {
-                    log::error!("event=gpui.scroll_result_copy_failed message={error}");
+                    crate::logging::event("gpui.scroll_result_copy_failed").message(&error).error();
                     view.notice = Some(error);
                 }
             }
@@ -301,7 +301,7 @@ impl ResultView {
                     close(handle, cx);
                 }
                 Err(error) => {
-                    log::warn!("event=gpui.scroll_result_pin_failed message={error}");
+                    crate::logging::event("gpui.scroll_result_pin_failed").message(&error).warn();
                     view.notice = Some(error);
                 }
             }
@@ -378,7 +378,7 @@ impl ResultView {
                         close(handle, cx);
                     }
                     Err(error) => {
-                        log::error!("event=gpui.scroll_result_save_failed message={error}");
+                        crate::logging::event("gpui.scroll_result_save_failed").message(&error).error();
                         view.notice = Some(error);
                     }
                 }

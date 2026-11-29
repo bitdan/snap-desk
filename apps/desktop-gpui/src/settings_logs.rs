@@ -209,6 +209,7 @@ impl SettingsView {
                         "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
                         "collectedAt": chrono::Local::now().to_rfc3339(),
                         "logLevel": crate::logging::level(),
+                        "environment": snap_core::diagnostics::environment::summary_json(),
                         // 不为导出试录视频；仅为后端能力检查。
                         "recording": snap_core::recording::diagnostic_summary(),
                         "logs": package::log_summary(&recent)

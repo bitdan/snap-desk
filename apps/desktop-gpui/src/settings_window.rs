@@ -160,7 +160,7 @@ pub fn open(cx: &mut App) {
             cx.default_global::<SettingsState>().window = Some(handle.into());
             log::info!("event=gpui.settings_opened");
         }
-        Err(error) => log::error!("event=gpui.settings_open_failed message={error}"),
+        Err(error) => crate::logging::event("gpui.settings_open_failed").message(&error).error(),
     }
 }
 
@@ -765,7 +765,7 @@ impl SettingsView {
                 self.saved = true;
             }
             Err(error) => {
-                log::warn!("event=gpui.settings_rejected message={error}");
+                crate::logging::event("gpui.settings_rejected").message(&error).warn();
                 self.error = Some(error);
                 self.saved = false;
             }

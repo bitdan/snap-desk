@@ -53,7 +53,10 @@ pub fn quick_save_from(
     directory: &Path,
     source: Option<&Source>,
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(directory).map_err(|_| "截图保存目录无法创建，请在设置中重新选择。".to_string())?;
+    fs::create_dir_all(directory).map_err(|e| {
+        crate::diagnostics::report::report("core.save_directory_failed").dir("dir", directory).cause(&e).warn();
+        "截图保存目录无法创建，请在设置中重新选择。".to_string()
+    })?;
     let name = filename_from(settings, &timestamp(), image.width(), image.height(), source)?;
     let path = unique_path(directory, &name);
     write_file(&path, image, settings)?;
@@ -73,10 +76,14 @@ pub fn write_file(path: &Path, image: &RgbaImage, settings: &ExportSettings) -> 
         ..settings.clone()
     };
     let parent = path.parent().ok_or("保存路径无效。")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| crate::diagnostics::report::fail_io("core.export_write_failed", "create_temp", path, e))?;
     encode(file.as_file_mut(), image, &settings)?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
-    file.persist(path).map_err(|e| e.error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|e| crate::diagnostics::report::fail_io("core.export_write_failed", "sync", path, e))?;
+    file.persist(path)
+        .map_err(|e| crate::diagnostics::report::fail_io("core.export_write_failed", "persist", path, e.error))?;
     Ok(())
 }
 
@@ -200,7 +207,7 @@ pub fn pdf(image: &RgbaImage) -> Result<Vec<u8>, String> {
     let k = (MAX_PAGE_MM / w.max(h)).min(1.0);
     let doc = printpdf::PdfDocument::empty("Snap Desk");
     add_pdf_image_page(&doc, image, (k < 1.0).then_some((w * k, h * k)), 0.0);
-    doc.save_to_bytes().map_err(|_| "PDF 编码失败。".to_string())
+    doc.save_to_bytes().map_err(|e| crate::diagnostics::report::fail_text("core.pdf_encode_failed", "PDF 编码失败。", format!("{e:?}")))
 }
 
 /// 向 PDF 追加一页图片（剪贴板组合导出与截图保存共用）。`page_mm` 为 None 时页面取图片尺寸加边距，
@@ -320,7 +327,10 @@ pub fn validate_directory(directory: &Path) -> Result<(), String> {
     }
     tempfile::NamedTempFile::new_in(directory)
         .and_then(|file| file.close())
-        .map_err(|_| "截图保存目录无法写入，请选择其他目录。".to_string())
+        .map_err(|e| {
+            crate::diagnostics::report::report("core.save_directory_unwritable").dir("dir", directory).cause(&e).warn();
+            "截图保存目录无法写入，请选择其他目录。".to_string()
+        })
 }
 
 

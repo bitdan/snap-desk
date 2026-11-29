@@ -104,8 +104,20 @@ pub fn archive_name(name: &str, base: &str) -> bool {
         && chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d_%H-%M-%S").is_ok()
 }
 
+/// GPUI 版轮转归档的序号：`{base}.log.1`…`{base}.log.9`（1 最新）；早期版本的 `{base}.log.old` 排在其后。
+pub fn rotation_index(name: &str, base: &str) -> Option<u8> {
+    let suffix = name.strip_prefix(base)?.strip_prefix(".log.")?;
+    if suffix == "old" {
+        return Some(10);
+    }
+    match suffix.as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(digit - b'0'),
+        _ => None,
+    }
+}
+
 /// 活动日志 `{base}.log` 与归档：旧版日志插件的 `{base}_YYYY-MM-DD_HH-MM-SS.log`，
-/// GPUI 版启动轮转的 `{base}.log.old`。
+/// GPUI 版轮转的 `{base}.log.1`…`{base}.log.9` 与早期的 `{base}.log.old`。
 pub fn files(root: &Path, base: &str) -> Result<Vec<LogFile>, String> {
     safe_directory(root)?;
     let mut files = Vec::new();
@@ -122,7 +134,7 @@ pub fn files(root: &Path, base: &str) -> Result<Vec<LogFile>, String> {
             continue;
         };
         let active = name == format!("{base}.log");
-        if !active && !archive_name(name, base) && name != format!("{base}.log.old") {
+        if !active && !archive_name(name, base) && rotation_index(name, base).is_none() {
             continue;
         }
         let meta = fs::symlink_metadata(entry.path()).map_err(|_| "日志正在轮转，请刷新重试。")?;
@@ -135,7 +147,12 @@ pub fn files(root: &Path, base: &str) -> Result<Vec<LogFile>, String> {
             size: meta.len(),
         });
     }
-    files.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| b.path.cmp(&a.path)));
+    // 活动文件在前；轮转归档按序号（`.log.1` 最新）；旧版按日期命名的归档按名称倒序。
+    let rank = |file: &LogFile| {
+        let name = file.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        (!file.active, rotation_index(name, base).unwrap_or(u8::MAX))
+    };
+    files.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| b.path.cmp(&a.path)));
     Ok(files)
 }
 
@@ -251,34 +268,35 @@ pub fn recent(files: &[LogFile], query: &Query, commands: &[&str]) -> Result<Rec
     Ok(result)
 }
 
-/// 二次隐私保护采取重建而非正则替换：自由文本/未知字段/旧日志一律不输出。
-/// 只放行白名单事件与字段。级别兼容旧版日志的 `[INFO]` 与现在的 `INFO`；
-/// GPUI 外壳的 `gpui.*` 事件（没有 module 字段）只保留事件名，归入 App。
+/// 二次隐私保护采取重建而非正则替换：未知事件与旧日志一律不输出。
+/// 旧版事件只放行白名单字段。级别兼容旧版日志的 `[INFO]` 与现在的 `INFO`；
+/// GPUI 外壳与 core 详细日志的 `gpui.*` / `core.*` 事件（没有 module 字段）归入 App，
+/// 字段按类型放行（见 [`shell_value`]）。
 pub fn sanitize(line: &str, commands: &[&str]) -> Option<Entry> {
-    if line.len() > 4096 {
+    if line.len() > 8192 {
         return None;
     }
-    let mut parts = line.split_whitespace();
-    let timestamp = parts.next()?;
+    let (timestamp, level, _target, rest) = head(line)?;
     let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()?
         .to_rfc3339();
-    let level = match parts.next()?.trim_start_matches('[').trim_end_matches(']') {
+    let level = match level.trim_start_matches('[').trim_end_matches(']') {
         "ERROR" => Level::Error,
         "WARN" => Level::Warn,
         "INFO" => Level::Info,
         "DEBUG" => Level::Debug,
         _ => return None,
     };
-    let _target = parts.next()?;
-    let fields: Vec<_> = parts.filter_map(|s| s.split_once('=')).collect();
+    // 值可能带引号（含空格的错误说明），按 report 的规则解析。
+    let owned = super::report::fields(rest);
+    let fields: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let event = fields.iter().find(|(k, _)| *k == "event")?.1;
     if gpui_event(event) {
         return Some(Entry {
             timestamp,
             level,
             module: Module::App,
-            message: format!("event={event}"),
+            message: shell_message(event, &fields),
         });
     }
     if !super::catalog::EVENTS.contains(&event) {
@@ -769,9 +787,98 @@ mod tests {
     }
 }
 
-/// GPUI 外壳的事件名：`gpui.` 后只含小写字母、数字与下划线（代码常量，不含用户数据）。
+/// 拆出时间、级别、目标与其余部分（字段）。
+fn head(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut rest = line.trim_start();
+    let mut take = || {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = rest[end..].trim_start();
+        (!token.is_empty()).then_some(token)
+    };
+    let (timestamp, level, target) = (take()?, take()?, take()?);
+    Some((timestamp, level, target, rest))
+}
+
+/// 外壳与 core 详细日志的事件：字段名须为小写标识；路径、名称与正文类字段不导出；
+/// 说明类字段（提示、原因链、系统版本、panic 位置等）在脱敏并遮住文件名后保留；
+/// 其余值只放行不含路径分隔符的短标记（数字、尺寸、枚举、会话 id、错误码、`file.rs:12`）。
+fn shell_message(event: &str, fields: &[(&str, &str)]) -> String {
+    let mut safe = vec![format!("event={event}")];
+    for (key, value) in fields {
+        if *key == "event" {
+            continue;
+        }
+        if let Some(value) = shell_value(key, value) {
+            safe.push(format!("{key}={}", super::report::quote(&value)));
+        }
+    }
+    safe.join(" ")
+}
+
+/// 说明类字段：脱敏后导出。
+const FREE_TEXT: &[&str] = &[
+    "message",
+    "cause",
+    "warning",
+    "os",
+    "displays_error",
+    "location",
+    "thread",
+    "symbol",
+];
+
+/// 可能含用户数据的字段：不导出（日志文件本身仍保留脱敏后的值）。
+const PRIVATE: &[&str] = &["path", "dir", "name", "title", "text", "url", "args", "log", "file"];
+
+fn shell_value(key: &str, value: &str) -> Option<String> {
+    if key.is_empty()
+        || key.len() > 32
+        || !key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    if PRIVATE.contains(&key) || PRIVATE.iter().any(|p| key.ends_with(&format!("_{p}"))) {
+        return None;
+    }
+    if FREE_TEXT.contains(&key) {
+        return Some(mask_file_names(&super::report::redact(value)));
+    }
+    let token = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:+-,;@*()%#~".contains(c));
+    token.then(|| value.to_string())
+}
+
+/// 含路径分隔符的词：目录保留，带扩展名的末段换成 `*.ext`（URL 已在 redact 中处理）。
+fn mask_file_names(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            if word.contains("://") || !(word.contains('/') || word.contains('\\')) {
+                return word.to_string();
+            }
+            let cut = word.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+            let (dir, last) = word.split_at(cut);
+            let trimmed = last.trim_end_matches(|c: char| !c.is_alphanumeric());
+            let tail = &last[trimmed.len()..];
+            match trimmed.rsplit_once('.') {
+                Some((stem, ext))
+                    if !stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && !ext.contains(':') =>
+                {
+                    format!("{dir}*.{ext}{tail}")
+                }
+                _ => word.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// GPUI 外壳与 core 详细日志的事件名：`gpui.` / `core.` 后只含小写字母、数字与下划线（代码常量，不含用户数据）。
 fn gpui_event(event: &str) -> bool {
-    event.strip_prefix("gpui.").is_some_and(|name| {
+    event.strip_prefix("gpui.").or_else(|| event.strip_prefix("core.")).is_some_and(|name| {
         !name.is_empty()
             && name.len() <= 64
             && name
@@ -797,11 +904,20 @@ mod gpui_tests {
     }
 
     #[test]
-    fn gpui_events_keep_only_the_event_name() {
-        let line = "2026-11-21T10:00:00.123+08:00 ERROR snap_desk_gpui::capture event=gpui.capture_failed message=C:/Users/me/secret.png";
+    fn gpui_events_keep_safe_fields_and_mask_paths() {
+        let line = r#"2026-11-21T10:00:00.123+08:00 ERROR snap_desk_gpui::capture event=gpui.capture_failed sid=cap-3 width=2560 layout=0:0,0,2560x1440@1.5* message="保存到 C:/Users/me/secret.png 失败 (os error 5)" path=C:/Users/me/x.png title=private log=C:/a save_dir=D:/x name=Mine at=capture.rs:903"#;
         let entry = sanitize(line, &[]).unwrap();
         assert_eq!((entry.level, entry.module), (Level::Error, Module::App));
-        assert_eq!(entry.message, "event=gpui.capture_failed");
+        assert_eq!(
+            entry.message,
+            r#"event=gpui.capture_failed sid=cap-3 width=2560 layout=0:0,0,2560x1440@1.5* message="保存到 C:/Users/me/*.png 失败 (os error 5)" at=capture.rs:903"#
+        );
+        let core = sanitize(
+            "2026-11-21T10:00:00+08:00 WARN snap_core::x event=core.font_read_failed odd=a/b io_kind=NotFound os_error=2",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(core.message, "event=core.font_read_failed io_kind=NotFound os_error=2");
         assert!(sanitize("2026-11-21T10:00:00+08:00 INFO x event=gpui.Bad-Name", &[]).is_none());
         assert!(sanitize(
             "2026-11-21T10:00:00+08:00 INFO x event=other.thing module=app",
@@ -829,13 +945,28 @@ mod gpui_tests {
         for name in [
             "snap-desk-gpui.log",
             "snap-desk-gpui.log.old",
+            "snap-desk-gpui.log.2",
+            "snap-desk-gpui.log.1",
+            "snap-desk-gpui.log.10",
             "snap-desk-gpui.log.bak",
             "other.log",
         ] {
             std::fs::write(root.join(name), b"x\n").unwrap();
         }
         let found = files(&root, "snap-desk-gpui").unwrap();
-        assert_eq!(found.len(), 2);
+        let names: Vec<_> = found
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "snap-desk-gpui.log",
+                "snap-desk-gpui.log.1",
+                "snap-desk-gpui.log.2",
+                "snap-desk-gpui.log.old"
+            ]
+        );
         assert!(found[0].active);
         assert!(!found[1].active);
     }
