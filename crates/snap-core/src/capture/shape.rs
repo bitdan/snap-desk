@@ -79,52 +79,103 @@ impl Shape {
     }
 
     /// 把 `image`（左上角位于截图 `origin`）中形状以外的像素设为全透明。
+    ///
+    /// 多边形边缘按像素被覆盖的面积给半透明（每行 [`SUBROWS`] 条子扫描线，水平方向精确），斜边不出锯齿；
+    /// 矩形并集的边都在整数像素上，按像素中心判断即可。
     pub fn apply(&self, image: &mut RgbaImage, origin: (u32, u32)) {
         let (ox, oy) = (f64::from(origin.0), f64::from(origin.1));
         let width = image.width();
         for row in 0..image.height() {
-            let y = oy + f64::from(row) + 0.5;
-            // 本行在形状内的区间（图片内 x 范围，半开）。
-            let spans = self.spans(y, ox, width);
-            let mut covered = 0u32;
-            for (start, end) in spans.iter().copied().chain(std::iter::once((width, width))) {
-                for x in covered..start.min(width) {
-                    image.get_pixel_mut(x, row).0[3] = 0;
+            let top = oy + f64::from(row);
+            match self {
+                Shape::Polygon(points) => {
+                    let coverage = polygon_coverage(points, top, ox, width);
+                    for (x, cover) in coverage.into_iter().enumerate() {
+                        let pixel = image.get_pixel_mut(x as u32, row);
+                        if cover <= 0.0 {
+                            pixel.0[3] = 0;
+                        } else if cover < 1.0 {
+                            pixel.0[3] = (f32::from(pixel.0[3]) * cover).round() as u8;
+                        }
+                    }
                 }
-                covered = covered.max(end);
+                Shape::Rects(_) => {
+                    let spans = self.rect_spans(top + 0.5, ox, width);
+                    let mut covered = 0u32;
+                    for (start, end) in spans.iter().copied().chain(std::iter::once((width, width))) {
+                        for x in covered..start.min(width) {
+                            image.get_pixel_mut(x, row).0[3] = 0;
+                        }
+                        covered = covered.max(end);
+                    }
+                }
             }
         }
     }
 
-    /// 扫描线 `y` 上位于形状内的像素区间（相对 `ox`，限制在 `0..width`，已排序、不重叠）。
-    fn spans(&self, y: f64, ox: f64, width: u32) -> Vec<(u32, u32)> {
-        let clamp = |v: f64| (v - ox).round().clamp(0.0, f64::from(width)) as u32;
-        let mut spans: Vec<(u32, u32)> = match self {
-            Shape::Polygon(points) => {
-                let n = points.len();
-                let mut xs: Vec<f64> = (0..n)
-                    .filter_map(|i| {
-                        let (ax, ay) = points[i];
-                        let (bx, by) = points[(i + 1) % n];
-                        ((ay > y) != (by > y)).then(|| ax + (y - ay) * (bx - ax) / (by - ay))
-                    })
-                    .collect();
-                xs.sort_by(f64::total_cmp);
-                // 像素中心落在 [a, b) 内视为在内：从 ceil(a - 0.5) 到 ceil(b - 0.5)。
-                xs.chunks_exact(2)
-                    .map(|pair| (clamp((pair[0] - 0.5).ceil()), clamp((pair[1] - 0.5).ceil())))
-                    .collect()
-            }
-            Shape::Rects(rects) => rects
-                .iter()
-                .filter(|r| y >= f64::from(r.y) && y < f64::from(r.y) + f64::from(r.height))
-                .map(|r| (clamp(f64::from(r.x)), clamp(f64::from(r.x) + f64::from(r.width))))
-                .collect(),
+    /// 扫描线 `y` 上位于矩形并集内的像素区间（相对 `ox`，限制在 `0..width`，已排序）。
+    fn rect_spans(&self, y: f64, ox: f64, width: u32) -> Vec<(u32, u32)> {
+        let Shape::Rects(rects) = self else {
+            return Vec::new();
         };
+        let clamp = |v: f64| (v - ox).round().clamp(0.0, f64::from(width)) as u32;
+        let mut spans: Vec<(u32, u32)> = rects
+            .iter()
+            .filter(|r| y >= f64::from(r.y) && y < f64::from(r.y) + f64::from(r.height))
+            .map(|r| (clamp(f64::from(r.x)), clamp(f64::from(r.x) + f64::from(r.width))))
+            .collect();
         spans.retain(|(a, b)| b > a);
         spans.sort_unstable();
         spans
     }
+}
+
+/// 每个像素行的子扫描线数：决定接近水平的边的抗锯齿精度。
+const SUBROWS: u32 = 8;
+
+/// 顶边为 `top` 的一行像素中，每个像素被多边形（奇偶规则）覆盖的面积比例 0..=1（相对 `ox`，共 `width` 个）。
+fn polygon_coverage(points: &[(f64, f64)], top: f64, ox: f64, width: u32) -> Vec<f32> {
+    let w = width as usize;
+    let mut coverage = vec![0f32; w];
+    // 完整覆盖的像素用差分数组累加，只有区间两端的像素单独算部分面积。
+    let mut full = vec![0f32; w + 1];
+    let weight = 1.0 / SUBROWS as f32;
+    let n = points.len();
+    let mut xs = Vec::new();
+    for k in 0..SUBROWS {
+        let y = top + (f64::from(k) + 0.5) / f64::from(SUBROWS);
+        xs.clear();
+        xs.extend((0..n).filter_map(|i| {
+            let (ax, ay) = points[i];
+            let (bx, by) = points[(i + 1) % n];
+            ((ay > y) != (by > y)).then(|| ax + (y - ay) * (bx - ax) / (by - ay))
+        }));
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.as_chunks::<2>().0 {
+            let a = (pair[0] - ox).clamp(0.0, f64::from(width));
+            let b = (pair[1] - ox).clamp(0.0, f64::from(width));
+            if b <= a {
+                continue;
+            }
+            let (ia, ib) = (a.floor() as usize, b.floor() as usize);
+            if ia == ib {
+                coverage[ia] += (b - a) as f32 * weight;
+                continue;
+            }
+            coverage[ia] += (ia as f64 + 1.0 - a) as f32 * weight;
+            full[ia + 1] += weight;
+            full[ib] -= weight;
+            if ib < w {
+                coverage[ib] += (b - ib as f64) as f32 * weight;
+            }
+        }
+    }
+    let mut running = 0f32;
+    for (cover, delta) in coverage.iter_mut().zip(&full) {
+        running += delta;
+        *cover = (*cover + running).clamp(0.0, 1.0);
+    }
+    coverage
 }
 
 /// 去掉与上一个点距离小于 `min` 的点（自由截图的鼠标轨迹采样）。
@@ -157,6 +208,19 @@ mod tests {
         assert_eq!(image.get_pixel(18, 18).0[3], 0);
         assert_eq!(image.get_pixel(18, 0).0[3], 255);
         assert_eq!(image.get_pixel(0, 18).0[3], 255);
+    }
+
+    #[test]
+    fn polygon_edges_are_antialiased() {
+        // 斜边 x + y = 40 正好穿过像素 (20..21, 19..20) 的对角线：覆盖一半。
+        let triangle = Shape::Polygon(vec![(10.0, 10.0), (30.0, 10.0), (10.0, 30.0)]);
+        let mut image = RgbaImage::from_pixel(20, 20, image::Rgba([1, 2, 3, 255]));
+        triangle.apply(&mut image, (10, 10));
+        let alpha = image.get_pixel(10, 9).0[3];
+        assert!((120..=136).contains(&alpha), "edge alpha {alpha}");
+        // 竖直、水平的边落在整数像素上，不产生半透明。
+        assert_eq!(image.get_pixel(0, 5).0[3], 255);
+        assert_eq!(image.get_pixel(5, 0).0[3], 255);
     }
 
     #[test]
