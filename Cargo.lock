@@ -8244,7 +8244,7 @@ dependencies = [
 
 [[package]]
 name = "snap-desk-gpui"
-version = "0.3.3-beta.1"
+version = "0.3.4-beta.1"
 dependencies = [
  "ab_glyph",
  "backtrace",
