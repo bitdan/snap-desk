@@ -315,16 +315,61 @@ pub fn chain(error: &(dyn Error + 'static)) -> String {
     parts.join(" <- ")
 }
 
-/// 沿原因链找第一个 `io::Error`，返回 `(kind, os 错误码)`。
+/// 沿原因链找 `io::Error`，返回 `(kind, os 错误码)`。kind 取最外层的 io 错误；
+/// 外层没有错误码时（如 tempfile 把系统错误包成“… at path …”）继续往里找被包住的系统错误。
 pub fn io_detail(error: &(dyn Error + 'static)) -> Option<(std::io::ErrorKind, Option<i32>)> {
+    let mut kind = None;
     let mut current = Some(error);
-    while let Some(error) = current {
+    for _ in 0..16 {
+        let Some(error) = current else {
+            break;
+        };
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            return Some((io.kind(), io.raw_os_error()));
+            let kind = *kind.get_or_insert(io.kind());
+            if let Some(code) = io.raw_os_error() {
+                return Some((kind, Some(code)));
+            }
+            // 自定义 io 错误的 source() 跳过了被包住的错误本身，从 get_ref 进入。
+            if let Some(inner) = io.get_ref() {
+                current = Some(inner as &(dyn Error + 'static));
+                continue;
+            }
         }
         current = error.source();
     }
-    None
+    kind.map(|kind| (kind, None))
+}
+
+/// Windows 路径分隔符写成 `/`（Windows 同样认），避免转义后满屏反斜杠。
+/// Debug 格式留下的成对反斜杠合成一个 `/`，单个反斜杠也换成 `/`；转义引号的反斜杠保留。
+pub fn forward_slashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('"') => out.push('\\'),
+            Some('\\') => {
+                chars.next();
+                out.push('/');
+            }
+            _ => out.push('/'),
+        }
+    }
+    out
+}
+
+/// 只在 Windows 上换分隔符：其他系统的路径不含反斜杠，文本里的反斜杠另有含义。
+/// 说明文字按 [`forward_slashes`] 处理；路径字段本身是原始路径，逐个替换（保住 UNC 的 `//server`）。
+fn native_slashes(text: String, raw_path: bool) -> String {
+    match (cfg!(windows), raw_path) {
+        (false, _) => text,
+        (true, true) => text.replace('\\', "/"),
+        (true, false) => forward_slashes(&text),
+    }
 }
 
 /// 一条结构化日志。字段按添加顺序输出，`event` 总在最前，`at`（调用位置）在最后。
@@ -367,7 +412,7 @@ impl Report {
 
     /// 自由文本（错误提示、外部返回的说明）：先脱敏再写入。
     pub fn text(mut self, key: &'static str, value: &str) -> Self {
-        self.fields.push((key, quote(&redact(value))));
+        self.fields.push((key, quote(&native_slashes(redact(value), false))));
         self
     }
 
@@ -378,13 +423,13 @@ impl Report {
 
     /// 文件路径：只保留脱敏后的目录与扩展名。
     pub fn path(mut self, key: &'static str, path: &Path) -> Self {
-        self.fields.push((key, quote(&file_path(path))));
+        self.fields.push((key, quote(&native_slashes(file_path(path), true))));
         self
     }
 
     /// 目录路径：完整写入（主目录换成 `~`）。
     pub fn dir(mut self, key: &'static str, path: &Path) -> Self {
-        self.fields.push((key, quote(&redact(&path.display().to_string()))));
+        self.fields.push((key, quote(&native_slashes(redact(&path.display().to_string()), true))));
         self
     }
 
@@ -487,6 +532,29 @@ mod tests {
     }
 
     #[test]
+    fn windows_separators_become_forward_slashes() {
+        assert_eq!(forward_slashes(r"C:\snap\a.png"), "C:/snap/a.png");
+        // Debug 格式的路径（反斜杠成对）。
+        assert_eq!(
+            forward_slashes(r#"拒绝访问。 (os error 5) at path "C:\\snap\\.tmp1""#),
+            r#"拒绝访问。 (os error 5) at path "C:/snap/.tmp1""#
+        );
+        // 转义引号的反斜杠保留。
+        assert_eq!(forward_slashes(r#"say \"hi\""#), r#"say \"hi\""#);
+        // 说明文字里的成对反斜杠视为 Debug 转义；原始路径字段逐个替换，UNC 仍是 `//server`。
+        assert_eq!(forward_slashes(r"\\\\server\\share"), "//server/share");
+        #[cfg(windows)]
+        assert_eq!(native_slashes(r"\\server\share".into(), true), "//server/share");
+        let parsed = fields(&format!("v={}", quote(&forward_slashes(r"C:\new folder\x"))));
+        assert_eq!(parsed[0].1, "C:/new folder/x");
+        #[cfg(windows)]
+        {
+            let line = report("core.test").path("path", Path::new(r"C:\snap-test\secret.png")).line();
+            assert!(line.contains("path=C:/snap-test/*.png "), "{line}");
+        }
+    }
+
+    #[test]
     fn file_paths_keep_only_directory_and_extension() {
         assert_eq!(file_path(Path::new("/tmp/secret name.png")), "/tmp/*.png");
         assert_eq!(file_path(Path::new("noext")), "*");
@@ -519,6 +587,14 @@ mod tests {
         assert!(parsed["at"].starts_with("report.rs:"), "{line}");
         let plain = std::io::Error::other("x");
         assert_eq!(io_detail(&plain).map(|d| d.1), Some(None));
+        // tempfile 的写法：外层自定义 io 错误包住带错误码的系统错误。
+        let wrapped = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            std::io::Error::from_raw_os_error(5),
+        );
+        assert_eq!(io_detail(&wrapped), Some((std::io::ErrorKind::PermissionDenied, Some(5))));
+        let line = report("core.test").cause(&Outer(wrapped)).line();
+        assert!(line.contains(" os_error=5 "), "{line}");
     }
 
     #[test]
