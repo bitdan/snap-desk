@@ -114,6 +114,8 @@ pub struct Session {
     windows: Vec<AnyWindowHandle>,
     /// 复制或保存进行中，忽略重复触发。
     busy: bool,
+    /// F5 截取当前界面期间为真：浮层暂时不画选区外的遮罩，截进新画面的界面颜色与原画面一致，不会逐次变暗。
+    unmasked: bool,
     editor: Editor,
     layers: Layers,
     /// 选择了标注工具：选区内的按下交给编辑器；否则为调整选区模式。
@@ -983,6 +985,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         language,
                         windows: Vec::new(),
                         busy: false,
+                        unmasked: false,
                         editor: Editor::new(ImageBounds { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, Vec::new()),
                         layers: Layers::default(),
                         annotating: false,
@@ -2024,7 +2027,7 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
     }
     if !s.recording {
         let live = enabled && position.is_none();
-        let mut refresh = button("capture-refresh", s.text("刷新 F5"), live);
+        let mut refresh = button("capture-refresh", s.text("截取界面 F5"), live);
         if live {
             refresh = refresh.on_click(|_, _, cx| history::refresh(cx));
         }
@@ -2691,7 +2694,7 @@ impl Overlay {
             });
             return;
         }
-        // F5：重新拍屏刷新画面，保留选区与标注。
+        // F5：截取当前界面（含选框、工具栏），在新画面上重新框选。
         if key == "f5" && !command && !keystroke.modifiers.alt {
             history::refresh(cx);
             return;
@@ -3287,14 +3290,14 @@ fn local(rect: Rect, region: Rect, scale: f32) -> Bounds<Pixels> {
     )
 }
 
-fn shade(bounds: Bounds<Pixels>) -> Div {
+fn shade(bounds: Bounds<Pixels>, mask: u32) -> Div {
     div()
         .absolute()
         .left(bounds.origin.x)
         .top(bounds.origin.y)
         .w(bounds.size.width)
         .h(bounds.size.height)
-        .bg(rgba(MASK))
+        .bg(rgba(mask))
 }
 
 /// 导出动作按钮（取消、贴图、保存、复制），在工具行末尾。
@@ -3454,17 +3457,19 @@ impl Render for Overlay {
             .child(img(self.frame.clone()).absolute().size_full().object_fit(ObjectFit::Fill));
 
         let full = Bounds::new(point(px(0.0), px(0.0)), viewport);
+        // F5 截取当前界面时不画遮罩（完全透明），见 `Session::unmasked`。
+        let mask = if s.unmasked { 0 } else { MASK };
         let visible = selection.and_then(|rect| selection::intersect(rect, region));
         match visible.map(|rect| local(rect, region, scale)) {
-            None => root = root.child(shade(full)),
+            None => root = root.child(shade(full, mask)),
             Some(b) => {
                 let (left, top) = (b.origin.x, b.origin.y);
                 let (right, bottom) = (b.origin.x + b.size.width, b.origin.y + b.size.height);
                 root = root
-                    .child(shade(Bounds::new(point(px(0.0), px(0.0)), size(viewport.width, top))))
-                    .child(shade(Bounds::new(point(px(0.0), bottom), size(viewport.width, viewport.height - bottom))))
-                    .child(shade(Bounds::new(point(px(0.0), top), size(left, b.size.height))))
-                    .child(shade(Bounds::new(point(right, top), size(viewport.width - right, b.size.height))));
+                    .child(shade(Bounds::new(point(px(0.0), px(0.0)), size(viewport.width, top)), mask))
+                    .child(shade(Bounds::new(point(px(0.0), bottom), size(viewport.width, viewport.height - bottom)), mask))
+                    .child(shade(Bounds::new(point(px(0.0), top), size(left, b.size.height)), mask))
+                    .child(shade(Bounds::new(point(right, top), size(viewport.width - right, b.size.height)), mask));
             }
         }
 
@@ -3491,7 +3496,7 @@ impl Render for Overlay {
                                 fill.add_polygon(&corners, true);
                                 fill.add_polygon(&outline, true);
                                 if let Ok(path) = fill.build() {
-                                    window.paint_path(path, rgba(MASK));
+                                    window.paint_path(path, rgba(mask));
                                 }
                                 let mut line = PathBuilder::stroke(px(1.5));
                                 line.add_polygon(&outline, true);
@@ -3523,7 +3528,7 @@ impl Render for Overlay {
                             if !shape.contains(cx0, cy0) {
                                 let cell = Rect { x: col[0], y: row[0], width: col[1] - col[0], height: row[1] - row[0] };
                                 if let Some(cell) = selection::intersect(cell, region) {
-                                    root = root.child(shade(local(cell, region, scale)));
+                                    root = root.child(shade(local(cell, region, scale), mask));
                                 }
                             }
                         }
