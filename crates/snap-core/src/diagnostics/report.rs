@@ -387,7 +387,8 @@ fn native_slashes(text: String, raw_path: bool) -> String {
 pub struct Report {
     event: String,
     fields: Vec<(&'static str, String)>,
-    at: &'static std::panic::Location<'static>,
+    /// `None`：不输出 `at`（见 [`Report::without_location`]）。
+    at: Option<&'static std::panic::Location<'static>>,
 }
 
 /// 开始一条日志：`event` 为代码常量，如 `gpui.capture_failed`、`core.font_read_failed`。
@@ -396,11 +397,17 @@ pub fn report(event: &str) -> Report {
     Report {
         event: event.to_string(),
         fields: Vec::new(),
-        at: std::panic::Location::caller(),
+        at: Some(std::panic::Location::caller()),
     }
 }
 
 impl Report {
+    /// 不写 `at`：记录本身已带位置（如 panic 的 `location`、调用栈帧），日志器内部的调用位置只是噪声。
+    pub fn without_location(mut self) -> Self {
+        self.at = None;
+        self
+    }
+
     /// 数字、枚举等不含用户数据的值（仍会按需加引号）。
     pub fn field(mut self, key: &'static str, value: impl Display) -> Self {
         self.fields.push((key, quote(&value.to_string())));
@@ -458,8 +465,10 @@ impl Report {
         for (key, value) in &self.fields {
             let _ = write!(line, " {key}={value}");
         }
-        let file = self.at.file().rsplit(['/', '\\']).next().unwrap_or("");
-        let _ = write!(line, " at={file}:{}", self.at.line());
+        if let Some(at) = self.at {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or("");
+            let _ = write!(line, " at={file}:{}", at.line());
+        }
         line
     }
 
@@ -609,6 +618,8 @@ mod tests {
         assert_eq!(parsed["os_error"], "5");
         assert!(parsed.contains_key("io_kind"));
         assert!(parsed["at"].starts_with("report.rs:"), "{line}");
+        let bare = report("core.test").field("index", 3).without_location().line();
+        assert_eq!(bare, "event=core.test index=3");
         let plain = std::io::Error::other("x");
         assert_eq!(io_detail(&plain).map(|d| d.1), Some(None));
         // tempfile 的写法：外层自定义 io 错误包住带错误码的系统错误。

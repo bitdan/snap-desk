@@ -226,6 +226,8 @@ fn log_panic(info: &std::panic::PanicHookInfo) {
         .field("sessions", report::active_sessions())
         .field("version", env!("CARGO_PKG_VERSION"))
         .field("base", format!("{:#x}", image_base()))
+        // `location` 已是 panic 的位置；`at` 只会指向这里。
+        .without_location()
         .error();
     let image = image_name();
     let base = image_base();
@@ -246,6 +248,7 @@ fn log_panic(info: &std::panic::PanicHookInfo) {
             .field("addr", frame_address(&image, base, ip))
             .some("symbol", symbol)
             .some("location", source)
+            .without_location()
             .error();
         index += 1;
         index < MAX_FRAMES
