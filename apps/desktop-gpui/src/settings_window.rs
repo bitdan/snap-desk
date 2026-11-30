@@ -1186,8 +1186,10 @@ fn hero(
     shortcut: Option<String>,
     actions: Vec<AnyElement>,
 ) -> Div {
+    // 允许换行：英文按钮较长或窗口较窄时，按钮整组换到下一行靠右，标题不被挤成逐字竖排。
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(14.0))
         .mt(px(18.0))
@@ -1214,8 +1216,10 @@ fn hero(
                 ),
         )
         .child(
+            // 标题区至少按 160 像素参与排版，放不下时由按钮组换行让位。
             div()
-                .flex_1()
+                .flex_grow(1.0)
+                .flex_basis(px(160.0))
                 .min_w_0()
                 .flex()
                 .flex_col()
@@ -1231,9 +1235,12 @@ fn hero(
         .child(
             div()
                 .flex()
-                .flex_none()
+                .flex_wrap()
+                .justify_end()
                 .items_center()
                 .gap(px(8.0))
+                .ml_auto()
+                .max_w_full()
                 .children(
                     shortcut
                         .filter(|s| !s.is_empty())
@@ -1618,8 +1625,8 @@ impl SettingsView {
             .items_center()
             .gap(px(6.0))
             .children(state.map(|state| self.text_input(&state, 96.0)))
-            // 单位栏固定宽度，有无单位的输入框右对齐。
-            .child(div().w(px(28.0)).text_xs().text_color(rgb(col::muted())).child(if suffix.is_empty() { String::new() } else { t(suffix) }))
+            // 单位栏至少 28 像素，有无单位的输入框右对齐；英文单位较长时撑开而不折行。
+            .child(div().min_w(px(28.0)).whitespace_nowrap().text_xs().text_color(rgb(col::muted())).child(if suffix.is_empty() { String::new() } else { t(suffix) }))
     }
 
     /// 解析并按上下限修正后保存；非数字时恢复为当前值。输入框随后在渲染时同步成保存后的值。

@@ -1457,5 +1457,19 @@
   "保存后可测试。": "Save the service to test it.",
   "测试连接": "Test connection",
   "密钥不存在。": "Key not found.",
-  "已开启仍显示未授权时：在“录屏与系统录音”列表中移除 Snap Desk，重新打开应用后再授权。": "Still not granted though enabled? Remove Snap Desk from the Screen & System Audio Recording list, reopen the app and grant it again."
+  "已开启仍显示未授权时：在“录屏与系统录音”列表中移除 Snap Desk，重新打开应用后再授权。": "Still not granted though enabled? Remove Snap Desk from the Screen & System Audio Recording list, reopen the app and grant it again.",
+  "用 ↑ ↓ 调整顺序，改写只影响本次导出。": "Use ↑ ↓ to reorder. Edits only affect this export.",
+  "上移": "Move up",
+  "下移": "Move down",
+  "剪贴板历史不可用。": "Clipboard history is unavailable.",
+  "识别框为识别出的文字位置": "Boxes mark where text was recognized",
+  "超时": "Timeout",
+  "自定义": "Custom",
+  "不记录普通文字输入": "Plain typing is not recorded",
+  "阴影颜色": "Shadow color",
+  "容量上限": "Storage limit",
+  "填写程序文件名，用逗号分隔": "Program file names, separated by commas",
+  "剪贴板中没有文字。": "There is no text on the clipboard.",
+  "天": "days",
+  "秒": "s"
 }
