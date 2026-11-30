@@ -123,8 +123,6 @@ pub struct Target {
     pub app_name: String,
     /// 最小化、托盘隐藏或屏幕外的应用仅参与录屏来源列表，不参与截图吸附。
     pub recording_only: bool,
-    /// 受限的应用图标 PNG Base64，只用于来源菜单。
-    pub icon: Option<String>,
 }
 
 pub struct Desktop {
@@ -210,7 +208,6 @@ impl Elements {
             title: String::new(),
             app_name: String::new(),
             recording_only: false,
-            icon: None,
         });
     }
 }
@@ -334,34 +331,59 @@ pub fn capture_deferred(
     include_cursor: bool,
     snap: bool,
 ) -> Result<(Desktop, Option<windows::AccessibilityRequest>), String> {
+    let mut desktop = capture_screen(primary_only, include_cursor)?;
+    if primary_only || !snap {
+        return Ok((desktop, None));
+    }
+    let snapshot = window_snapshot((desktop.x, desktop.y), desktop.image.dimensions())?;
+    desktop.targets = snapshot.targets;
+    desktop.windows = snapshot.windows;
+    Ok((desktop, Some(snapshot.accessibility)))
+}
+
+/// 一台显示器的画面；屏幕尺寸或坐标与枚举结果不一致时报错，避免拼错位置。
+#[cfg(windows)]
+fn monitor_shot(monitor: &xcap::Monitor, expected: &Display) -> Result<RgbaImage, String> {
+    let shot = monitor.capture_image().map_err(|e| e.to_string())?;
+    let now = (
+        monitor.x().map_err(|e| e.to_string())?,
+        monitor.y().map_err(|e| e.to_string())?,
+        monitor.width().map_err(|e| e.to_string())?,
+        monitor.height().map_err(|e| e.to_string())?,
+    );
+    if now != (expected.x, expected.y, expected.width, expected.height)
+        || shot.dimensions() != (expected.width, expected.height)
+    {
+        return Err("显示器尺寸发生变化或像素坐标不匹配，请重新截图。".into());
+    }
+    Ok(shot)
+}
+
+/// 只拍屏（不枚举窗口）：多台显示器并行抓取后按物理像素拼接；只有一台时直接使用其画面，省去整幅复制。
+#[cfg(windows)]
+pub fn capture_screen(primary_only: bool, include_cursor: bool) -> Result<Desktop, String> {
     let _dpi = windows::PhysicalDpi::enter()?;
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-    let mut displays = Vec::new();
-    for monitor in &monitors {
+    let mut chosen = Vec::new();
+    for monitor in monitors {
         let primary = monitor.is_primary().map_err(|e| e.to_string())?;
         if primary_only && !primary {
             continue;
         }
-        displays.push(Display {
+        let display = Display {
             x: monitor.x().map_err(|e| e.to_string())?,
             y: monitor.y().map_err(|e| e.to_string())?,
             width: monitor.width().map_err(|e| e.to_string())?,
             height: monitor.height().map_err(|e| e.to_string())?,
             primary,
             scale: f64::from(monitor.scale_factor().map_err(|e| e.to_string())?),
-        });
+        };
+        chosen.push((monitor, display));
     }
-    displays.sort_by_key(|d| (d.x, d.y, d.width, d.height));
-    let x = displays
-        .iter()
-        .map(|d| d.x)
-        .min()
-        .ok_or("没有可用显示器。")?;
-    let y = displays
-        .iter()
-        .map(|d| d.y)
-        .min()
-        .ok_or("没有可用显示器。")?;
+    chosen.sort_by_key(|(_, d)| (d.x, d.y, d.width, d.height));
+    let displays: Vec<Display> = chosen.iter().map(|(_, d)| d.clone()).collect();
+    let x = displays.iter().map(|d| d.x).min().ok_or("没有可用显示器。")?;
+    let y = displays.iter().map(|d| d.y).min().ok_or("没有可用显示器。")?;
     let right = displays
         .iter()
         .map(|d| i64::from(d.x) + i64::from(d.width))
@@ -377,37 +399,49 @@ pub fn capture_deferred(
     if u64::from(width) * u64::from(height) > 64_000_000 || width == 0 || height == 0 {
         return Err("虚拟桌面超过 6400 万像素，请降低屏幕分辨率或减少显示器。".into());
     }
-    let mut image = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
-    for monitor in monitors {
-        let mx = monitor.x().map_err(|e| e.to_string())?;
-        let my = monitor.y().map_err(|e| e.to_string())?;
-        let primary = monitor.is_primary().map_err(|e| e.to_string())?;
-        if primary_only && !primary {
-            continue;
+    let mut image = if let [(monitor, display)] = chosen.as_slice() {
+        // 唯一一台显示器的画面就是整个桌面。
+        monitor_shot(monitor, display)?
+    } else {
+        // HMONITOR 不能跨线程传递：各线程按坐标重新找到自己的显示器；DPI 上下文按线程生效，需各自进入。
+        let shots = std::thread::scope(|scope| {
+            let workers: Vec<_> = displays
+                .iter()
+                .map(|display| {
+                    scope.spawn(move || -> Result<RgbaImage, String> {
+                        let _dpi = windows::PhysicalDpi::enter()?;
+                        let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+                        let monitor = monitors
+                            .iter()
+                            .find(|m| {
+                                (m.x().ok(), m.y().ok(), m.width().ok(), m.height().ok())
+                                    == (Some(display.x), Some(display.y), Some(display.width), Some(display.height))
+                            })
+                            .ok_or("显示器尺寸发生变化或像素坐标不匹配，请重新截图。")?;
+                        monitor_shot(monitor, display)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|_| Err("抓取显示器画面时出错。".into())))
+                .collect::<Result<Vec<_>, String>>()
+        })?;
+        let mut image = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        for (shot, display) in shots.iter().zip(&displays) {
+            image::imageops::replace(
+                &mut image,
+                shot,
+                i64::from(display.x) - i64::from(x),
+                i64::from(display.y) - i64::from(y),
+            );
         }
-        let shot = monitor.capture_image().map_err(|e| e.to_string())?;
-        if !displays
-            .iter()
-            .any(|d| (d.x, d.y, d.width, d.height) == (mx, my, shot.width(), shot.height()))
-            || shot.dimensions()
-                != (
-                    monitor.width().map_err(|e| e.to_string())?,
-                    monitor.height().map_err(|e| e.to_string())?,
-                )
-        {
-            return Err("显示器尺寸发生变化或像素坐标不匹配，请重新截图。".into());
-        }
-        image::imageops::replace(
-            &mut image,
-            &shot,
-            i64::from(mx) - i64::from(x),
-            i64::from(my) - i64::from(y),
-        );
-    }
+        image
+    };
     if include_cursor {
         windows::draw_cursor(&mut image, x, y)?;
     }
-    let mut desktop = Desktop {
+    Ok(Desktop {
         image,
         x,
         y,
@@ -415,59 +449,66 @@ pub fn capture_deferred(
         targets: Vec::new(),
         windows: Vec::new(),
         include_cursor,
-    };
-    if !primary_only && snap {
-        // 只为截图吸附枚举可见窗口；录屏直接使用屏幕选区。
-        for window in windows::application_windows()?.into_iter().take(256) {
-            let visible = window.is_visible() && !window.is_minimized().unwrap_or(true);
-            let on_screen = if visible {
-                window
-                    .x()
-                    .and_then(|wx| Ok((wx, window.y()?, window.width()?, window.height()?)))
-                    .ok()
-                    .and_then(|(wx, wy, ww, wh)| clipped(wx, wy, ww, wh, (x, y), (width, height)))
-            } else {
-                None
-            };
-            let Some(rect) = on_screen else {
-                continue;
-            };
-            let index = desktop.windows.len();
-            desktop.targets.push(Target {
-                rect,
-                kind: "window",
-                window_index: index,
-                recording_only: false,
-                icon: window.icon(),
-                title: window
-                    .title()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(160)
-                    .collect(),
-                app_name: window
-                    .app_name()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(80)
-                    .collect(),
-            });
-            if let Some(id) = window.id().ok()
-            {
-                let budget = 4096usize.saturating_sub(desktop.targets.len());
-                desktop.targets.extend(
-                    windows::elements(id, index, rect, (x, y), (width, height))
-                        .into_iter()
-                        .take(budget),
-                );
-            }
-            desktop.windows.push(window);
-        }
-        let request =
-            windows::accessibility_request(&desktop.windows, &desktop.targets, (x, y), (width, height));
-        return Ok((desktop, Some(request)));
+    })
+}
+
+/// 截图吸附用的窗口候选（前后层次顺序）、其 Win32 子控件，以及后台补充 UI Automation 控件的请求。
+#[cfg(windows)]
+pub struct WindowSnapshot {
+    pub targets: Vec<Target>,
+    pub windows: Vec<NativeWindow>,
+    pub accessibility: windows::AccessibilityRequest,
+    /// 枚举结束时的光标位置（全局物理像素），供浮层先显示、候选后到时刷新高亮。
+    pub cursor: Option<(i32, i32)>,
+}
+
+#[cfg(windows)]
+impl WindowSnapshot {
+    /// 悬停探测请求；没有窗口候选时为 None。
+    pub fn hover_probe(&self) -> Option<HoverProbe> {
+        Some(self.accessibility.clone())
+            .filter(|request| request.has_roots())
+            .map(|inner| HoverProbe { inner })
     }
-    Ok((desktop, None))
+}
+
+/// 枚举 `origin`、`size` 所示虚拟桌面内的可见窗口。可在截图浮层显示后再调用：本应用自己的窗口不参与吸附。
+#[cfg(windows)]
+pub fn window_snapshot(origin: (i32, i32), size: (u32, u32)) -> Result<WindowSnapshot, String> {
+    let _dpi = windows::PhysicalDpi::enter()?;
+    let mut targets = Vec::new();
+    let mut found = Vec::new();
+    for window in windows::application_windows()?.into_iter().take(256) {
+        let visible = window.is_visible() && !window.is_minimized().unwrap_or(true);
+        let on_screen = if visible {
+            window
+                .x()
+                .and_then(|wx| Ok((wx, window.y()?, window.width()?, window.height()?)))
+                .ok()
+                .and_then(|(wx, wy, ww, wh)| clipped(wx, wy, ww, wh, origin, size))
+        } else {
+            None
+        };
+        let Some(rect) = on_screen else {
+            continue;
+        };
+        let index = found.len();
+        targets.push(Target {
+            rect,
+            kind: "window",
+            window_index: index,
+            recording_only: false,
+            title: window.title().unwrap_or_default().chars().take(160).collect(),
+            app_name: window.app_name().unwrap_or_default().chars().take(80).collect(),
+        });
+        if let Ok(id) = window.id() {
+            let budget = 4096usize.saturating_sub(targets.len());
+            targets.extend(windows::elements(id, index, rect, origin, size).into_iter().take(budget));
+        }
+        found.push(window);
+    }
+    let accessibility = windows::accessibility_request(&found, &targets, origin, size);
+    Ok(WindowSnapshot { targets, windows: found, accessibility, cursor: windows::cursor_position() })
 }
 
 #[cfg(target_os = "macos")]
@@ -604,7 +645,6 @@ fn snap_windows(desktop: &mut Desktop, scale: f64, size: (u32, u32)) {
             kind: "window",
             window_index: index,
             recording_only: false,
-            icon: None,
             title: window.title().unwrap_or_default().chars().take(160).collect(),
             app_name: window.app_name().unwrap_or_default().chars().take(80).collect(),
         });

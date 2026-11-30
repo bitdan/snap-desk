@@ -536,9 +536,37 @@ struct Grabbed {
     natives: Vec<(Rect, snap_core::capture::NativeWindow)>,
     include_cursor: bool,
     sources: Vec<(Rect, snap_core::export::Source)>,
-    /// Windows：UI Automation 控件候选在浮层显示后再后台补充（控件枚举占拍屏耗时大半）。
-    deferred: Option<Deferred>,
     probe: Option<snap_core::capture::HoverProbe>,
+    /// Windows：只拍了屏，窗口候选在浮层显示后由 [`complete_windows`] 后台枚举、合并
+    /// （之后再补 UI Automation 控件）。
+    pending: bool,
+}
+
+/// 由窗口候选派生的会话数据：吸附候选、录屏窗口来源、原生窗口、文件名变量来源。
+struct WindowParts {
+    targets: Vec<Snap>,
+    windows: Vec<crate::recording::WindowTarget>,
+    natives: Vec<(Rect, snap_core::capture::NativeWindow)>,
+    sources: Vec<(Rect, snap_core::export::Source)>,
+}
+
+fn window_parts(targets: &[snap_core::capture::Target], natives: &[snap_core::capture::NativeWindow]) -> WindowParts {
+    let windows = || targets.iter().filter(|t| t.kind == "window" && !t.recording_only);
+    WindowParts {
+        targets: snap_targets(targets),
+        // 可吸附的顶层窗口及其原生身份（录屏“整个窗口”来源）；读取失败的窗口跳过。
+        windows: windows()
+            .filter_map(|t| {
+                let native = natives.get(t.window_index)?;
+                Some(crate::recording::WindowTarget { rect: t.rect, id: native.id().ok()?, pid: native.pid().ok()? })
+            })
+            .collect(),
+        natives: windows().filter_map(|t| Some((t.rect, natives.get(t.window_index)?.clone()))).collect(),
+        // 文件名变量用的来源窗口（前后层次顺序，最上层在前）。
+        sources: windows()
+            .map(|t| (t.rect, snap_core::export::Source { app: t.app_name.clone(), title: t.title.clone() }))
+            .collect(),
+    }
 }
 
 #[cfg(windows)]
@@ -580,50 +608,108 @@ fn window_name(title: &str, app: &str) -> Option<Arc<str>> {
     Some(name.into())
 }
 
-/// 可吸附的顶层窗口及其原生身份（录屏“整个窗口”来源）；读取失败的窗口跳过。
-fn window_targets(desktop: &snap_core::capture::Desktop) -> Vec<crate::recording::WindowTarget> {
-    desktop
-        .targets
-        .iter()
-        .filter(|t| t.kind == "window" && !t.recording_only)
-        .filter_map(|t| {
-            let native = desktop.windows.get(t.window_index)?;
-            Some(crate::recording::WindowTarget { rect: t.rect, id: native.id().ok()?, pid: native.pid().ok()? })
-        })
-        .collect()
-}
-
 fn grab(include_cursor: bool, snap: bool) -> Result<Grabbed, String> {
+    // Windows 先只拍屏，窗口在浮层显示后再枚举（与创建浮层并行，不推迟首帧）。
     #[cfg(windows)]
-    let (desktop, deferred) = snap_core::capture::capture_deferred(false, include_cursor, snap)?;
+    let desktop = snap_core::capture::capture_screen(false, include_cursor)?;
     #[cfg(not(windows))]
-    let (desktop, deferred) = (snap_core::capture::capture(false, include_cursor, snap)?, None);
+    let desktop = snap_core::capture::capture(false, include_cursor, snap)?;
     let probe = snap_core::capture::hover_probe(&desktop);
-    let natives = desktop
-        .targets
-        .iter()
-        .filter(|t| t.kind == "window" && !t.recording_only)
-        .filter_map(|t| Some((t.rect, desktop.windows.get(t.window_index)?.clone())))
-        .collect();
-    // 文件名变量用的来源窗口（前后层次顺序，最上层在前）。
-    let sources = desktop
-        .targets
-        .iter()
-        .filter(|t| t.kind == "window" && !t.recording_only)
-        .map(|t| (t.rect, snap_core::export::Source { app: t.app_name.clone(), title: t.title.clone() }))
-        .collect();
+    let parts = window_parts(&desktop.targets, &desktop.windows);
     Ok(Grabbed {
-        natives,
-        sources,
+        natives: parts.natives,
+        sources: parts.sources,
         include_cursor: desktop.include_cursor,
-        windows: window_targets(&desktop),
-        targets: snap_targets(&desktop.targets),
+        windows: parts.windows,
+        targets: parts.targets,
         image: desktop.image,
         origin: (desktop.x, desktop.y),
         displays: desktop.displays,
-        deferred,
         probe,
+        pending: cfg!(windows) && snap,
     })
+}
+
+/// 浮层显示后在后台枚举窗口，合并为吸附候选并按当前光标刷新高亮，再补充控件候选。
+/// 会话已结束、已换成别的会话，或正在回放历史截图时丢弃结果。
+#[cfg(windows)]
+async fn complete_windows(cx: &mut AsyncApp, session: Entity<Session>) {
+    let (origin, size) = cx.update(|cx| {
+        let s = session.read(cx);
+        (s.origin, s.image.dimensions())
+    });
+    let started = Instant::now();
+    let result = cx
+        .background_executor()
+        .spawn(async move { snap_core::capture::window_snapshot(origin, size) })
+        .await;
+    let snapshot = match result {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            crate::logging::event("gpui.capture_windows_failed").message(&error).warn();
+            return;
+        }
+    };
+    let request = cx.update(|cx| {
+        if current(cx).is_none_or(|active| active != session) || history::position(cx).is_some() {
+            return None;
+        }
+        session.update(cx, |s, cx| {
+            if s.closed {
+                return None;
+            }
+            let parts = window_parts(&snapshot.targets, &snapshot.windows);
+            s.natives = parts.natives;
+            s.sources = parts.sources;
+            s.window_targets = parts.windows;
+            s.probe = snapshot.hover_probe().map(Arc::new);
+            s.probe_seq += 1;
+            // 窗口候选排在最前，与一次性采集的顺序一致。
+            let earlier = std::mem::replace(&mut s.targets, parts.targets);
+            s.merge_targets(earlier);
+            if let Some((x, y)) = snapshot.cursor {
+                if s.selection.is_none() && s.drag.is_none() {
+                    s.hover_at((i64::from(x - s.origin.0), i64::from(y - s.origin.1)), false);
+                }
+            }
+            log::info!(
+                "event=gpui.capture_windows_completed windows={} targets={} elapsed_ms={}",
+                snapshot.windows.len(),
+                s.targets.len(),
+                started.elapsed().as_millis()
+            );
+            cx.notify();
+            Some(snapshot.accessibility)
+        })
+    });
+    if let Some(request) = request {
+        complete_targets(cx, session, request).await;
+    }
+}
+
+#[cfg(not(windows))]
+async fn complete_windows(_: &mut AsyncApp, _: Entity<Session>) {}
+
+/// 挡在 `window` 上面的窗口（前后层次靠前）与它重叠的部分；这部分画面不属于这个窗口。
+fn covered_by(s: &Session, window: &Snap) -> Vec<Rect> {
+    s.targets
+        .iter()
+        .filter(|t| t.kind == SnapKind::Window && t.window < window.window)
+        .filter_map(|t| selection::intersect(t.rect, window.rect))
+        .collect()
+}
+
+/// 刚隐藏自己的窗口后、拍屏前等桌面合成去掉它们。Windows 先让出一帧（录屏窗口经消息异步隐藏），
+/// 再等两次合成；确认不了时（其他平台、合成器不可用）按 `fallback` 固定等待。
+pub(crate) async fn settle(cx: &mut AsyncApp, fallback: Duration) {
+    let started = Instant::now();
+    let frame = Duration::from_millis(16);
+    cx.background_executor().timer(frame).await;
+    let composed = cx.background_executor().spawn(async { crate::native::wait_for_composition(2) }).await;
+    if !composed {
+        cx.background_executor().timer(fallback.saturating_sub(frame)).await;
+    }
+    log::info!("event=gpui.capture_settled composed={composed} elapsed_ms={}", started.elapsed().as_millis());
 }
 
 /// 鼠标停稳后再探测，移动中不发起跨进程调用。
@@ -651,6 +737,27 @@ fn schedule_probe(session: &Entity<Session>, p: selection::Point, cx: &mut App) 
         if cx.update(|cx| session.read(cx).probe_seq != seq) {
             return;
         }
+        // 鼠标处还没有控件、这个窗口也没算过区域时，按画面识别与控件探测同时开始，
+        // 不必等探测落空再算（首次划分约百毫秒）。探测查到控件时结果仍留作这个窗口的缓存。
+        let rect = window.rect;
+        let early = cx.update(|cx| {
+            let s = session.read(cx);
+            let bare = !selection::snap_levels(&s.targets, p).iter().any(|l| l.kind == SnapKind::Element);
+            let cached = s.regions.as_ref().is_some_and(|(index, _)| *index == window.window);
+            (bare && !cached).then(|| (s.image.clone(), covered_by(s, &window)))
+        });
+        let building = early.map(|(image, covered)| {
+            cx.background_executor().spawn(async move {
+                let started = Instant::now();
+                let regions = Arc::new(snap_core::capture::regions::Regions::build(&image, rect, &covered));
+                log::info!(
+                    "event=gpui.capture_regions_built covered={} elapsed_ms={}",
+                    covered.len(),
+                    started.elapsed().as_millis()
+                );
+                regions
+            })
+        });
         let probe_started = Instant::now();
         let found = match request {
             Some(request) => {
@@ -664,8 +771,15 @@ fn schedule_probe(session: &Entity<Session>, p: selection::Point, cx: &mut App) 
             found.len(),
             probe_started.elapsed().as_millis()
         );
+        let built = match building {
+            Some(task) => Some(task.await),
+            None => None,
+        };
         let visual = cx.update(|cx| {
             session.update(cx, |s, cx| {
+                if let Some(regions) = &built {
+                    s.regions = Some((window.window, regions.clone()));
+                }
                 let added = s.merge_targets(snap_targets(&found));
                 let fresh = s.probe_seq == seq && s.selection.is_none() && s.drag.is_none();
                 if added && fresh && s.hover_at(p, false) {
@@ -676,21 +790,13 @@ fn schedule_probe(session: &Entity<Session>, p: selection::Point, cx: &mut App) 
                 let bare = !selection::snap_levels(&s.targets, p).iter().any(|l| l.kind == SnapKind::Element);
                 (fresh && bare).then(|| {
                     let cached = s.regions.as_ref().filter(|(index, _)| *index == window.window).map(|(_, r)| r.clone());
-                    // 挡在这个窗口上面的窗口（前后层次靠前），它们的画面不属于这个窗口。
-                    let covered: Vec<Rect> = s
-                        .targets
-                        .iter()
-                        .filter(|t| t.kind == SnapKind::Window && t.window < window.window)
-                        .filter_map(|t| selection::intersect(t.rect, window.rect))
-                        .collect();
-                    (s.image.clone(), cached, covered)
+                    (s.image.clone(), cached, covered_by(s, &window))
                 })
             })
         });
         let Some((image, cached, covered)) = visual else {
             return;
         };
-        let rect = window.rect;
         let (regions, levels) = cx
             .background_executor()
             .spawn(async move {
@@ -827,7 +933,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
             shelf || recording || toast
         });
         if hidden {
-            cx.background_executor().timer(Duration::from_millis(120)).await;
+            settle(cx, Duration::from_millis(120)).await;
         }
         let sid = snap_core::diagnostics::report::begin("cap");
         let started = Instant::now();
@@ -840,7 +946,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
             cx.global_mut::<CaptureState>().starting = false;
             match result {
                 Ok(mut grabbed) => {
-                    let deferred = grabbed.deferred.take();
+                    let pending = grabbed.pending;
                     log::info!(
                         "event=gpui.capture_ready sid={} width={} height={} displays={} targets={} capture_ms={capture_ms}",
                         sid.id(),
@@ -911,7 +1017,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         "event=gpui.overlay_shown total_ms={}",
                         started.elapsed().as_millis()
                     );
-                    deferred.map(|request| (session, request))
+                    pending.then_some(session)
                 }
                 Err(error) => {
                     // 失败时记录当前显示器布局与截图选项，排查换屏、改缩放或授权失效。
@@ -929,8 +1035,8 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                 }
             }
         });
-        if let Some((session, request)) = deferred {
-            complete_targets(cx, session, request).await;
+        if let Some(session) = deferred {
+            complete_windows(cx, session).await;
         }
     })
     .detach();

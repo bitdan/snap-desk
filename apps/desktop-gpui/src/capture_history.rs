@@ -342,7 +342,7 @@ pub fn refresh(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         // 等桌面合成去掉浮层再拍屏，与开始截图时收起暂存架的等待相同。
-        cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+        super::settle(cx, std::time::Duration::from_millis(150)).await;
         let started = std::time::Instant::now();
         let result = cx.background_executor().spawn(async move { super::grab(include_cursor, snap) }).await;
         let deferred = cx.update(|cx| {
@@ -353,7 +353,7 @@ pub fn refresh(cx: &mut App) {
             }
             let deferred = match result {
                 Ok(mut grabbed) => {
-                    let deferred = grabbed.deferred.take();
+                    let pending = grabbed.pending;
                     let layout_key = super::recent::layout_key(&grabbed.displays);
                     let (selection, shapes) = {
                         let s = session.read(cx);
@@ -377,11 +377,11 @@ pub fn refresh(cx: &mut App) {
                         s.regions = None;
                     });
                     apply(cx, &session, frame, Arc::new(grabbed.image), grabbed.targets, grabbed.windows, selection, shapes);
-                    deferred
+                    pending
                 }
                 Err(error) => {
                     crate::logging::event("gpui.capture_refresh_failed").message(&error).warn();
-                    None
+                    false
                 }
             };
             // 布局不变时浮层就地换图，需重新显示；重建的浮层本就可见。
@@ -392,10 +392,10 @@ pub fn refresh(cx: &mut App) {
             if let Some(handle) = windows.first() {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
-            deferred.map(|request| (session, request))
+            deferred.then_some(session)
         });
-        if let Some((session, request)) = deferred {
-            super::complete_targets(cx, session, request).await;
+        if let Some(session) = deferred {
+            super::complete_windows(cx, session).await;
         }
     })
     .detach();

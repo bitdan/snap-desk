@@ -51,10 +51,6 @@ fn union(parent: &mut [u32], a: u32, b: u32) {
     }
 }
 
-fn similar(a: &image::Rgba<u8>, b: &image::Rgba<u8>, tolerance: u8) -> bool {
-    a.0[..3].iter().zip(&b.0[..3]).all(|(x, y)| x.abs_diff(*y) <= tolerance)
-}
-
 /// 被上层窗口遮住的像素：不属于任何区域，也不参与连通。
 const COVERED: u32 = u32::MAX;
 
@@ -117,50 +113,57 @@ impl Regions {
         }
         // 宽或高超过 65535 的区域不会出现在屏幕上；前缀和用 u16 省内存。
         let (w, h) = (w.min(u32::from(u16::MAX)), h.min(u32::from(u16::MAX)));
-        let mut rows = vec![0u16; (h * (w + 1)) as usize];
-        let mut columns = vec![0u16; (w * (h + 1)) as usize];
-        let edge = |a: (u32, u32), b: (u32, u32)| {
-            let (ia, ib) = ((a.1 * w + a.0) as usize, (b.1 * w + b.0) as usize);
-            !blocked[ia]
-                && !blocked[ib]
-                && !similar(
-                    image.get_pixel(bounds.x + a.0, bounds.y + a.1),
-                    image.get_pixel(bounds.x + b.0, bounds.y + b.1),
-                    tolerance,
-                )
+        let (wu, hu) = (w as usize, h as usize);
+        // 每对相邻像素只比较一次，按行顺序直接读原始缓冲区：
+        // right[i]：像素 i 与右邻相连；down[i]：与下邻相连。两侧都未被遮住才算。
+        // 两侧都未被遮住但颜色不同，就是一处突变（分界线前缀和用）。
+        let raw = image.as_raw();
+        let stride = image.width() as usize * 4;
+        let origin = bounds.y as usize * stride + bounds.x as usize * 4;
+        let pixel = |x: usize, y: usize| {
+            let at = origin + y * stride + x * 4;
+            [raw[at], raw[at + 1], raw[at + 2]]
         };
-        for k in 0..h.saturating_sub(1) {
-            for x in 0..w {
-                let i = (k * (w + 1) + x) as usize;
-                rows[i + 1] = rows[i] + u16::from(edge((x, k), (x, k + 1)));
+        let near = |a: [u8; 3], b: [u8; 3]| {
+            a[0].abs_diff(b[0]) <= tolerance && a[1].abs_diff(b[1]) <= tolerance && a[2].abs_diff(b[2]) <= tolerance
+        };
+        let mut right = vec![false; wu * hu];
+        let mut down = vec![false; wu * hu];
+        let mut rows = vec![0u16; hu * (wu + 1)];
+        let mut columns = vec![0u16; wu * (hu + 1)];
+        for y in 0..hu {
+            let row = y * wu;
+            for x in 0..wu {
+                let i = row + x;
+                if blocked[i] {
+                    continue;
+                }
+                let here = pixel(x, y);
+                if x + 1 < wu && !blocked[i + 1] {
+                    let same = near(here, pixel(x + 1, y));
+                    right[i] = same;
+                    columns[x * (hu + 1) + y + 1] = u16::from(!same);
+                }
+                if y + 1 < hu && !blocked[i + wu] {
+                    let same = near(here, pixel(x, y + 1));
+                    down[i] = same;
+                    rows[y * (wu + 1) + x + 1] = u16::from(!same);
+                }
             }
         }
-        for k in 0..w.saturating_sub(1) {
-            for y in 0..h {
-                let i = (k * (h + 1) + y) as usize;
-                columns[i + 1] = columns[i] + u16::from(edge((k, y), (k + 1, y)));
+        // 上面只记下每处是否突变，这里就地累加成前缀和。
+        for line in rows.chunks_exact_mut(wu + 1).chain(columns.chunks_exact_mut(hu + 1)) {
+            for j in 1..line.len() {
+                line[j] += line[j - 1];
             }
         }
         let mut parent: Vec<u32> = (0..w * h).collect();
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                if blocked[i as usize] {
-                    continue;
-                }
-                let here = image.get_pixel(bounds.x + x, bounds.y + y);
-                if x + 1 < w
-                    && !blocked[i as usize + 1]
-                    && similar(here, image.get_pixel(bounds.x + x + 1, bounds.y + y), tolerance)
-                {
-                    union(&mut parent, i, i + 1);
-                }
-                if y + 1 < h
-                    && !blocked[(i + w) as usize]
-                    && similar(here, image.get_pixel(bounds.x + x, bounds.y + y + 1), tolerance)
-                {
-                    union(&mut parent, i, i + w);
-                }
+        for i in 0..wu * hu {
+            if right[i] {
+                union(&mut parent, i as u32, i as u32 + 1);
+            }
+            if down[i] {
+                union(&mut parent, i as u32, (i + wu) as u32);
             }
         }
         // 根编号压缩成连续编号，同时累计每个区域的外接矩形。
@@ -172,6 +175,14 @@ impl Regions {
                 let i = y * w + x;
                 if blocked[i as usize] {
                     labels[i as usize] = COVERED;
+                    continue;
+                }
+                // 与左邻相连时必属同一区域，左邻已在本行记入外接矩形，只需右扩，免去一次查根。
+                if x > 0 && right[i as usize - 1] {
+                    let label = labels[i as usize - 1];
+                    labels[i as usize] = label;
+                    let e = &mut edges[label as usize];
+                    e.2 = e.2.max(x);
                     continue;
                 }
                 let root = find(&mut parent, i) as usize;
