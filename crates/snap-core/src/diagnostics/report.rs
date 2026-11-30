@@ -337,7 +337,17 @@ pub fn io_detail(error: &(dyn Error + 'static)) -> Option<(std::io::ErrorKind, O
         }
         current = error.source();
     }
-    kind.map(|kind| (kind, None))
+    // 有的包装（tempfile 的 PathError）在 source() 里跳过了内层 io 错误、字段又是私有的，
+    // 链上拿不到错误码；std 的系统错误文本固定以 `(os error N)` 结尾，退而从文字里取。
+    kind.map(|kind| (kind, os_error_in_text(&error.to_string())))
+}
+
+/// 从错误文字中取 `(os error N)` 的 N（取第一个）。
+fn os_error_in_text(text: &str) -> Option<i32> {
+    let start = text.find("(os error ")? + "(os error ".len();
+    let rest = &text[start..];
+    let end = rest.find(')')?;
+    rest[..end].trim().parse().ok()
 }
 
 /// Windows 路径分隔符写成 `/`（Windows 同样认），避免转义后满屏反斜杠。
@@ -573,6 +583,20 @@ mod tests {
         }
     }
 
+    /// 与 tempfile 3 的 `PathError` 相同：Display 带内层文字，source() 跳过内层 io 错误。
+    #[derive(Debug)]
+    struct HidingPathError(std::io::Error);
+    impl Display for HidingPathError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} at path \"C:\\\\.tmp1\"", self.0)
+        }
+    }
+    impl Error for HidingPathError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.0.source()
+        }
+    }
+
     #[test]
     fn cause_chain_and_io_codes_are_recorded() {
         let error = Outer(std::io::Error::from_raw_os_error(5));
@@ -595,6 +619,16 @@ mod tests {
         assert_eq!(io_detail(&wrapped), Some((std::io::ErrorKind::PermissionDenied, Some(5))));
         let line = report("core.test").cause(&Outer(wrapped)).line();
         assert!(line.contains(" os_error=5 "), "{line}");
+        // tempfile 的 PathError：source() 跳过内层 io 错误，只能从文字里取错误码。
+        let hidden = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            HidingPathError(std::io::Error::from_raw_os_error(1314)),
+        );
+        assert_eq!(io_detail(&hidden).and_then(|d| d.1), Some(1314));
+        let line = report("core.test").cause(&hidden).line();
+        assert!(line.contains(" os_error=1314 "), "{line}");
+        assert_eq!(os_error_in_text("no code here"), None);
+        assert_eq!(os_error_in_text("x (os error -3) y"), Some(-3));
     }
 
     #[test]
