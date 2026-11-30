@@ -192,6 +192,7 @@ pub fn create(
     };
     let image = Arc::new(image);
     let frame = render_image(&image);
+    let transparent = has_transparency(&image);
     let mut weak = None;
     let handle = cx
         .open_window(options, |window, cx| {
@@ -224,6 +225,7 @@ pub fn create(
                 text_input: None,
                 image,
                 frame,
+                transparent,
                 zoom,
                 opacity: restored.map_or(1.0, |(opacity, _)| opacity),
                 locked: restored.is_some_and(|(_, locked)| locked),
@@ -305,6 +307,11 @@ fn pin_shadow(appearance: &PinAppearance) -> Vec<BoxShadow> {
         spread_radius: px(0.0),
         inset: false,
     }]
+}
+
+/// 是否有不完全不透明的像素。
+fn has_transparency(image: &RgbaImage) -> bool {
+    image.pixels().any(|p| p.0[3] < u8::MAX)
 }
 
 fn image_bounds(image: &RgbaImage) -> ImageBounds {
@@ -932,6 +939,8 @@ pub struct Pin {
     text_input: Option<(u64, Entity<TextareaState>)>,
     image: Arc<RgbaImage>,
     frame: Arc<RenderImage>,
+    /// 底图含透明像素（自由/折线/多窗口截图、透明 PNG）：此时不画矩形阴影，否则阴影会从透明处透出来。
+    transparent: bool,
     zoom: f64,
     opacity: f32,
     locked: bool,
@@ -1336,7 +1345,7 @@ impl Pin {
         self.busy = true;
         let (image, original) = (self.image.clone(), self.original.clone());
         cx.spawn(async move |this, cx| {
-            let (image, frame) = cx
+            let (image, frame, transparent) = cx
                 .background_executor()
                 .spawn(async move {
                     let image = if action == Transform::Reset {
@@ -1345,13 +1354,15 @@ impl Pin {
                         Arc::new(core_pins::transform(&image, &original, action))
                     };
                     let frame = render_image(&image);
-                    (image, frame)
+                    let transparent = has_transparency(&image);
+                    (image, frame, transparent)
                 })
                 .await;
             let old = this
                 .update(cx, |pin, cx| {
                     pin.busy = false;
                     pin.image = image;
+                    pin.transparent = transparent;
                     let old = std::mem::replace(&mut pin.frame, frame);
                     pin.editor.crop = image_bounds(&pin.image);
                     pin.editor.reset(shapes);
@@ -2185,7 +2196,10 @@ impl Render for Pin {
             .overflow_hidden()
             .opacity(self.opacity)
             .child(content);
-        stage = stage.shadow(pin_shadow(&self.appearance));
+        // GPUI 的阴影是铺满整块矩形的模糊底色，图片透明处会透出主题色；有透明像素时不画阴影。
+        if !self.transparent {
+            stage = stage.shadow(pin_shadow(&self.appearance));
+        }
         let mut root = div()
             .id("pin")
             .track_focus(&self.focus)
