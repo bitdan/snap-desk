@@ -58,6 +58,8 @@ fn main() {
         log_path.map(|p| p.display().to_string()).unwrap_or_default()
     );
     logging::log_environment();
+    // 诊断自测：仅在设置了 SNAP_DESK_TEST_PANIC 时故意 panic（见 logging::test_panic_from_env）。
+    logging::test_panic_from_env();
 
     native::consume_startup_show_state();
     let (sender, receiver) = mpsc::unbounded();

@@ -317,6 +317,56 @@ pub fn log_environment() {
     environment::log_snapshot("startup", env!("CARGO_PKG_VERSION"));
 }
 
+/// 诊断自测：故意触发的 panic 发生在哪里。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TestPanic {
+    /// 主线程，启动时立即发生，进程随即退出。
+    Main,
+    /// 名为 `test-panic` 的后台线程，应用照常运行。
+    Thread,
+}
+
+/// `SNAP_DESK_TEST_PANIC` 的取值：`1` / `main` → 主线程，`thread` → 后台线程；未设置、空或 `0` 不触发。
+/// 其他取值返回 `Err`（记一条警告后忽略），不让拼错的值意外让应用崩溃。
+fn test_panic_mode(value: Option<&str>) -> Result<Option<TestPanic>, ()> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("0") => Ok(None),
+        Some("1") | Some("main") => Ok(Some(TestPanic::Main)),
+        Some("thread") => Ok(Some(TestPanic::Thread)),
+        Some(_) => Err(()),
+    }
+}
+
+/// 设置了环境变量 `SNAP_DESK_TEST_PANIC` 时故意 panic，用来在 release 构建里实测崩溃记录
+/// （消息、位置、线程、进行中的会话与“程序名+偏移”的调用栈）。未设置时什么也不做。
+/// 在日志初始化与启动环境记录之后调用。
+pub fn test_panic_from_env() {
+    let value = std::env::var("SNAP_DESK_TEST_PANIC").ok();
+    let mode = match test_panic_mode(value.as_deref()) {
+        Ok(Some(mode)) => mode,
+        Ok(None) => return,
+        Err(()) => {
+            event("gpui.test_panic_ignored")
+                .text("value", value.as_deref().unwrap_or(""))
+                .field("expected", "1|main|thread")
+                .warn();
+            return;
+        }
+    };
+    event("gpui.test_panic").field("mode", format!("{mode:?}")).warn();
+    let trigger = || {
+        // 登记一个会话，确认 panic 记录里的 sessions 字段。
+        let _session = report::begin("test");
+        panic!("SNAP_DESK_TEST_PANIC: deliberate test panic");
+    };
+    match mode {
+        TestPanic::Main => trigger(),
+        TestPanic::Thread => {
+            let _ = std::thread::Builder::new().name("test-panic".into()).spawn(trigger);
+        }
+    }
+}
+
 /// GPUI 框架已知无害的错误日志（目标为空）：关闭窗口后迟到的激活 / 悬停状态通知找不到窗口；
 /// 未安装 DirectX 调试层时取调试接口失败（随后另有 WARN 说明）。它们不代表故障，只会淹没真正的错误。
 fn benign(record: &log::Record) -> bool {
@@ -333,6 +383,17 @@ fn benign(record: &log::Record) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_panic_switch_needs_an_explicit_value() {
+        assert_eq!(test_panic_mode(None), Ok(None));
+        assert_eq!(test_panic_mode(Some("")), Ok(None));
+        assert_eq!(test_panic_mode(Some("0")), Ok(None));
+        assert_eq!(test_panic_mode(Some("1")), Ok(Some(TestPanic::Main)));
+        assert_eq!(test_panic_mode(Some(" Main ")), Ok(Some(TestPanic::Main)));
+        assert_eq!(test_panic_mode(Some("thread")), Ok(Some(TestPanic::Thread)));
+        assert_eq!(test_panic_mode(Some("yes")), Err(()));
+    }
 
     #[test]
     fn filters_only_known_framework_noise() {
