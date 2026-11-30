@@ -333,20 +333,30 @@ pub fn refresh(cx: &mut App) {
     }
     let include_cursor = session.read(cx).include_cursor;
     let snap = crate::shell::settings(cx).screenshot_snap;
-    let windows = session.update(cx, |s, _| {
+    // 不隐藏浮层：先撤掉选区外的遮罩重绘，再连同选框、工具栏一起截屏。遮罩若留着，
+    // 每按一次就多压一层半透明黑，画面越来越暗。
+    session.update(cx, |s, cx| {
         s.busy = true;
-        s.windows.clone()
+        s.unmasked = true;
+        cx.notify();
     });
-    for handle in &windows {
-        let _ = handle.update(cx, |_, window, _| crate::native::set_visible(window, false));
-    }
     cx.spawn(async move |cx| {
-        // 等桌面合成去掉浮层再拍屏，与开始截图时收起暂存架的等待相同。
-        super::settle(cx, std::time::Duration::from_millis(150)).await;
+        // 等撤掉遮罩的一帧合成上屏。浮层是 DirectComposition 透明窗口，两次 DwmFlush 后截屏仍可能
+        // 拿到上一帧，因此在合成等待之外至少等满 150 毫秒。
+        let redrawn = std::time::Instant::now();
+        let minimum = std::time::Duration::from_millis(150);
+        super::settle(cx, minimum).await;
+        if let Some(rest) = minimum.checked_sub(redrawn.elapsed()) {
+            cx.background_executor().timer(rest).await;
+        }
         let started = std::time::Instant::now();
         let result = cx.background_executor().spawn(async move { super::grab(include_cursor, snap) }).await;
         let deferred = cx.update(|cx| {
-            session.update(cx, |s, _| s.busy = false);
+            session.update(cx, |s, cx| {
+                s.busy = false;
+                s.unmasked = false;
+                cx.notify();
+            });
             // 拍屏期间会话可能已被取消。
             if current(cx).is_none_or(|active| active != session) {
                 return None;
@@ -355,11 +365,8 @@ pub fn refresh(cx: &mut App) {
                 Ok(mut grabbed) => {
                     let pending = grabbed.pending;
                     let layout_key = super::recent::layout_key(&grabbed.displays);
-                    let (selection, shapes) = {
-                        let s = session.read(cx);
-                        let same = s.layout_key == layout_key && s.origin == grabbed.origin && s.displays.len() == grabbed.displays.len();
-                        if same { (s.selection, s.editor.shapes().to_vec()) } else { (None, Vec::new()) }
-                    };
+                    // 原来的选框、标注已经画进新画面，再叠一份会重影：从空选区开始重新框选。
+                    let (selection, shapes) = (None, Vec::new());
                     log::info!(
                         "event=gpui.capture_refreshed width={} height={} kept_selection={} capture_ms={}",
                         grabbed.image.width(),
