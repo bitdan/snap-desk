@@ -760,6 +760,10 @@ pub fn set_overlays_visible(cx: &mut App, visible: bool) -> bool {
     cx.defer(move |cx| {
         for handle in handles {
             let _ = handle.update(cx, |_, window, _| {
+                // 为截图收起时不播放淡出动画，截图只需等一两次桌面合成。
+                if !visible {
+                    crate::native::disable_transitions(window);
+                }
                 if let Err(error) = crate::native::set_visible_async(window, visible) {
                     crate::logging::event("gpui.recording_overlay_visibility_failed").message(&error).warn();
                 }

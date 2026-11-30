@@ -137,6 +137,10 @@ pub fn suspend(cx: &mut App) -> bool {
     let previous = state.suspended.unwrap_or(false);
     state.suspended = Some(previous || visible);
     if visible {
+        // 不播放淡出动画，截图只需等一两次桌面合成。
+        if let Some(handle) = cx.global::<ShelfState>().window {
+            let _ = handle.update(cx, |_, window, _| crate::native::disable_transitions(window));
+        }
         hide(cx);
     }
     visible

@@ -115,5 +115,11 @@ pub fn dismiss(cx: &mut App) -> bool {
     let Some(handle) = cx.default_global::<Current>().0.take() else {
         return false;
     };
-    handle.update(cx, |_, window, _| window.remove_window()).is_ok()
+    // 截图前收起：不播放淡出动画，截图只需等一两次桌面合成。
+    handle
+        .update(cx, |_, window, _| {
+            crate::native::disable_transitions(window);
+            window.remove_window();
+        })
+        .is_ok()
 }

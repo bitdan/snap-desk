@@ -352,7 +352,6 @@ fn capture_wayland(include_cursor: bool, snap: bool) -> Result<Desktop, String> 
             kind: "window",
             window_index: targets.len(),
             recording_only: false,
-            icon: None,
             title: window.title,
             app_name: window.app,
         });
@@ -500,7 +499,6 @@ fn snap_windows(x11: &X11, desktop: &mut Desktop, size: (u32, u32)) {
             kind: "window",
             window_index: index,
             recording_only: false,
-            icon: None,
             title: window
                 .title()
                 .unwrap_or_default()

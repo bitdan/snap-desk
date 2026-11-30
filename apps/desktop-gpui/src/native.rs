@@ -132,6 +132,21 @@ pub fn frameless(window: &Window) {
 
 /// 关掉 DWM 的窗口打开/关闭过渡。系统开启“最小化和最大化时显示窗口动画”（默认开启）时，
 /// 窗口销毁会淡出约 0.2 秒；全屏的截图浮层淡出时，冻结画面叠在实际桌面上，看起来像闪了一下（issue #111）。
+/// 等桌面合成器完成 `passes` 次合成（Windows `DwmFlush`，每次约一帧）；阻塞，应在后台线程调用。
+/// 隐藏窗口后据此确认画面里已没有它们，比固定等待更短也更可靠。其他平台或调用失败时返回 false。
+pub fn wait_for_composition(passes: u32) -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: DwmFlush 没有参数，只阻塞当前线程直到下一次合成。
+        (0..passes).all(|_| unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = passes;
+        false
+    }
+}
+
 pub fn disable_transitions(window: &Window) {
     #[cfg(windows)]
     {
