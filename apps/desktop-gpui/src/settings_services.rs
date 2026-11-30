@@ -34,9 +34,9 @@ impl Brand {
         }
     }
 
-    /// 单色图标随文字色着色；彩色图标按原色绘制。
+    /// 单色图标随文字色着色（DeepL 标志是单色深蓝，按原色画在深色主题上看不见）；彩色图标按原色绘制。
     fn monochrome(self) -> bool {
-        matches!(self, Brand::Groq | Brand::Ollama | Brand::Openai)
+        matches!(self, Brand::Deepl | Brand::Groq | Brand::Ollama | Brand::Openai)
     }
 
     fn image(self) -> Arc<Image> {
