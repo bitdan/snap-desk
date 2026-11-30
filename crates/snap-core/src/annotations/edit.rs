@@ -2,7 +2,7 @@
 //!
 //! 供截图与贴图共用。
 //! 坐标全部是原图物理像素；`crop` 是允许编辑的范围（截图选区或贴图整图）。
-use super::{Annotation, ArrowHeads, Fill, Kind, Point};
+use super::{Annotation, ArrowHeads, ArrowTip, Fill, Kind, Point};
 use std::collections::HashSet;
 
 /// 原图像素中的浮点矩形；宽高非负。
@@ -38,7 +38,7 @@ pub fn clamp(value: f64, min: f64, max: f64) -> f64 {
     max.min(min.max(value))
 }
 
-/// 缩放手柄：外接矩形八个方位，直线与箭头改用起点/终点。
+/// 缩放手柄：外接矩形八个方位，直线与箭头改用起点/终点；箭头另有曲线中点的弯曲手柄。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
     NW,
@@ -51,6 +51,8 @@ pub enum Handle {
     W,
     Start,
     End,
+    /// 箭头曲线中点：拖动它把箭头弯成二次贝塞尔曲线。
+    Control,
 }
 
 impl Handle {
@@ -76,7 +78,7 @@ impl Handle {
             Self::S => (0.5, 1.0),
             Self::SW => (0.0, 1.0),
             Self::W => (0.0, 0.5),
-            Self::Start | Self::End => (0.0, 0.0),
+            Self::Start | Self::End | Self::Control => (0.0, 0.0),
         };
         Point {
             x: b.x + b.width * fx,
@@ -135,13 +137,95 @@ pub fn resize_bounds(b: Bounds, handle: Handle, p: Point) -> Bounds {
     normalize(a, c)
 }
 
-/// 路径类标注取全部路径点，其他取起止点。
+/// 箭头曲线中点（t = 0.5）：弯曲手柄的位置；直线箭头为两端点的中点。
+pub fn curve_midpoint(shape: &Annotation) -> Point {
+    let (a, b) = (shape.start, shape.end);
+    let c = shape.control.unwrap_or(Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 });
+    Point {
+        x: 0.25 * a.x + 0.5 * c.x + 0.25 * b.x,
+        y: 0.25 * a.y + 0.5 * c.y + 0.25 * b.y,
+    }
+}
+
+/// 让曲线在 t = 0.5 处经过 `m` 的控制点；离直线中点不到 2 像素时视为拉直，返回 None。
+pub fn control_through(start: Point, end: Point, m: Point) -> Option<Point> {
+    let mid = Point { x: (start.x + end.x) / 2.0, y: (start.y + end.y) / 2.0 };
+    ((m.x - mid.x).hypot(m.y - mid.y) >= 2.0).then_some(Point { x: 2.0 * m.x - mid.x, y: 2.0 * m.y - mid.y })
+}
+
+/// 箭头主线经过的点：直线为起止两点，曲线按长度采样二次贝塞尔曲线（约每 4 像素一段）。
+/// 其他标注返回起止两点。
+pub fn curve_points(shape: &Annotation) -> Vec<Point> {
+    let (a, b) = (shape.start, shape.end);
+    let Some(c) = shape.control.filter(|_| shape.kind == Kind::Arrow) else {
+        return vec![a, b];
+    };
+    let length = (c.x - a.x).hypot(c.y - a.y) + (b.x - c.x).hypot(b.y - c.y);
+    let count = ((length / 4.0).ceil() as usize).clamp(8, 512);
+    (0..=count)
+        .map(|i| {
+            let t = i as f64 / count as f64;
+            let u = 1.0 - t;
+            Point {
+                x: u * u * a.x + 2.0 * u * t * c.x + t * t * b.x,
+                y: u * u * a.y + 2.0 * u * t * c.y + t * t * b.y,
+            }
+        })
+        .collect()
+}
+
+/// 闭合头部（实心、轮廓）时把主线两端缩到三角形底边，避免线头从尖端或空心三角里露出来。
+pub fn trim_tips(shape: &Annotation, mut points: Vec<Point>) -> Vec<Point> {
+    if shape.kind != Kind::Arrow || shape.arrow_tip == ArrowTip::Open || points.len() < 2 {
+        return points;
+    }
+    let size = tip_size(shape);
+    let (at_end, at_start) = match shape.arrow_heads {
+        ArrowHeads::End => (true, false),
+        ArrowHeads::Start => (false, true),
+        ArrowHeads::Both | ArrowHeads::Dimension => (true, true),
+    };
+    if at_end {
+        points = trim_from_end(points, size);
+    }
+    if at_start {
+        points.reverse();
+        points = trim_from_end(points, size);
+        points.reverse();
+    }
+    points
+}
+
+/// 从折线末端剪掉 `length` 长度；不足时只留起点。
+fn trim_from_end(mut points: Vec<Point>, mut length: f64) -> Vec<Point> {
+    while points.len() >= 2 && length > 0.0 {
+        let b = points[points.len() - 1];
+        let a = points[points.len() - 2];
+        let segment = (b.x - a.x).hypot(b.y - a.y);
+        if segment > length {
+            let t = (segment - length) / segment;
+            let last = points.len() - 1;
+            points[last] = Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+            return points;
+        }
+        length -= segment;
+        points.pop();
+    }
+    if points.len() < 2 {
+        let p = points[0];
+        points.push(p);
+    }
+    points
+}
+
+/// 路径类标注取全部路径点，曲线箭头取曲线采样点，其他取起止点。
 pub fn bounds(shape: &Annotation) -> Bounds {
-    let pair = [shape.start, shape.end];
-    let points: &[Point] = if shape.points.is_empty() {
-        &pair
-    } else {
+    let curve;
+    let points: &[Point] = if !shape.points.is_empty() {
         &shape.points
+    } else {
+        curve = curve_points(shape);
+        &curve
     };
     let (mut left, mut top) = (f64::INFINITY, f64::INFINITY);
     let (mut right, mut bottom) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -176,6 +260,7 @@ pub fn map_shape(shape: &Annotation, map: impl Fn(Point) -> Point) -> Annotation
         start: map(shape.start),
         end: map(shape.end),
         points: shape.points.iter().copied().map(&map).collect(),
+        control: shape.control.map(&map),
         ..shape.clone()
     }
 }
@@ -203,6 +288,10 @@ pub fn resize_shape(shape: &Annotation, handle: Handle, p: Point, crop: Bounds) 
             end: p,
             ..shape.clone()
         },
+        Handle::Control => Annotation {
+            control: control_through(shape.start, shape.end, p),
+            ..shape.clone()
+        },
         _ => {
             let b = bounds(shape);
             let next = resize_bounds(b, handle, p);
@@ -225,9 +314,12 @@ pub fn resize_shape(shape: &Annotation, handle: Handle, p: Point, crop: Bounds) 
 }
 
 /// 箭头头部 `(尖端, 两翼端点)`：单向在终点，反向在起点，双向与尺寸标注线两端都有；`render` 与命中测试共用。
+/// 曲线箭头的头部沿端点处的切线方向（从控制点指向端点）。
 pub fn arrow_heads(shape: &Annotation) -> Vec<(Point, [Point; 2])> {
-    let end = (shape.end, wings(shape.start, shape.end, shape.width));
-    let start = (shape.start, wings(shape.end, shape.start, shape.width));
+    let (a, b) = (shape.start, shape.end);
+    let size = tip_size(shape);
+    let end = (b, wings(direction_from(shape, b, a), b, size));
+    let start = (a, wings(direction_from(shape, a, b), a, size));
     match shape.arrow_heads {
         ArrowHeads::End => vec![end],
         ArrowHeads::Start => vec![start],
@@ -241,27 +333,40 @@ pub fn dimension_ticks(shape: &Annotation) -> Vec<(Point, Point)> {
         return Vec::new();
     }
     let (a, b) = (shape.start, shape.end);
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let length = dx.hypot(dy);
-    if length == 0.0 {
-        return Vec::new();
-    }
     let half = (shape.width * 4.0).max(10.0) * 1.2;
-    let (nx, ny) = (-dy / length * half, dx / length * half);
-    [a, b]
+    // 每端的界线垂直于该端点处的切线；直线时就是主线方向。
+    [(a, direction_from(shape, a, b)), (b, direction_from(shape, b, a))]
         .into_iter()
-        .map(|p| (Point { x: p.x + nx, y: p.y + ny }, Point { x: p.x - nx, y: p.y - ny }))
+        .filter_map(|(p, from)| {
+            let (dx, dy) = (p.x - from.x, p.y - from.y);
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                return None;
+            }
+            let (nx, ny) = (-dy / length * half, dx / length * half);
+            Some((Point { x: p.x + nx, y: p.y + ny }, Point { x: p.x - nx, y: p.y - ny }))
+        })
         .collect()
 }
 
-/// 从 `a` 指向尖端 `b` 的两翼端点。短箭头的翼不超过主线长度的 45%，双向箭头两端合计也不会重叠。
-fn wings(a: Point, b: Point, width: f64) -> [Point; 2] {
+/// 端点 `p` 处切线的来向：曲线为控制点（与端点重合时退回另一端），直线为另一端 `other`。
+fn direction_from(shape: &Annotation, p: Point, other: Point) -> Point {
+    shape.control.filter(|c| shape.kind == Kind::Arrow && (c.x, c.y) != (p.x, p.y)).unwrap_or(other)
+}
+
+/// 箭头翼长：随线宽变大，至少 10 像素；短箭头的翼不超过两端点距离的 45%，双向箭头两端合计也不会重叠。
+fn tip_size(shape: &Annotation) -> f64 {
+    let chord = (shape.end.x - shape.start.x).hypot(shape.end.y - shape.start.y);
+    (shape.width * 4.0).max(10.0).min(chord * 0.45)
+}
+
+/// 从 `a` 方向指向尖端 `b` 的两翼端点，翼长 `size`。
+fn wings(a: Point, b: Point, size: f64) -> [Point; 2] {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let length = dx.hypot(dy);
-    if length == 0.0 {
+    if length == 0.0 || size <= 0.0 {
         return [b, b];
     }
-    let size = (width * 4.0).max(10.0).min(length * 0.45);
     let (ux, uy) = (dx / length, dy / length);
     [
         Point {
@@ -308,7 +413,7 @@ pub fn hit_test(
                 .any(|w| segment_distance(p, w[0], w[1]) <= t);
         }
         if matches!(s.kind, Kind::Line | Kind::Arrow) {
-            return segment_distance(p, s.start, s.end) <= t
+            return curve_points(s).windows(2).any(|w| segment_distance(p, w[0], w[1]) <= t)
                 || (matches!(s.kind, Kind::Arrow)
                     && arrow_heads(s).iter().any(|(tip, wings)| {
                         wings.iter().any(|w| segment_distance(p, *w, *tip) <= t)
@@ -423,6 +528,11 @@ pub fn same_shape(a: &Annotation, b: &Annotation) -> bool {
         && a.font_family == b.font_family
         && a.line_style == b.line_style
         && a.arrow_heads == b.arrow_heads
+        && a.arrow_tip == b.arrow_tip
+        && match (a.control, b.control) {
+            (Some(x), Some(y)) => point(x, y),
+            (x, y) => x.is_none() && y.is_none(),
+        }
         && a.fill == b.fill
         && a.corner_radius == b.corner_radius
         && a.background == b.background
@@ -525,6 +635,8 @@ mod tests {
             raster: None,
             line_style: Default::default(),
             arrow_heads: Default::default(),
+            arrow_tip: Default::default(),
+            control: None,
             fill: Default::default(),
             corner_radius: 0.0,
             background: None,

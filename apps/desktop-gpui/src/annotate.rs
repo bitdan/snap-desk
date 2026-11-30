@@ -10,7 +10,7 @@
 use gpui_kit::{component::Icon, *};
 use image::RgbaImage;
 use snap_core::annotations::{
-    self, Annotation, ArrowHeads, Fill, Kind, LineStyle, Point,
+    self, Annotation, ArrowHeads, ArrowTip, Fill, Kind, LineStyle, Point,
     edit::{self, Bounds, Handle, History},
     raster,
 };
@@ -218,6 +218,9 @@ pub mod icons {
     icon!(ARROW_BOTH, "move-horizontal");
     icon!(ARROW_START, "move-left");
     icon!(ARROW_DIMENSION, "dimension");
+    icon!(ARROW_TIP_OPEN, "arrow-tip-open");
+    icon!(ARROW_TIP_SOLID, "arrow-tip-solid");
+    icon!(ARROW_TIP_OUTLINE, "arrow-tip-outline");
 }
 
 /// 样式条“圆角”按钮使用的半径（原图物理像素）。
@@ -237,6 +240,7 @@ pub struct Style {
     /// 线型、箭头、填充、圆角在切换工具后保留，只作用于支持它们的图形。
     pub line_style: LineStyle,
     pub arrow_heads: ArrowHeads,
+    pub arrow_tip: ArrowTip,
     pub fill: Fill,
     pub corner_radius: f64,
     pub text_background: bool,
@@ -254,6 +258,7 @@ impl Default for Style {
             font_family: "sans".into(),
             line_style: LineStyle::Solid,
             arrow_heads: ArrowHeads::End,
+            arrow_tip: ArrowTip::Open,
             fill: Fill::None,
             corner_radius: 0.0,
             text_background: false,
@@ -273,6 +278,7 @@ pub enum StylePatch {
     FontFamily(String),
     LineStyle(LineStyle),
     ArrowHeads(ArrowHeads),
+    ArrowTip(ArrowTip),
     Fill(Fill),
     CornerRadius(f64),
     TextBackground(bool),
@@ -495,6 +501,7 @@ impl Editor {
             }
             if s.kind == Kind::Arrow {
                 self.style.arrow_heads = s.arrow_heads;
+                self.style.arrow_tip = s.arrow_tip;
             }
             if s.kind.has_fill() {
                 self.style.fill = s.fill;
@@ -558,8 +565,11 @@ impl Editor {
         let shape = self.shapes().get(self.selected?)?;
         let near = |q: Point| (p.x - q.x).abs() <= tolerance && (p.y - q.y).abs() <= tolerance;
         if edit::uses_endpoints(shape.kind) {
+            // 端点优先：极短的箭头上弯曲手柄与端点重叠时仍能拖动端点。
+            let bend = (shape.kind == Kind::Arrow).then(|| (Handle::Control, edit::curve_midpoint(shape)));
             return [(Handle::Start, shape.start), (Handle::End, shape.end)]
                 .into_iter()
+                .chain(bend)
                 .find(|(_, q)| near(*q))
                 .map(|(h, _)| h);
         }
@@ -652,6 +662,8 @@ impl Editor {
             raster: None,
             line_style: if kind.has_line_style() { self.style.line_style } else { LineStyle::Solid },
             arrow_heads: if kind == Kind::Arrow { self.style.arrow_heads } else { ArrowHeads::End },
+            arrow_tip: if kind == Kind::Arrow { self.style.arrow_tip } else { ArrowTip::Open },
+            control: None,
             fill: if kind.has_fill() { self.style.fill } else { Fill::None },
             corner_radius: if kind == Kind::Rectangle { self.style.corner_radius } else { 0.0 },
             background: None,
@@ -719,6 +731,8 @@ impl Editor {
             raster: None,
             line_style: LineStyle::Solid,
             arrow_heads: ArrowHeads::End,
+            arrow_tip: Default::default(),
+            control: None,
             fill: Fill::None,
             corner_radius: 0.0,
             background: None,
@@ -1025,6 +1039,7 @@ impl Editor {
             StylePatch::FontFamily(family) => s.font_family = family.clone(),
             StylePatch::LineStyle(value) => s.line_style = *value,
             StylePatch::ArrowHeads(value) => s.arrow_heads = *value,
+            StylePatch::ArrowTip(value) => s.arrow_tip = *value,
             StylePatch::Fill(value) => s.fill = *value,
             StylePatch::CornerRadius(radius) => s.corner_radius = radius.clamp(0.0, annotations::MAX_CORNER_RADIUS),
             StylePatch::TextBackground(on) => s.text_background = *on,
@@ -1046,10 +1061,12 @@ impl Editor {
             StylePatch::FontFamily(_) => shape.font_family = Some(style.font_family.clone()),
             StylePatch::LineStyle(_) if shape.kind.has_line_style() => shape.line_style = style.line_style,
             StylePatch::ArrowHeads(_) if shape.kind == Kind::Arrow => shape.arrow_heads = style.arrow_heads,
+            StylePatch::ArrowTip(_) if shape.kind == Kind::Arrow => shape.arrow_tip = style.arrow_tip,
             StylePatch::Fill(_) if shape.kind.has_fill() => shape.fill = style.fill,
             StylePatch::CornerRadius(_) if shape.kind == Kind::Rectangle => shape.corner_radius = style.corner_radius,
             StylePatch::LineStyle(_)
             | StylePatch::ArrowHeads(_)
+            | StylePatch::ArrowTip(_)
             | StylePatch::Fill(_)
             | StylePatch::CornerRadius(_)
             | StylePatch::TextBackground(_)
@@ -1822,6 +1839,16 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
                 let b = sample_button(("annotation-arrow-heads", index), (props.text)(name), pressed, icon(data, sample(pressed)));
                 group = group.child(on(b, Action::Style(StylePatch::ArrowHeads(value)), enabled, host));
             }
+            group = group.child(divider());
+            for (index, (value, name, data)) in [
+                (ArrowTip::Open, "线条箭头", icons::ARROW_TIP_OPEN),
+                (ArrowTip::Solid, "实心箭头", icons::ARROW_TIP_SOLID),
+                (ArrowTip::Outline, "轮廓箭头", icons::ARROW_TIP_OUTLINE),
+            ].into_iter().enumerate() {
+                let pressed = e.style.arrow_tip == value;
+                let b = sample_button(("annotation-arrow-tip", index), (props.text)(name), pressed, icon(data, sample(pressed)));
+                group = group.child(on(b, Action::Style(StylePatch::ArrowTip(value)), enabled, host));
+            }
         }
         row = row.child(group);
     }
@@ -1944,7 +1971,8 @@ pub fn options_width(editor: &Editor) -> f32 {
         Some(kind) => {
             groups.push(100.0);
             if kind.has_line_style() {
-                groups.push(if kind == Kind::Arrow { 140.0 } else { 80.0 });
+                // 箭头另有头部位置与头部形状两组。
+                groups.push(if kind == Kind::Arrow { 200.0 } else { 80.0 });
             }
             if kind.has_fill() {
                 groups.push(if kind == Kind::Rectangle { 140.0 } else { 80.0 });
@@ -2036,6 +2064,22 @@ pub fn selection_overlay(editor: &Editor, map: &dyn Fn(Point) -> gpui_kit::Point
                 .into_any_element(),
         );
     }
+    // 箭头的弯曲手柄画在曲线中点，用实心小方块与端点区分。
+    if shape.kind == Kind::Arrow {
+        let q = map(edit::curve_midpoint(shape));
+        elements.push(
+            div()
+                .absolute()
+                .left(q.x - px(4.0))
+                .top(q.y - px(4.0))
+                .size(px(8.0))
+                .rounded_sm()
+                .bg(rgb(0x2f80ff))
+                .border_1()
+                .border_color(rgb(0xffffff))
+                .into_any_element(),
+        );
+    }
     elements
 }
 
@@ -2050,7 +2094,7 @@ pub fn user_font() -> Option<Vec<u8>> {
 mod tests {
     // 不能 `use super::*`：gpui 的 `test` 宏会遮蔽标准库 #[test]。
     use super::{
-        ArrowHeads, Bounds, Editor, Fill, Handle, Kind, Layers, LineStyle, Point, ROUNDED_RADIUS, RgbaImage, StylePatch, Tool,
+        ArrowHeads, ArrowTip, Bounds, Editor, Fill, Handle, Kind, Layers, LineStyle, Point, ROUNDED_RADIUS, RgbaImage, StylePatch, Tool,
         UiAction, annotations, options_width, raster, text_input_colors,
     };
 
@@ -2335,6 +2379,29 @@ mod tests {
         let rectangle = options_width(&e);
         e.set_tool(Tool::Pen);
         assert!(rectangle > options_width(&e));
+    }
+
+    #[test]
+    fn arrow_tip_style_applies_and_middle_handle_bends_the_arrow() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Arrow);
+        e.style(StylePatch::ArrowTip(ArrowTip::Solid));
+        e.begin(p(20.0, 60.0), 6.0, None, false);
+        e.drag(p(120.0, 60.0));
+        e.finish(false);
+        assert_eq!(e.shapes()[0].arrow_tip, ArrowTip::Solid);
+        e.set_tool(Tool::Edit);
+        e.select(Some(0));
+        assert_eq!(e.handle_at(p(70.0, 60.0), 6.0), Some(Handle::Control));
+        assert_eq!(e.handle_at(p(120.0, 60.0), 6.0), Some(Handle::End));
+        e.begin(p(70.0, 60.0), 6.0, e.handle_at(p(70.0, 60.0), 6.0), false);
+        e.drag(p(70.0, 30.0));
+        e.finish(false);
+        let control = e.shapes()[0].control.expect("arrow is bent");
+        assert_eq!((control.x, control.y), (70.0, 0.0));
+        annotations::validate(e.shapes(), 200, 100).unwrap();
+        e.undo();
+        assert!(e.shapes()[0].control.is_none());
     }
 
     #[test]

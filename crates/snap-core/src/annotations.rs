@@ -79,6 +79,16 @@ pub enum ArrowHeads {
     Dimension,
 }
 
+/// 箭头头部的形状：开口（两条翼线，旧数据的唯一形态）、实心三角、空心三角轮廓。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowTip {
+    #[default]
+    Open,
+    Solid,
+    Outline,
+}
+
 /// 矩形、椭圆的内部填充，颜色与描边相同；半透明按 [`FILL_TRANSLUCENT`] 覆盖，再乘标注不透明度。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,6 +146,12 @@ pub struct Annotation {
     /// 只用于箭头。
     #[serde(default, skip_serializing_if = "is_default")]
     pub arrow_heads: ArrowHeads,
+    /// 只用于箭头：头部形状。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub arrow_tip: ArrowTip,
+    /// 只用于箭头：二次贝塞尔曲线的控制点（原图像素）；None 为直线箭头。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Point>,
     /// 只用于 [`Kind::has_fill`] 的图形。
     #[serde(default, skip_serializing_if = "is_default")]
     pub fill: Fill,
@@ -292,11 +308,15 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
         }
         // 样式只接受对该类型有意义的取值，避免历史里留下界面无法显示或编辑的状态。
         if (s.line_style != LineStyle::Solid && !s.kind.has_line_style())
-            || (s.arrow_heads != ArrowHeads::End && s.kind != Kind::Arrow)
+            || ((s.arrow_heads != ArrowHeads::End || s.arrow_tip != ArrowTip::Open || s.control.is_some())
+                && s.kind != Kind::Arrow)
             || (s.fill != Fill::None && !s.kind.has_fill())
             || ((s.background.is_some() || s.outline.is_some()) && s.kind != Kind::Text)
         {
             return Err("此标注类型不支持所选样式。".into());
+        }
+        if s.control.is_some_and(|c| !c.x.is_finite() || !c.y.is_finite()) {
+            return Err("箭头控制点无效。".into());
         }
         if !s.corner_radius.is_finite()
             || !(0.0..=MAX_CORNER_RADIUS).contains(&s.corner_radius)
@@ -333,10 +353,50 @@ fn segments(s: &Annotation) -> Vec<(Point, Point)> {
     if matches!(s.kind, Kind::Arrow) {
         for (tip, wings) in edit::arrow_heads(s) {
             out.extend(wings.map(|wing| (wing, tip)));
+            // 实心与轮廓箭头是闭合三角形，补上底边。
+            if s.arrow_tip != ArrowTip::Open {
+                out.push((wings[0], wings[1]));
+            }
         }
         out.extend(edit::dimension_ticks(s));
     }
     out
+}
+
+/// 实心箭头头部的三角形填充（覆盖率写入 `mask`，新覆盖的像素记入 `touched`）。
+/// 三角形边缘由描边负责抗锯齿，内部按像素中心判断即可。
+fn fill_arrow_tips(image: &RgbaImage, s: &Annotation, origin: Point, mask: &mut [u8], touched: &mut Vec<usize>) {
+    if s.kind != Kind::Arrow || s.arrow_tip != ArrowTip::Solid {
+        return;
+    }
+    let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+    for (tip, [p, q]) in edit::arrow_heads(s) {
+        let tri = [tip, p, q].map(|v| Point { x: v.x - origin.x, y: v.y - origin.y });
+        let left = tri.iter().map(|v| v.x).fold(f64::INFINITY, f64::min).floor().max(0.0);
+        let right = tri.iter().map(|v| v.x).fold(f64::NEG_INFINITY, f64::max).ceil().min(w);
+        let top = tri.iter().map(|v| v.y).fold(f64::INFINITY, f64::min).floor().max(0.0);
+        let bottom = tri.iter().map(|v| v.y).fold(f64::NEG_INFINITY, f64::max).ceil().min(h);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let cross = |a: Point, b: Point, x: f64, y: f64| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        for y in top as u32..bottom as u32 {
+            let py = f64::from(y) + 0.5;
+            for x in left as u32..right as u32 {
+                let px = f64::from(x) + 0.5;
+                let d = [cross(tri[0], tri[1], px, py), cross(tri[1], tri[2], px, py), cross(tri[2], tri[0], px, py)];
+                let inside = d.iter().all(|v| *v >= 0.0) || d.iter().all(|v| *v <= 0.0);
+                if !inside {
+                    continue;
+                }
+                let index = y as usize * image.width() as usize + x as usize;
+                if mask[index] == 0 {
+                    touched.push(index);
+                }
+                mask[index] = 255;
+            }
+        }
+    }
 }
 
 /// 虚线 / 点线的“画、空”长度（原图像素）。线段两端是圆头，各多出半个线宽，
@@ -432,7 +492,12 @@ fn stroke_path(s: &Annotation) -> (Vec<(Point, Point)>, bool) {
         Kind::Text | Kind::Number | Kind::Mosaic | Kind::Blur | Kind::Magnify | Kind::Spotlight => {
             vec![]
         }
-        Kind::Line | Kind::Arrow => vec![(a, b)],
+        Kind::Line => vec![(a, b)],
+        // 箭头主线按曲线采样；闭合头部时主线停在三角形底边，圆头不会从尖端露出来。
+        Kind::Arrow => {
+            let points = edit::trim_tips(s, edit::curve_points(s));
+            points.windows(2).map(|p| (p[0], p[1])).collect()
+        }
         Kind::Ellipse => {
             let rx = (b.x - a.x).abs() / 2.0;
             let ry = (b.y - a.y).abs() / 2.0;
@@ -757,6 +822,7 @@ fn render_layer(
             mask = vec![0u8; image.width() as usize * image.height() as usize];
         }
         let filled = fill_mask(image, s, origin, &mut mask);
+        fill_arrow_tips(image, s, origin, &mut mask, &mut touched);
         for (a, b) in segments(s) {
             line(
                 image,
@@ -1109,6 +1175,8 @@ mod tests {
             raster: None,
             line_style: Default::default(),
             arrow_heads: Default::default(),
+            arrow_tip: Default::default(),
+            control: None,
             fill: Default::default(),
             corner_radius: 0.0,
             background: None,
@@ -1333,6 +1401,86 @@ mod tests {
         let mut image = RgbaImage::new(80, 40);
         render(&mut image, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }).unwrap();
         assert!(image.get_pixel(10, 8)[3] > 0 && image.get_pixel(60, 32)[3] > 0);
+    }
+
+    #[test]
+    fn solid_and_outline_tips_close_the_head_and_stop_the_shaft_at_its_base() {
+        let mut s = shape();
+        s.kind = Kind::Arrow;
+        s.width = 4.0;
+        s.start = Point { x: 10.0, y: 20.0 };
+        s.end = Point { x: 60.0, y: 20.0 };
+        let draw = |s: &Annotation| {
+            validate(std::slice::from_ref(s), 70, 40).unwrap();
+            let mut image = RgbaImage::new(70, 40);
+            render(&mut image, std::slice::from_ref(s), Point { x: 0.0, y: 0.0 }).unwrap();
+            image
+        };
+        // 翼长 16：三角形底边在 x = 44，(47, 22) 在三角形内部、离主线和翼线都有距离。
+        let open = draw(&s);
+        assert_eq!(open.get_pixel(47, 22)[3], 0);
+        assert_eq!(open.get_pixel(52, 20)[3], 255, "open tip keeps the shaft up to the tip");
+        s.arrow_tip = ArrowTip::Solid;
+        let solid = draw(&s);
+        assert_eq!(solid.get_pixel(47, 22)[3], 255);
+        assert_eq!(solid.get_pixel(30, 20)[3], 255);
+        s.arrow_tip = ArrowTip::Outline;
+        let outline = draw(&s);
+        assert_eq!(outline.get_pixel(47, 22)[3], 0, "outline head stays hollow");
+        assert_eq!(outline.get_pixel(52, 20)[3], 0, "shaft stops at the base");
+        assert!(outline.get_pixel(44, 14)[3] > 0, "base edge is drawn");
+    }
+
+    #[test]
+    fn curved_arrow_follows_its_control_point() {
+        let mut s = shape();
+        s.kind = Kind::Arrow;
+        s.start = Point { x: 10.0, y: 40.0 };
+        s.end = Point { x: 60.0, y: 40.0 };
+        let bent = edit::resize_shape(&s, edit::Handle::Control, Point { x: 35.0, y: 20.0 }, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
+        let control = bent.control.expect("dragging the middle bends the arrow");
+        assert_eq!((control.x, control.y), (35.0, 0.0));
+        let mid = edit::curve_midpoint(&bent);
+        assert_eq!((mid.x, mid.y), (35.0, 20.0));
+        let b = edit::bounds(&bent);
+        assert!((b.y - 20.0).abs() < 0.5 && b.bottom() == 40.0);
+        // 命中曲线，不命中原来的直线位置。
+        let hit = |p: Point| edit::hit_test(std::slice::from_ref(&bent), p, 1.0, true, false).is_some();
+        assert!(hit(Point { x: 35.0, y: 20.0 }) && !hit(Point { x: 35.0, y: 40.0 }));
+        // 终点箭头沿切线（从控制点指向终点）。
+        let (tip, [p, q]) = edit::arrow_heads(&bent)[0];
+        let (bx, by) = ((p.x + q.x) / 2.0 - tip.x, (p.y + q.y) / 2.0 - tip.y);
+        let (tx, ty) = (control.x - tip.x, control.y - tip.y);
+        assert!((bx * ty - by * tx).abs() < 1e-6 && bx * tx + by * ty > 0.0);
+        validate(std::slice::from_ref(&bent), 80, 60).unwrap();
+        let mut image = RgbaImage::new(80, 60);
+        render(&mut image, std::slice::from_ref(&bent), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert!(image.get_pixel(35, 20)[3] > 0 && image.get_pixel(35, 39)[3] == 0);
+        // 移动时控制点跟着走；拖回直线中点附近恢复直线。
+        let moved = edit::move_shape(&bent, 5.0, 5.0, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
+        assert_eq!(moved.control.map(|c| (c.x, c.y)), Some((40.0, 5.0)));
+        let straight = edit::resize_shape(&bent, edit::Handle::Control, Point { x: 35.5, y: 39.0 }, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
+        assert!(straight.control.is_none());
+    }
+
+    #[test]
+    fn arrow_tip_and_control_are_arrow_only_and_omitted_by_default() {
+        let mut s = shape();
+        s.kind = Kind::Arrow;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("arrowTip") && !json.contains("control"));
+        s.arrow_tip = ArrowTip::Solid;
+        s.control = Some(Point { x: 1.0, y: 2.0 });
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"arrowTip\":\"solid\"") && json.contains("\"control\""));
+        let back: Annotation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.arrow_tip, ArrowTip::Solid);
+        assert_eq!(back.control.map(|c| (c.x, c.y)), Some((1.0, 2.0)));
+        s.kind = Kind::Line;
+        assert!(validate(std::slice::from_ref(&s), 40, 40).is_err());
+        s.kind = Kind::Arrow;
+        s.control = Some(Point { x: f64::NAN, y: 0.0 });
+        assert!(validate(std::slice::from_ref(&s), 40, 40).is_err());
     }
 
     #[test]
