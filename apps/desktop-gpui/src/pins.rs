@@ -193,6 +193,7 @@ pub fn create(
     let image = Arc::new(image);
     let frame = render_image(&image);
     let transparent = has_transparency(&image);
+    let shape_shadow = transparent.then(|| ShapeShadow::new(&image, &settings.pin_appearance, scale)).flatten();
     let mut weak = None;
     let handle = cx
         .open_window(options, |window, cx| {
@@ -226,6 +227,8 @@ pub fn create(
                 image,
                 frame,
                 transparent,
+                shape_shadow,
+                shadow_scale: scale,
                 zoom,
                 opacity: restored.map_or(1.0, |(opacity, _)| opacity),
                 locked: restored.is_some_and(|(_, locked)| locked),
@@ -307,6 +310,51 @@ fn pin_shadow(appearance: &PinAppearance) -> Vec<BoxShadow> {
         spread_radius: px(0.0),
         inset: false,
     }]
+}
+
+/// 透明贴图沿图片轮廓的阴影：图片 alpha 当遮罩，模糊后按阴影颜色与浓淡着色（与矩形阴影的颜色、半径一致）。
+struct ShapeShadow {
+    frame: Arc<RenderImage>,
+    /// 阴影图每边比图片多出的范围（图片像素）。
+    pad: f32,
+}
+
+impl ShapeShadow {
+    /// 阴影本身是模糊的，大图先按最长边约 768 像素缩小再模糊，避免 4K 贴图在创建时卡顿。
+    fn new(image: &RgbaImage, appearance: &PinAppearance, scale: f64) -> Option<Self> {
+        let (blur, pad) = shadow_size(&appearance.shadow);
+        if blur == 0.0 {
+            return None;
+        }
+        let alpha = if matches!(appearance.shadow, PinShadow::Auto) { 0x66u32 } else { 0x40 };
+        let color = u32::from_str_radix(appearance.shadow_color.trim_start_matches('#'), 16)
+            .unwrap_or_else(|_| u32::from_str_radix(&core_pins::DEFAULT_SHADOW_COLOR[1..], 16).unwrap_or(0x3b5bdb));
+        let (r, g, b) = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
+        let pad = (f64::from(pad) * scale).ceil();
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        let step = ((w.max(h) + pad * 2.0) / 768.0).max(1.0);
+        let (bw, bh) = (((w + pad * 2.0) / step).ceil() as u32, ((h + pad * 2.0) / step).ceil() as u32);
+        let mut mask = image::GrayImage::new(bw, bh);
+        for (x, y, value) in mask.enumerate_pixels_mut() {
+            let ix = (f64::from(x) + 0.5) * step - pad;
+            let iy = (f64::from(y) + 0.5) * step - pad;
+            if ix >= 0.0 && iy >= 0.0 && ix < w && iy < h {
+                value.0[0] = image.get_pixel(ix as u32, iy as u32).0[3];
+            }
+        }
+        // GPUI 的 blur_radius 与 CSS 相同，约等于两倍高斯 σ。
+        let sigma = (f64::from(blur) * scale / 2.0 / step).max(0.5) as f32;
+        let blurred = image::imageops::blur(&mask, sigma);
+        // RenderImage 为 BGRA。
+        let mut frame = RgbaImage::new(bw, bh);
+        for (pixel, value) in frame.pixels_mut().zip(blurred.pixels()) {
+            *pixel = image::Rgba([b, g, r, (u32::from(value.0[0]) * alpha / 255) as u8]);
+        }
+        // 缓冲区按 step 取整放大后可能略大于图片加外扩，按实际覆盖范围换算回图片像素。
+        let covered = f64::from(bw) * step;
+        let pad = (pad + (covered - (w + pad * 2.0)) / 2.0) as f32;
+        Some(Self { frame: Arc::new(RenderImage::new(vec![image::Frame::new(frame)])), pad })
+    }
 }
 
 /// 是否有不完全不透明的像素。
@@ -939,8 +987,13 @@ pub struct Pin {
     text_input: Option<(u64, Entity<TextareaState>)>,
     image: Arc<RgbaImage>,
     frame: Arc<RenderImage>,
-    /// 底图含透明像素（自由/折线/多窗口截图、透明 PNG）：此时不画矩形阴影，否则阴影会从透明处透出来。
+    /// 底图含透明像素（自由/折线/多窗口截图、透明 PNG）：此时不画矩形阴影，否则阴影会从透明处透出来，
+    /// 改用沿图片轮廓的 [`ShapeShadow`]。
     transparent: bool,
+    /// 透明贴图的轮廓阴影；关闭阴影或底图不透明时为 None。
+    shape_shadow: Option<ShapeShadow>,
+    /// 生成轮廓阴影时使用的屏幕缩放（模糊半径按物理像素换算）；变换底图后按它重新生成。
+    shadow_scale: f64,
     zoom: f64,
     opacity: f32,
     locked: bool,
@@ -1344,8 +1397,9 @@ impl Pin {
         };
         self.busy = true;
         let (image, original) = (self.image.clone(), self.original.clone());
+        let (appearance, shadow_scale) = (self.appearance.clone(), self.shadow_scale);
         cx.spawn(async move |this, cx| {
-            let (image, frame, transparent) = cx
+            let (image, frame, transparent, shape_shadow) = cx
                 .background_executor()
                 .spawn(async move {
                     let image = if action == Transform::Reset {
@@ -1355,7 +1409,8 @@ impl Pin {
                     };
                     let frame = render_image(&image);
                     let transparent = has_transparency(&image);
-                    (image, frame, transparent)
+                    let shape_shadow = transparent.then(|| ShapeShadow::new(&image, &appearance, shadow_scale)).flatten();
+                    (image, frame, transparent, shape_shadow)
                 })
                 .await;
             let old = this
@@ -1363,15 +1418,17 @@ impl Pin {
                     pin.busy = false;
                     pin.image = image;
                     pin.transparent = transparent;
+                    let old_shadow = std::mem::replace(&mut pin.shape_shadow, shape_shadow).map(|shadow| shadow.frame);
                     let old = std::mem::replace(&mut pin.frame, frame);
                     pin.editor.crop = image_bounds(&pin.image);
                     pin.editor.reset(shapes);
                     pin.layers.update(&pin.editor);
                     pin.image_changed(cx);
                     cx.notify();
-                    old
+                    std::iter::once(old).chain(old_shadow).collect::<Vec<_>>()
                 })
-                .ok();
+                .ok()
+                .unwrap_or_default();
             // 旋转会交换宽高：按新尺寸重设窗口；释放旧画面与旧标注图层的纹理。
             let _ = cx.update(|cx| {
                 let windows = alive(cx);
@@ -2150,7 +2207,8 @@ impl Render for Pin {
         let (w, h) = layout.displayed(self.image.width(), self.image.height(), self.zoom);
         let (w, h) = (w as f32 / scale, h as f32 / scale);
         let border = layout.border as f32;
-        let radius = (self.appearance.corner_radius as f32).min(w.min(h) / 2.0);
+        // 不规则贴图（含透明像素）不加圆角：圆角按外接矩形裁剪，会切掉贴着外框的形状顶点。
+        let radius = if self.transparent { 0.0 } else { (self.appearance.corner_radius as f32).min(w.min(h) / 2.0) };
         // 图片像素 → 图片内容区内的逻辑坐标（标注图层、选中框、输入框共用）。
         let (kx, ky) = (w / self.image.width() as f32, h / self.image.height() as f32);
         // GPUI 的 overflow_hidden 只按矩形裁剪子元素，圆角必须设在图片本身上才会生效。
@@ -2200,6 +2258,18 @@ impl Render for Pin {
         if !self.transparent {
             stage = stage.shadow(pin_shadow(&self.appearance));
         }
+        // 轮廓阴影：阴影图比图片每边多 pad 个图片像素，按与图片相同的比例缩放，下移 1 像素与矩形阴影一致。
+        let shadow = self.shape_shadow.as_ref().map(|shadow| {
+            let (pad_x, pad_y) = (shadow.pad * kx, shadow.pad * ky);
+            img(shadow.frame.clone())
+                .absolute()
+                .left(px(inset - pad_x))
+                .top(px(top - pad_y + 1.0))
+                .w(px(w + pad_x * 2.0))
+                .h(px(h + pad_y * 2.0))
+                .opacity(self.opacity)
+                .object_fit(ObjectFit::Fill)
+        });
         let mut root = div()
             .id("pin")
             .track_focus(&self.focus)
@@ -2213,6 +2283,7 @@ impl Render for Pin {
             .on_scroll(cx.listener(Self::wheel))
             // 按下/松开拖出修饰键时重绘，决定是否挂上元素拖拽。
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))
+            .children(shadow)
             .child(stage);
         // macOS / Linux：按住 ⌥（Linux 为 Ctrl）拖出窗口时，把贴图（含标注）或原文字交给系统文件拖拽。
         let held = if cfg!(target_os = "macos") { window.modifiers().alt } else { window.modifiers().control };
