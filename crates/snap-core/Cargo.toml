@@ -13,7 +13,7 @@ serde_json = "1"
 log = "0.4"
 tempfile = "3"
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 ab_glyph = "=0.2.32"
 # 剪贴板组合导出 PDF。
 printpdf = { version = "=0.7.0", default-features = false, features = ["font_subsetting"] }

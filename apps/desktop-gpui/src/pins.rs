@@ -87,10 +87,29 @@ fn alive(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<Pin>)> {
         .collect()
 }
 
-/// Rust 侧常驻像素：原图 + 与原图不同的当前图。
+/// Rust 侧常驻像素：原图 + 与原图不同的当前图 + 动图的逐帧画面。
 fn retained(pin: &Pin) -> u64 {
     let pixels = |image: &RgbaImage| u64::from(image.width()) * u64::from(image.height());
-    pixels(&pin.original) + if Arc::ptr_eq(&pin.original, &pin.image) { 0 } else { pixels(&pin.image) }
+    let frames = pin.animation.as_ref().map_or(0, |a| a.frames.len() as u64);
+    pixels(&pin.original) * (1 + frames) + if Arc::ptr_eq(&pin.original, &pin.image) { 0 } else { pixels(&pin.image) }
+}
+
+/// 动态贴图（GIF、APNG、动画 WebP）的逐帧画面与播放状态。帧已转成 BGRA 直接交给 GPU，不再保留 RGBA；
+/// 底图 `image` 是首帧，复制、保存、标注与识别都用它。旋转、翻转等变换只作用于底图，变换后动画停止、帧被释放。
+struct Animation {
+    frames: Vec<(Arc<RenderImage>, Duration)>,
+    index: usize,
+    playing: bool,
+    /// 等待下一帧的计时任务；替换或丢弃即取消。
+    _tick: Option<Task<()>>,
+}
+
+/// 在后台线程把解码出的帧转成 GPU 画面与显示时长。
+fn animation_frames(frames: &[core_pins::content::AnimationFrame]) -> Vec<(Arc<RenderImage>, Duration)> {
+    frames
+        .iter()
+        .map(|frame| (render_image(&frame.image), Duration::from_millis(u64::from(frame.delay_ms))))
+        .collect()
 }
 
 fn log_memory(cx: &mut App, reason: &str) {
@@ -121,10 +140,24 @@ pub fn create(
     placement: Placement,
     drag_text: Option<String>,
 ) -> Result<(), String> {
+    create_with(cx, image, annotations, placement, drag_text, Vec::new())
+}
+
+/// 同 [`create`]；`frames` 至少两帧时为动态贴图，创建后即开始循环播放。帧像素计入贴图总容量。
+fn create_with(
+    cx: &mut App,
+    image: RgbaImage,
+    annotations: Vec<Annotation>,
+    placement: Placement,
+    drag_text: Option<String>,
+    frames: Vec<(Arc<RenderImage>, Duration)>,
+) -> Result<(), String> {
     snap_core::annotations::validate(&annotations, image.width(), image.height())?;
     let pins = alive(cx);
-    let used = pins.iter().map(|(_, pin)| retained(pin.read(cx))).sum();
-    core_pins::validate_capacity(image.width(), image.height(), pins.len(), used)?;
+    let used: u64 = pins.iter().map(|(_, pin)| retained(pin.read(cx))).sum();
+    let frames = if frames.len() >= 2 { frames } else { Vec::new() };
+    let extra = frames.len() as u64 * u64::from(image.width()) * u64::from(image.height());
+    core_pins::validate_capacity(image.width(), image.height(), pins.len(), used + extra)?;
     let settings = crate::shell::settings(cx);
     let layout = PinLayout::load();
     let (width, height) = image.dimensions();
@@ -247,11 +280,13 @@ pub fn create(
                 focused: false,
                 own: None,
                 toolbar_window: None,
+                animation: (!frames.is_empty()).then(|| Animation { frames, index: 0, playing: true, _tick: None }),
                 _bounds: None,
             }});
             // 贴图移动或缩放时，工具栏窗口跟着重新定位。
             crate::native::frameless(window);
             pin.update(cx, |pin, cx| {
+                pin.schedule_frame(cx);
                 pin.remember_place(window);
                 pin._bounds = Some(cx.observe_window_bounds(window, |pin: &mut Pin, window, cx| {
                     pin.remember_place(window);
@@ -672,14 +707,14 @@ pub fn from_clipboard(cx: &mut App) {
     .detach();
 }
 
-/// 主界面“贴图”页的“打开图片贴图”：选择 PNG / JPEG / WebP，解码与像素上限检查见 core `read_image`，居中显示。
-/// 取消不创建贴图。
+/// 主界面“贴图”页的“打开图片贴图”：选择 PNG / JPEG / WebP / GIF，解码与像素上限检查见 core `read_pin_image`，
+/// 居中显示；GIF、APNG 与动画 WebP 贴成动态贴图。取消不创建贴图。
 pub fn open_file(cx: &mut App) {
     let language = crate::shell::settings(cx).appearance.language;
     let text = |key: &'static str| snap_core::i18n::for_language(&language, key).to_owned();
     let dialog = rfd::AsyncFileDialog::new()
         .set_title(text("打开图片贴图"))
-        .add_filter(text("图片（PNG / JPEG / WebP）"), &["png", "jpg", "jpeg", "webp"]);
+        .add_filter(text("图片（PNG / JPEG / WebP / GIF）"), &["png", "apng", "jpg", "jpeg", "webp", "gif"]);
     let hidden = hide_pins(cx, None);
     cx.spawn(async move |cx| {
         let picked = dialog.pick_file().await;
@@ -689,13 +724,36 @@ pub fn open_file(cx: &mut App) {
             return;
         };
         let path = file.path().to_path_buf();
-        let image = cx
+        // 解码与逐帧转换都在后台线程完成，主线程只创建窗口。
+        let loaded = cx
             .background_executor()
-            .spawn(async move { core_pins::content::read_image(&path) })
+            .spawn(async move {
+                core_pins::content::read_pin_image(&path).map(|pin| {
+                    let frames = animation_frames(&pin.frames);
+                    (pin.image, frames, pin.limited)
+                })
+            })
             .await;
-        cx.update(|cx| match image.and_then(|image| create(cx, image, Vec::new(), Placement::Centered, None)) {
-            Ok(()) => log::info!("event=gpui.pin_created source=file"),
-            Err(error) => crate::logging::event("gpui.pin_failed").field("source", "file").message(&error).error(),
+        cx.update(|cx| {
+            let result = loaded.and_then(|(image, frames, limited)| {
+                let animated = !frames.is_empty();
+                create_with(cx, image, Vec::new(), Placement::Centered, None, frames).map(|()| (animated, limited))
+            });
+            match result {
+                Ok((animated, limited)) => {
+                    log::info!("event=gpui.pin_created source=file animated={animated} limited={limited}");
+                    // 超出帧数或像素上限的动图只贴了首帧：在新贴图上提示，免得以为动图坏了。
+                    if limited {
+                        if let Some((_, pin)) = alive(cx).last() {
+                            pin.update(cx, |pin, cx| {
+                                let message = pin.text("动图过大，只显示首帧");
+                                pin.flash_for(message, 3000, cx);
+                            });
+                        }
+                    }
+                }
+                Err(error) => crate::logging::event("gpui.pin_failed").field("source", "file").message(&error).error(),
+            }
         });
     })
     .detach();
@@ -743,6 +801,8 @@ enum Item {
     Transform(Transform),
     Opacity(usize),
     ClearAnnotations,
+    /// 动态贴图才出现：播放 / 暂停。
+    Animation,
     Close,
     Separator,
 }
@@ -1020,6 +1080,8 @@ pub struct Pin {
     placed: Option<((i32, i32), f64)>,
     /// 空格展开的工具栏：独立的弹出窗口，跟随贴图移动。
     toolbar_window: Option<AnyWindowHandle>,
+    /// 动态贴图的逐帧画面；静态贴图或变换后为 None。
+    animation: Option<Animation>,
     _bounds: Option<Subscription>,
 }
 
@@ -1066,6 +1128,36 @@ impl Pin {
     fn fit_window(&self, window: &mut Window) {
         let scale = window.scale_factor();
         window.resize(self.base_size(scale));
+    }
+
+    /// 播放中时按当前帧的时长排下一帧；暂停时取消计时。每帧只重绘贴图窗口本身。
+    fn schedule_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(animation) = self.animation.as_mut() else {
+            return;
+        };
+        if !animation.playing {
+            animation._tick = None;
+            return;
+        }
+        let delay = animation.frames[animation.index].1;
+        animation._tick = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |pin, cx| {
+                if let Some(animation) = pin.animation.as_mut() {
+                    animation.index = (animation.index + 1) % animation.frames.len();
+                }
+                cx.notify();
+                pin.schedule_frame(cx);
+            });
+        }));
+    }
+
+    fn toggle_animation(&mut self, cx: &mut Context<Self>) {
+        if let Some(animation) = self.animation.as_mut() {
+            animation.playing = !animation.playing;
+        }
+        self.schedule_frame(cx);
+        cx.notify();
     }
 
     fn flash(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1115,6 +1207,9 @@ impl Pin {
         let mut items = Vec::with_capacity(MENU.len() + 3);
         if self.selected_text().is_some() {
             items.extend([Item::CopyText, Item::HighlightText, Item::Separator]);
+        }
+        if self.animation.is_some() {
+            items.extend([Item::Animation, Item::Separator]);
         }
         items.extend(MENU);
         let height = menu_height(&items);
@@ -1206,6 +1301,7 @@ impl Pin {
                 self.editor.clear();
                 self.after_edit(window, cx);
             }
+            Item::Animation => self.toggle_animation(cx),
             Item::Close => window.remove_window(),
             Item::Separator => {}
         }
@@ -1420,12 +1516,14 @@ impl Pin {
                     pin.transparent = transparent;
                     let old_shadow = std::mem::replace(&mut pin.shape_shadow, shape_shadow).map(|shadow| shadow.frame);
                     let old = std::mem::replace(&mut pin.frame, frame);
+                    // 变换只作用于底图（首帧）：动画停在变换后的静态画面，释放逐帧画面。
+                    let stopped = pin.animation.take().map(|a| a.frames).unwrap_or_default();
                     pin.editor.crop = image_bounds(&pin.image);
                     pin.editor.reset(shapes);
                     pin.layers.update(&pin.editor);
                     pin.image_changed(cx);
                     cx.notify();
-                    std::iter::once(old).chain(old_shadow).collect::<Vec<_>>()
+                    std::iter::once(old).chain(old_shadow).chain(stopped.into_iter().map(|(frame, _)| frame)).collect::<Vec<_>>()
                 })
                 .ok()
                 .unwrap_or_default();
@@ -1951,6 +2049,7 @@ impl Pin {
                 format!("{} {}%", self.text("不透明度"), (OPACITIES[index] * 100.0) as u32),
                 (self.opacity - OPACITIES[index]).abs() < 0.001,
             ),
+            Item::Animation => (self.text("播放动画"), self.animation.as_ref().is_some_and(|a| a.playing)),
             Item::Close => (self.text("关闭贴图"), false),
             Item::Separator => (String::new(), false),
         }
@@ -2180,6 +2279,14 @@ impl Pin {
         self.after_edit(window, cx);
     }
 
+    /// 当前显示的画面：动图为正在播放的帧，否则为底图。
+    fn shown_frame(&self) -> Arc<RenderImage> {
+        match self.animation.as_ref() {
+            Some(animation) => animation.frames[animation.index].0.clone(),
+            None => self.frame.clone(),
+        }
+    }
+
     fn shortcut(item: Item) -> &'static str {
         match item {
             Item::SelectText => "T",
@@ -2225,7 +2332,7 @@ impl Render for Pin {
         let mut content = div()
             .relative()
             .size_full()
-            .child(img(self.frame.clone()).absolute().size_full().rounded(px(radius)).object_fit(ObjectFit::Fill));
+            .child(img(self.shown_frame()).absolute().size_full().rounded(px(radius)).object_fit(ObjectFit::Fill));
         for layer in [self.layers.base(), self.layers.draft()].into_iter().flatten() {
             content = content.child(
                 img(layer.image.clone())
