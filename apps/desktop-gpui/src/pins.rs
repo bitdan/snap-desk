@@ -2332,7 +2332,10 @@ impl Render for Pin {
                     .border_color(rgb(0x2f80ff))
                     .bg(rgba(background))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Textarea::new(state).appearance(false).text_size(px(font)).text_color(rgb(color))),
+                    .child(annotate::text_input_font(
+                        Textarea::new(state).appearance(false).text_size(px(font)).text_color(rgb(color)),
+                        &text.shape,
+                    )),
             );
         }
         let badge = |text: String, top: f32| {

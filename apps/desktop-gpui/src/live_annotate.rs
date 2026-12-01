@@ -824,12 +824,13 @@ impl Render for Annotator {
                     .border_color(rgb(FRAME))
                     .bg(rgba(background))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+                    .child(annotate::text_input_font(
                         Textarea::new(state)
                             .appearance(false)
                             .text_size(px(font))
                             .text_color(rgb(color)),
-                    ),
+                        &text.shape,
+                    )),
             );
         }
         if self.editing {

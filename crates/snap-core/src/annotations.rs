@@ -53,9 +53,9 @@ impl Kind {
         matches!(self, Self::Rectangle | Self::Ellipse)
     }
 
-    /// 可绕外接矩形中心旋转的图形。
+    /// 可绕外接矩形中心旋转的图形。文字旋转只在合成时转动字形 PNG，排版仍是水平的。
     pub fn rotatable(self) -> bool {
-        matches!(self, Self::Rectangle | Self::Ellipse)
+        matches!(self, Self::Rectangle | Self::Ellipse | Self::Text)
     }
 }
 
@@ -121,6 +121,10 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// 标注的结构化描述，截图历史、贴图历史与录屏标注轨道都直接序列化它。
@@ -192,6 +196,12 @@ pub struct Annotation {
     /// 文字描边颜色 `#RRGGBB`；描边宽度取 `width`，即字形边缘向外扩展的像素数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<String>,
+    /// 只用于文字：合成粗体（字形向外加粗，字距随之加宽），各字体族效果一致，不依赖本机是否有粗体字体。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    /// 只用于文字：合成斜体（每行字形以行底为轴向右倾斜）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
 }
 fn opaque() -> f64 {
     1.0
@@ -346,7 +356,7 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
             || ((s.control.is_some() || s.control2.is_some()) && !edit::curved(s.kind))
             || (s.control2.is_some() && s.control.is_none())
             || (s.fill != Fill::None && !s.kind.has_fill())
-            || ((s.background.is_some() || s.outline.is_some()) && s.kind != Kind::Text)
+            || ((s.background.is_some() || s.outline.is_some() || s.bold || s.italic) && s.kind != Kind::Text)
         {
             return Err("此标注类型不支持所选样式。".into());
         }
@@ -692,7 +702,8 @@ fn ellipse_coverage(px: f64, py: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> f64
 /// 按有符号距离做的抗锯齿在任意角度下一致。
 pub(crate) fn region_coverage(s: &Annotation, frame: &Frame, p: Point) -> f64 {
     let (hx, hy) = frame.half;
-    if s.kind == Kind::Rectangle {
+    // 文字按它的外接矩形（直角）算。
+    if s.kind != Kind::Ellipse {
         let radius = corner(-hx, -hy, hx, hy, s.corner_radius);
         return rounded_rect_coverage(p.x, p.y, -hx, -hy, hx, hy, radius);
     }
@@ -930,6 +941,10 @@ fn render_layer(
             } else {
                 raster(s)?
             };
+            if s.kind.rotatable() && s.rotation != 0.0 {
+                draw_rotated(image, s, &source, origin);
+                continue;
+            }
             let left = s.start.x - origin.x;
             let top = s.start.y - origin.y;
             let width = s.end.x - s.start.x;
@@ -1005,6 +1020,64 @@ fn render_layer(
         }
     }
     Ok(())
+}
+
+/// 旋转的文字：输出像素中心先换算到未旋转的局部坐标，再在字形 PNG 上双线性取样。
+/// 未旋转时最近邻取样与 PNG 像素对齐即可；斜着取样若仍用最近邻，字形边缘会出现明显锯齿。
+fn draw_rotated(image: &mut RgbaImage, s: &Annotation, source: &RgbaImage, origin: Point) {
+    let frame = Frame::of(s);
+    let (hx, hy) = frame.half;
+    if hx <= 0.0 || hy <= 0.0 {
+        return;
+    }
+    let area = edit::bounds(s);
+    let left = (area.x - origin.x).floor().max(0.0) as u32;
+    let top = (area.y - origin.y).floor().max(0.0) as u32;
+    let right = (area.right() - origin.x).ceil().min(f64::from(image.width())).max(0.0) as u32;
+    let bottom = (area.bottom() - origin.y).ceil().min(f64::from(image.height())).max(0.0) as u32;
+    let (sw, sh) = (f64::from(source.width()), f64::from(source.height()));
+    for y in top..bottom {
+        for x in left..right {
+            let p = frame.local(Point { x: f64::from(x) + 0.5 + origin.x, y: f64::from(y) + 0.5 + origin.y });
+            // 局部坐标 → PNG 坐标，整数点落在 PNG 像素中心。
+            let u = (p.x + hx) / (2.0 * hx) * sw - 0.5;
+            let v = (p.y + hy) / (2.0 * hy) * sh - 0.5;
+            if u <= -1.0 || v <= -1.0 || u >= sw || v >= sh {
+                continue;
+            }
+            let (rgb, alpha) = bilinear(source, u, v);
+            blend(image.get_pixel_mut(x, y), rgb, alpha * s.opacity);
+        }
+    }
+}
+
+/// 双线性取样，按不透明度加权平均颜色（透明像素的颜色不参与，字形边缘不会发黑）；PNG 外按全透明处理。
+fn bilinear(source: &RgbaImage, u: f64, v: f64) -> ([u8; 3], f64) {
+    let (x0, y0) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x0, v - y0);
+    let mut sum = [0.0_f64; 4];
+    for (dx, dy, weight) in [
+        (0.0, 0.0, (1.0 - fx) * (1.0 - fy)),
+        (1.0, 0.0, fx * (1.0 - fy)),
+        (0.0, 1.0, (1.0 - fx) * fy),
+        (1.0, 1.0, fx * fy),
+    ] {
+        let (sx, sy) = (x0 + dx, y0 + dy);
+        if weight <= 0.0 || sx < 0.0 || sy < 0.0 || sx >= f64::from(source.width()) || sy >= f64::from(source.height()) {
+            continue;
+        }
+        let pixel = source.get_pixel(sx as u32, sy as u32);
+        let alpha = f64::from(pixel[3]) / 255.0 * weight;
+        for channel in 0..3 {
+            sum[channel] += f64::from(pixel[channel]) * alpha;
+        }
+        sum[3] += alpha;
+    }
+    if sum[3] <= 0.0 {
+        return ([0, 0, 0], 0.0);
+    }
+    let rgb = std::array::from_fn(|channel| (sum[channel] / sum[3]).round().clamp(0.0, 255.0) as u8);
+    (rgb, sum[3].min(1.0))
 }
 
 fn blend(pixel: &mut image::Rgba<u8>, rgb: [u8; 3], coverage: f64) {
@@ -1325,6 +1398,8 @@ mod tests {
             inner_ratio: 0.0,
             background: None,
             outline: None,
+            bold: false,
+            italic: false,
         }
     }
     #[test]

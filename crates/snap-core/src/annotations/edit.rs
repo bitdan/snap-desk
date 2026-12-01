@@ -658,6 +658,12 @@ pub fn hit_test(
         }
         // 矩形、椭圆（含旋转、扇形、圆环）：靠近轮廓即命中；内部只在选择/移动或有填充时算命中
         // （填充过的内部也是实际笔迹，整项删除时点在内部同样命中）。
+        // 文字整块都算笔迹：落在（可能旋转的）外接矩形内即命中。
+        if s.kind == Kind::Text {
+            let frame = Frame::of(s);
+            let q = frame.local(p);
+            return q.x.abs() <= frame.half.0 + t && q.y.abs() <= frame.half.1 + t;
+        }
         if s.kind.rotatable() {
             if stroke_path(s).0.iter().any(|(a, c)| segment_distance(p, *a, *c) <= t) {
                 return true;
@@ -763,6 +769,8 @@ pub fn same_shape(a: &Annotation, b: &Annotation) -> bool {
         && a.inner_ratio == b.inner_ratio
         && a.background == b.background
         && a.outline == b.outline
+        && a.bold == b.bold
+        && a.italic == b.italic
         && a.points.len() == b.points.len()
         && a.points.iter().zip(&b.points).all(|(p, q)| point(*p, *q))
 }
@@ -872,6 +880,8 @@ mod tests {
             inner_ratio: 0.0,
             background: None,
             outline: None,
+            bold: false,
+            italic: false,
         }
     }
     const CROP: Bounds = Bounds {
