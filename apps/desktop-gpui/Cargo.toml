@@ -19,7 +19,7 @@ gpui-kit = "0.10.0"
 tray-icon = "0.25.1"
 # 按键类型（HotKey）与 core 中的解析结果一致，版本需与 core 相同。
 global-hotkey = "0.8.0"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 # 校验用户导出字体能否用于文字贴图；版本与 core 一致。
 ab_glyph = "=0.2.32"
 log = "0.4"

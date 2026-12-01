@@ -588,6 +588,8 @@
   "锁定贴图": "Lock pin",
   "收起工具栏": "Collapse toolbar",
   "关闭贴图": "Close pin",
+  "播放动画": "Play animation",
+  "动图过大，只显示首帧": "Animation too large; showing the first frame only",
   "左转": "Rotate left",
   "右转": "Rotate right",
   "水平翻转": "Flip horizontally",
