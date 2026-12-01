@@ -52,6 +52,11 @@ impl Kind {
     pub fn has_fill(self) -> bool {
         matches!(self, Self::Rectangle | Self::Ellipse)
     }
+
+    /// 可绕外接矩形中心旋转的图形。
+    pub fn rotatable(self) -> bool {
+        matches!(self, Self::Rectangle | Self::Ellipse)
+    }
 }
 
 /// 描边线型。划与点的长度按线宽换算；端点为圆头，封闭图形按周长微调间距，使首尾衔接。
@@ -103,6 +108,12 @@ pub enum Fill {
 pub const FILL_TRANSLUCENT: f64 = 0.3;
 /// 圆角半径上限（原图像素）；实际半径还会限制在短边的一半以内。
 pub const MAX_CORNER_RADIUS: f64 = 1024.0;
+/// 扇形扫角范围（度）；0 表示完整椭圆。
+pub const MIN_ARC_SWEEP: f64 = 1.0;
+pub const MAX_ARC_SWEEP: f64 = 359.0;
+/// 圆环内外半径比范围；0 表示实心椭圆。
+pub const MIN_INNER_RATIO: f64 = 0.05;
+pub const MAX_INNER_RATIO: f64 = 0.95;
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
@@ -152,12 +163,29 @@ pub struct Annotation {
     /// 只用于箭头：二次贝塞尔曲线的控制点（原图像素）；None 为直线箭头。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Point>,
+    /// 只用于直线与箭头：三次贝塞尔曲线靠终点的控制点，此时 `control` 是靠起点的控制点。
+    /// None 而 `control` 有值时是旧版的二次曲线，按等价的三次曲线绘制与编辑（见 [`edit::cubic_controls`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control2: Option<Point>,
     /// 只用于 [`Kind::has_fill`] 的图形。
     #[serde(default, skip_serializing_if = "is_default")]
     pub fill: Fill,
     /// 矩形圆角半径（原图像素），0 为直角。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub corner_radius: f64,
+    /// 只用于 [`Kind::rotatable`] 的图形：绕起止点外接矩形中心顺时针旋转的角度（度）。
+    /// 起止点仍是未旋转时的外接矩形。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f64,
+    /// 只用于椭圆：扇形的起始参数角（度，0° 指向右，顺时针）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub arc_start: f64,
+    /// 只用于椭圆：扇形扫过的角度（度，顺时针）；0 为完整椭圆。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub arc_sweep: f64,
+    /// 只用于椭圆：内椭圆与外椭圆的半径比；大于 0 时为圆环，与扇形同时设置即环形扇区。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inner_ratio: f64,
     /// 文字背景框颜色 `#RRGGBB`；内边距与圆角按字号推导（见 `raster::text_inset`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
@@ -231,16 +259,22 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
         if !s.opacity.is_finite() || !(0.05..=1.0).contains(&s.opacity) || s.points.len() > 2048 {
             return Err("标注透明度或路径点数量无效。".into());
         }
-        for p in [s.start, s.end].iter().chain(s.points.iter()) {
-            if !p.x.is_finite()
-                || !p.y.is_finite()
-                || p.x < 0.0
-                || p.y < 0.0
-                || p.x > f64::from(width)
-                || p.y > f64::from(height)
-            {
-                return Err("标注坐标超出截图边界。".into());
-            }
+        // 旋转后的矩形、椭圆可以探出截图（绘制时裁掉）：中心须在截图内，未旋转的角点放宽一个截图尺寸。
+        let (sx, sy) = if s.rotation != 0.0 { (f64::from(width), f64::from(height)) } else { (0.0, 0.0) };
+        let inside = |p: &Point, sx: f64, sy: f64| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.x >= -sx
+                && p.y >= -sy
+                && p.x <= f64::from(width) + sx
+                && p.y <= f64::from(height) + sy
+        };
+        let center = Point { x: (s.start.x + s.end.x) / 2.0, y: (s.start.y + s.end.y) / 2.0 };
+        if [s.start, s.end].iter().any(|p| !inside(p, sx, sy))
+            || s.points.iter().any(|p| !inside(p, 0.0, 0.0))
+            || !inside(&center, 0.0, 0.0)
+        {
+            return Err("标注坐标超出截图边界。".into());
         }
         if matches!(
             s.kind,
@@ -308,14 +342,15 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
         }
         // 样式只接受对该类型有意义的取值，避免历史里留下界面无法显示或编辑的状态。
         if (s.line_style != LineStyle::Solid && !s.kind.has_line_style())
-            || ((s.arrow_heads != ArrowHeads::End || s.arrow_tip != ArrowTip::Open || s.control.is_some())
-                && s.kind != Kind::Arrow)
+            || ((s.arrow_heads != ArrowHeads::End || s.arrow_tip != ArrowTip::Open) && s.kind != Kind::Arrow)
+            || ((s.control.is_some() || s.control2.is_some()) && !edit::curved(s.kind))
+            || (s.control2.is_some() && s.control.is_none())
             || (s.fill != Fill::None && !s.kind.has_fill())
             || ((s.background.is_some() || s.outline.is_some()) && s.kind != Kind::Text)
         {
             return Err("此标注类型不支持所选样式。".into());
         }
-        if s.control.is_some_and(|c| !c.x.is_finite() || !c.y.is_finite()) {
+        if [s.control, s.control2].into_iter().flatten().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
             return Err("箭头控制点无效。".into());
         }
         if !s.corner_radius.is_finite()
@@ -323,6 +358,20 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
             || (s.corner_radius > 0.0 && s.kind != Kind::Rectangle)
         {
             return Err("圆角半径无效。".into());
+        }
+        if !s.rotation.is_finite()
+            || s.rotation.abs() > 360.0
+            || (s.rotation != 0.0 && !s.kind.rotatable())
+        {
+            return Err("旋转角度无效。".into());
+        }
+        if !s.arc_start.is_finite()
+            || s.arc_start.abs() > 360.0
+            || !(s.arc_sweep == 0.0 || (MIN_ARC_SWEEP..=MAX_ARC_SWEEP).contains(&s.arc_sweep))
+            || !(s.inner_ratio == 0.0 || (MIN_INNER_RATIO..=MAX_INNER_RATIO).contains(&s.inner_ratio))
+            || ((s.arc_start != 0.0 || s.arc_sweep != 0.0 || s.inner_ratio != 0.0) && s.kind != Kind::Ellipse)
+        {
+            return Err("扇形或圆环参数无效。".into());
         }
         color(&s.color)?;
         for extra in [&s.background, &s.outline].into_iter().flatten() {
@@ -482,7 +531,6 @@ fn dash(path: &[(Point, Point)], marks: &[(f64, f64)], period: f64, closed: bool
 /// 主路径与是否首尾相接（矩形、椭圆）；箭头只含主线，头部由 [`edit::arrow_heads`] 给出。
 fn stroke_path(s: &Annotation) -> (Vec<(Point, Point)>, bool) {
     let a = s.start;
-    let b = s.end;
     let closed = matches!(s.kind, Kind::Rectangle | Kind::Ellipse);
     let path = match s.kind {
         Kind::Erase if s.points.len() == 1 => vec![(a, a)],
@@ -492,40 +540,98 @@ fn stroke_path(s: &Annotation) -> (Vec<(Point, Point)>, bool) {
         Kind::Text | Kind::Number | Kind::Mosaic | Kind::Blur | Kind::Magnify | Kind::Spotlight => {
             vec![]
         }
-        Kind::Line => vec![(a, b)],
-        // 箭头主线按曲线采样；闭合头部时主线停在三角形底边，圆头不会从尖端露出来。
-        Kind::Arrow => {
+        // 直线与箭头主线按曲线采样（直的时候只有两点）；箭头闭合头部时主线停在三角形底边，圆头不会从尖端露出来。
+        Kind::Line | Kind::Arrow => {
             let points = edit::trim_tips(s, edit::curve_points(s));
             points.windows(2).map(|p| (p[0], p[1])).collect()
         }
-        Kind::Ellipse => {
-            let rx = (b.x - a.x).abs() / 2.0;
-            let ry = (b.y - a.y).abs() / 2.0;
-            let cx = (a.x + b.x) / 2.0;
-            let cy = (a.y + b.y) / 2.0;
-            // 用短线段逼近椭圆，复用抗锯齿绘制。未触及段数上限时弧线误差约小于 0.5 像素。
-            // 最大段数防止异常的大图让一次导出占用过多时间。
-            let count =
-                ((std::f64::consts::TAU * rx.max(ry).sqrt()).ceil() as usize).clamp(24, 2048);
-            let point = |i: usize| {
-                let angle = std::f64::consts::TAU * i as f64 / count as f64;
-                Point {
-                    x: cx + rx * angle.cos(),
-                    y: cy + ry * angle.sin(),
-                }
+        // 矩形与椭圆先在以中心为原点的未旋转坐标系里生成轮廓，再转到原图坐标。
+        Kind::Ellipse | Kind::Rectangle => {
+            let frame = Frame::of(s);
+            let (hx, hy) = frame.half;
+            let local = if s.kind == Kind::Ellipse {
+                ellipse_outline(hx, hy, s)
+            } else if s.corner_radius > 0.0 {
+                rounded_rect(Point { x: -hx, y: -hy }, Point { x: hx, y: hy }, s.corner_radius)
+            } else {
+                let [a, c, b, d] = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)].map(|(x, y)| Point { x, y });
+                vec![(a, c), (c, b), (b, d), (d, a)]
             };
-            (0..count)
-                .map(|i| (point(i), point((i + 1) % count)))
-                .collect()
-        }
-        Kind::Rectangle if s.corner_radius > 0.0 => rounded_rect(a, b, s.corner_radius),
-        Kind::Rectangle => {
-            let c = Point { x: b.x, y: a.y };
-            let d = Point { x: a.x, y: b.y };
-            vec![(a, c), (c, b), (b, d), (d, a)]
+            local.into_iter().map(|(p, q)| (frame.world(p), frame.world(q))).collect()
         }
     };
     (path, closed)
+}
+
+/// 矩形、椭圆的局部坐标系：原点为起止点外接矩形中心，轴随 `rotation` 旋转。
+/// 局部坐标里图形总是轴对齐的，填充、命中测试与编辑手柄都先换算到这里。
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    pub center: Point,
+    /// 半宽、半高（非负）。
+    pub half: (f64, f64),
+    cos: f64,
+    sin: f64,
+}
+
+impl Frame {
+    pub fn of(s: &Annotation) -> Self {
+        let angle = if s.kind.rotatable() { s.rotation.to_radians() } else { 0.0 };
+        Self {
+            center: Point { x: (s.start.x + s.end.x) / 2.0, y: (s.start.y + s.end.y) / 2.0 },
+            half: ((s.end.x - s.start.x).abs() / 2.0, (s.end.y - s.start.y).abs() / 2.0),
+            cos: angle.cos(),
+            sin: angle.sin(),
+        }
+    }
+    /// 局部坐标 → 原图坐标。屏幕 y 轴向下，正角度即顺时针。
+    pub fn world(&self, p: Point) -> Point {
+        Point {
+            x: self.center.x + p.x * self.cos - p.y * self.sin,
+            y: self.center.y + p.x * self.sin + p.y * self.cos,
+        }
+    }
+    /// 原图坐标 → 局部坐标。
+    pub fn local(&self, p: Point) -> Point {
+        let (dx, dy) = (p.x - self.center.x, p.y - self.center.y);
+        Point { x: dx * self.cos + dy * self.sin, y: -dx * self.sin + dy * self.cos }
+    }
+}
+
+/// 椭圆参数角 `degrees` 处的局部坐标；半轴乘 `scale`（圆环内圈用）。
+pub(crate) fn ellipse_point(hx: f64, hy: f64, scale: f64, degrees: f64) -> Point {
+    let t = degrees.to_radians();
+    Point { x: hx * scale * t.cos(), y: hy * scale * t.sin() }
+}
+
+/// 局部坐标系里的椭圆、扇形、圆环与环形扇区轮廓。用短线段逼近，复用抗锯齿绘制；
+/// 未触及段数上限时弧线误差约小于 0.5 像素，最大段数防止异常的大图让一次导出占用过多时间。
+fn ellipse_outline(hx: f64, hy: f64, s: &Annotation) -> Vec<(Point, Point)> {
+    let full = ((std::f64::consts::TAU * hx.max(hy).sqrt()).ceil() as usize).clamp(24, 2048);
+    let closed = |points: Vec<Point>| -> Vec<(Point, Point)> {
+        let n = points.len();
+        (0..n).map(|i| (points[i], points[(i + 1) % n])).collect()
+    };
+    if s.arc_sweep == 0.0 {
+        let lap = |scale: f64| (0..full).map(|i| ellipse_point(hx, hy, scale, 360.0 * i as f64 / full as f64)).collect();
+        let mut out = closed(lap(1.0));
+        // 完整圆环是两圈互不相连的轮廓。
+        if s.inner_ratio > 0.0 {
+            out.extend(closed(lap(s.inner_ratio)));
+        }
+        return out;
+    }
+    let count = ((full as f64 * s.arc_sweep / 360.0).ceil() as usize).max(2);
+    let arc = |scale: f64, from: f64, sweep: f64| {
+        (0..=count).map(move |i| ellipse_point(hx, hy, scale, from + sweep * i as f64 / count as f64))
+    };
+    let mut points: Vec<Point> = arc(1.0, s.arc_start, s.arc_sweep).collect();
+    if s.inner_ratio > 0.0 {
+        points.extend(arc(s.inner_ratio, s.arc_start + s.arc_sweep, -s.arc_sweep));
+    } else {
+        points.push(Point { x: 0.0, y: 0.0 });
+    }
+    closed(points)
 }
 
 /// 圆角半径限制在短边一半以内，宽高为 0 时退化为直角。
@@ -582,6 +688,51 @@ fn ellipse_coverage(px: f64, py: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> f64
     (0.5 - value / gradient).clamp(0.0, 1.0)
 }
 
+/// 局部坐标 `p` 处矩形（含圆角）或椭圆（含扇形、圆环）内部的覆盖率。旋转不改变距离，
+/// 按有符号距离做的抗锯齿在任意角度下一致。
+pub(crate) fn region_coverage(s: &Annotation, frame: &Frame, p: Point) -> f64 {
+    let (hx, hy) = frame.half;
+    if s.kind == Kind::Rectangle {
+        let radius = corner(-hx, -hy, hx, hy, s.corner_radius);
+        return rounded_rect_coverage(p.x, p.y, -hx, -hy, hx, hy, radius);
+    }
+    if hx <= 0.0 || hy <= 0.0 {
+        return 0.0;
+    }
+    let mut coverage = ellipse_coverage(p.x, p.y, 0.0, 0.0, hx, hy);
+    if s.inner_ratio > 0.0 {
+        let k = s.inner_ratio;
+        coverage = coverage.min(1.0 - ellipse_coverage(p.x, p.y, 0.0, 0.0, hx * k, hy * k));
+    }
+    if s.arc_sweep > 0.0 && coverage > 0.0 {
+        coverage = coverage.min(sector_coverage(p, hx, hy, s.arc_start, s.arc_sweep));
+    }
+    coverage
+}
+
+/// 扇形两条边界射线围成的角域覆盖率。椭圆参数角在 (x/hx, y/hy) 下就是普通极角，
+/// 内外按参数角判断；边缘过渡带按到两条射线的实际像素距离计算。
+fn sector_coverage(p: Point, hx: f64, hy: f64, start: f64, sweep: f64) -> f64 {
+    let angle = (p.y / hy).atan2(p.x / hx).to_degrees();
+    let inside = (angle - start).rem_euclid(360.0) <= sweep;
+    let ray = |degrees: f64| {
+        let q = ellipse_point(hx, hy, 1.0, degrees);
+        let length = q.x.hypot(q.y);
+        let (ux, uy) = (q.x / length, q.y / length);
+        if p.x * ux + p.y * uy <= 0.0 {
+            p.x.hypot(p.y)
+        } else {
+            (p.x * uy - p.y * ux).abs()
+        }
+    };
+    let distance = ray(start).min(ray(start + sweep));
+    if inside {
+        (0.5 + distance).min(1.0)
+    } else {
+        (0.5 - distance).max(0.0)
+    }
+}
+
 /// 把矩形 / 椭圆内部的覆盖率（乘填充强度）以取大方式写入笔画掩码，和描边合成一次，
 /// 描边内侧与填充重叠处不会因两次混色而变深。返回需要逐像素混色的范围 `(left, top, right, bottom)`：
 /// 大面积填充不进 `touched` 列表，避免整屏填充时分配上千万个下标。
@@ -599,10 +750,10 @@ fn fill_mask(
     if !s.kind.has_fill() {
         return None;
     }
-    let x0 = s.start.x.min(s.end.x) - origin.x;
-    let y0 = s.start.y.min(s.end.y) - origin.y;
-    let x1 = s.start.x.max(s.end.x) - origin.x;
-    let y1 = s.start.y.max(s.end.y) - origin.y;
+    let frame = Frame::of(s);
+    let area = edit::bounds(s);
+    let (x0, y0) = (area.x - origin.x, area.y - origin.y);
+    let (x1, y1) = (area.right() - origin.x, area.bottom() - origin.y);
     // 外扩半个线宽，让描边外缘的抗锯齿像素也在混色范围内。
     let grow = s.width / 2.0 + 2.0;
     let left = (x0 - grow).floor().max(0.0) as u32;
@@ -612,23 +763,11 @@ fn fill_mask(
     if left >= right || top >= bottom {
         return None;
     }
-    let radius = if matches!(s.kind, Kind::Rectangle) {
-        corner(x0, y0, x1, y1, s.corner_radius)
-    } else {
-        0.0
-    };
-    let (rx, ry) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
     for y in top..bottom {
-        let py = f64::from(y) + 0.5;
+        let py = f64::from(y) + 0.5 + origin.y;
         for x in left..right {
-            let px = f64::from(x) + 0.5;
-            let coverage = match s.kind {
-                Kind::Ellipse if rx > 0.0 && ry > 0.0 => {
-                    ellipse_coverage(px, py, x0 + rx, y0 + ry, rx, ry)
-                }
-                Kind::Ellipse => 0.0,
-                _ => rounded_rect_coverage(px, py, x0, y0, x1, y1, radius),
-            };
+            let px = f64::from(x) + 0.5 + origin.x;
+            let coverage = region_coverage(s, &frame, frame.local(Point { x: px, y: py }));
             let value = (coverage * strength * 255.0).round() as u8;
             let index = y as usize * image.width() as usize + x as usize;
             mask[index] = mask[index].max(value);
@@ -1177,8 +1316,13 @@ mod tests {
             arrow_heads: Default::default(),
             arrow_tip: Default::default(),
             control: None,
+            control2: None,
             fill: Default::default(),
             corner_radius: 0.0,
+            rotation: 0.0,
+            arc_start: 0.0,
+            arc_sweep: 0.0,
+            inner_ratio: 0.0,
             background: None,
             outline: None,
         }
@@ -1432,35 +1576,87 @@ mod tests {
     }
 
     #[test]
-    fn curved_arrow_follows_its_control_point() {
+    fn curved_lines_and_arrows_follow_cubic_handles_and_shift_bends() {
+        const CROP: edit::Bounds = edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 };
+        let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+        let mut s = shape();
+        s.kind = Kind::Arrow;
+        s.start = Point { x: 10.0, y: 40.0 };
+        s.end = Point { x: 70.0, y: 40.0 };
+        // 直的时候两个弯曲手柄在三等分点；拖第一个只移动它，第二个不动。
+        let [m1, m2] = edit::curve_handles(&s);
+        assert!(near(m1, 30.0, 40.0) && near(m2, 50.0, 40.0));
+        let bent = edit::resize_shape(&s, edit::Handle::Bend1, Point { x: 30.0, y: 20.0 }, CROP);
+        assert!(bent.control.is_some() && bent.control2.is_some());
+        let [m1, m2] = edit::curve_handles(&bent);
+        assert!(near(m1, 30.0, 20.0) && near(m2, 50.0, 40.0));
+        // 再把第二个拖到下方：S 形曲线，两处都经过手柄。
+        let wave = edit::resize_shape(&bent, edit::Handle::Bend2, Point { x: 50.0, y: 55.0 }, CROP);
+        let [m1, m2] = edit::curve_handles(&wave);
+        assert!(near(m1, 30.0, 20.0) && near(m2, 50.0, 55.0));
+        let hit = |s: &Annotation, x: f64, y: f64| edit::hit_test(std::slice::from_ref(s), Point { x, y }, 1.0, true, false).is_some();
+        assert!(hit(&wave, 30.0, 20.0) && hit(&wave, 50.0, 55.0) && !hit(&wave, 30.0, 40.0));
+        // 终点箭头沿切线：从第二个控制点指向终点。
+        let c2 = wave.control2.unwrap();
+        let (tip, [p, q]) = edit::arrow_heads(&wave)[0];
+        let (bx, by) = ((p.x + q.x) / 2.0 - tip.x, (p.y + q.y) / 2.0 - tip.y);
+        let (tx, ty) = (c2.x - tip.x, c2.y - tip.y);
+        assert!((bx * ty - by * tx).abs() < 1e-6 && bx * tx + by * ty > 0.0);
+        validate(std::slice::from_ref(&wave), 80, 60).unwrap();
+        let mut image = RgbaImage::new(80, 60);
+        render(&mut image, std::slice::from_ref(&wave), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert!(image.get_pixel(30, 20)[3] > 0 && image.get_pixel(30, 39)[3] == 0);
+        // 移动时两个控制点跟着走；拖终点时曲线随两端连线一起缩放，弯曲形状不变。
+        let moved = edit::move_shape(&wave, 5.0, -2.0, CROP);
+        let (c1, c2) = (wave.control.unwrap(), wave.control2.unwrap());
+        assert_eq!(moved.control.map(|c| (c.x, c.y)), Some((c1.x + 5.0, c1.y - 2.0)));
+        assert_eq!(moved.control2.map(|c| (c.x, c.y)), Some((c2.x + 5.0, c2.y - 2.0)));
+        let half = edit::resize_shape(&wave, edit::Handle::End, Point { x: 40.0, y: 40.0 }, CROP);
+        let [m1, m2] = edit::curve_handles(&half);
+        assert!(near(m1, 20.0, 30.0) && near(m2, 30.0, 47.5));
+        // 两个手柄都拖回三等分点附近即恢复直线。
+        let back = edit::resize_shape(&bent, edit::Handle::Bend1, Point { x: 30.5, y: 39.0 }, CROP);
+        assert!(back.control.is_none() && back.control2.is_none());
+        assert!(edit::straighten(&wave).control.is_none());
+
+        // Shift 拖动线身：从按下处（中点）向上拖 20 像素，曲线经过新位置，两端不动。
+        let t = edit::nearest_t(&s, Point { x: 40.0, y: 41.0 });
+        assert!((t - 0.5).abs() < 1e-9);
+        let arc = edit::bend_shape(&s, t, 0.0, -20.0);
+        assert!(near(arc.start, 10.0, 40.0) && near(arc.end, 70.0, 40.0));
+        let closest = edit::curve_points(&arc).iter().map(|p| (p.x - 40.0).hypot(p.y - 20.0)).fold(f64::INFINITY, f64::min);
+        assert!(closest < 0.5, "curve passes through the dragged point ({closest})");
+        assert!(edit::bend_shape(&s, t, 0.0, 0.5).control.is_none(), "极小的拖动仍是直线");
+
+        // 直线同样可以弯曲。
+        s.kind = Kind::Line;
+        let line = edit::bend_shape(&s, 0.5, 0.0, 15.0);
+        validate(std::slice::from_ref(&line), 80, 60).unwrap();
+        let mut image = RgbaImage::new(80, 60);
+        render(&mut image, std::slice::from_ref(&line), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(image.get_pixel(40, 40)[3], 0);
+        assert!((53..=56).any(|y| image.get_pixel(40, y)[3] > 0));
+    }
+
+    #[test]
+    fn old_quadratic_arrows_draw_and_edit_as_the_same_cubic_curve() {
         let mut s = shape();
         s.kind = Kind::Arrow;
         s.start = Point { x: 10.0, y: 40.0 };
         s.end = Point { x: 60.0, y: 40.0 };
-        let bent = edit::resize_shape(&s, edit::Handle::Control, Point { x: 35.0, y: 20.0 }, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
-        let control = bent.control.expect("dragging the middle bends the arrow");
-        assert_eq!((control.x, control.y), (35.0, 0.0));
-        let mid = edit::curve_midpoint(&bent);
-        assert_eq!((mid.x, mid.y), (35.0, 20.0));
-        let b = edit::bounds(&bent);
-        assert!((b.y - 20.0).abs() < 0.5 && b.bottom() == 40.0);
-        // 命中曲线，不命中原来的直线位置。
-        let hit = |p: Point| edit::hit_test(std::slice::from_ref(&bent), p, 1.0, true, false).is_some();
-        assert!(hit(Point { x: 35.0, y: 20.0 }) && !hit(Point { x: 35.0, y: 40.0 }));
-        // 终点箭头沿切线（从控制点指向终点）。
-        let (tip, [p, q]) = edit::arrow_heads(&bent)[0];
-        let (bx, by) = ((p.x + q.x) / 2.0 - tip.x, (p.y + q.y) / 2.0 - tip.y);
-        let (tx, ty) = (control.x - tip.x, control.y - tip.y);
-        assert!((bx * ty - by * tx).abs() < 1e-6 && bx * tx + by * ty > 0.0);
-        validate(std::slice::from_ref(&bent), 80, 60).unwrap();
-        let mut image = RgbaImage::new(80, 60);
-        render(&mut image, std::slice::from_ref(&bent), Point { x: 0.0, y: 0.0 }).unwrap();
-        assert!(image.get_pixel(35, 20)[3] > 0 && image.get_pixel(35, 39)[3] == 0);
-        // 移动时控制点跟着走；拖回直线中点附近恢复直线。
-        let moved = edit::move_shape(&bent, 5.0, 5.0, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
-        assert_eq!(moved.control.map(|c| (c.x, c.y)), Some((40.0, 5.0)));
-        let straight = edit::resize_shape(&bent, edit::Handle::Control, Point { x: 35.5, y: 39.0 }, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
-        assert!(straight.control.is_none());
+        s.control = Some(Point { x: 35.0, y: 0.0 });
+        validate(std::slice::from_ref(&s), 80, 60).unwrap();
+        // 二次曲线 t = 1/3 处：(4a + 4c + b) / 9。
+        let [m1, _] = edit::curve_handles(&s);
+        assert!((m1.x - 240.0 / 9.0).abs() < 1e-9 && (m1.y - 200.0 / 9.0).abs() < 1e-9);
+        // 中点 (35, 20) 仍在曲线上。
+        let closest = edit::curve_points(&s).iter().map(|p| (p.x - 35.0).hypot(p.y - 20.0)).fold(f64::INFINITY, f64::min);
+        assert!(closest < 0.5);
+        // 编辑后变成三次曲线，另一个手柄位置不变。
+        let edited = edit::resize_shape(&s, edit::Handle::Bend1, Point { x: 25.0, y: 15.0 }, edit::Bounds { x: 0.0, y: 0.0, width: 80.0, height: 60.0 });
+        assert!(edited.control2.is_some());
+        let ([_, before], [_, after]) = (edit::curve_handles(&s), edit::curve_handles(&edited));
+        assert!((before.x - after.x).abs() < 1e-9 && (before.y - after.y).abs() < 1e-9);
     }
 
     #[test]
@@ -1476,9 +1672,17 @@ mod tests {
         let back: Annotation = serde_json::from_str(&json).unwrap();
         assert_eq!(back.arrow_tip, ArrowTip::Solid);
         assert_eq!(back.control.map(|c| (c.x, c.y)), Some((1.0, 2.0)));
+        // 直线也可以弯曲；其他图形不接受控制点，第二个控制点不能单独出现。
         s.kind = Kind::Line;
+        s.arrow_tip = ArrowTip::Open;
+        validate(std::slice::from_ref(&s), 40, 40).unwrap();
+        s.kind = Kind::Rectangle;
         assert!(validate(std::slice::from_ref(&s), 40, 40).is_err());
         s.kind = Kind::Arrow;
+        s.control = None;
+        s.control2 = Some(Point { x: 1.0, y: 2.0 });
+        assert!(validate(std::slice::from_ref(&s), 40, 40).is_err());
+        s.control2 = None;
         s.control = Some(Point { x: f64::NAN, y: 0.0 });
         assert!(validate(std::slice::from_ref(&s), 40, 40).is_err());
     }
@@ -1556,6 +1760,82 @@ mod tests {
         let dashed = draw(&s);
         assert!(runs(&dashed, 10) > 1);
         assert_eq!(dashed.get_pixel(25, 20)[3], 0);
+    }
+
+    #[test]
+    fn rotation_sectors_and_rings_render_validate_and_round_trip() {
+        let draw = |s: &Annotation| {
+            let mut image = RgbaImage::new(50, 40);
+            render(&mut image, std::slice::from_ref(s), Point { x: 0.0, y: 0.0 }).unwrap();
+            image
+        };
+        // 30×20 的实心矩形转 90° 后变成竖着的 20×30。
+        let mut rect = shape();
+        rect.start = Point { x: 10.0, y: 10.0 };
+        rect.end = Point { x: 40.0, y: 30.0 };
+        rect.fill = Fill::Solid;
+        rect.rotation = 90.0;
+        validate(std::slice::from_ref(&rect), 50, 40).unwrap();
+        let turned = draw(&rect);
+        assert_eq!(turned.get_pixel(25, 7)[3], 255);
+        assert_eq!(turned.get_pixel(12, 20)[3], 0);
+        // 旋转后可以探出截图，但中心必须在截图内；未旋转的仍须完整在内。
+        rect.start = Point { x: -5.0, y: 10.0 };
+        rect.end = Point { x: 25.0, y: 20.0 };
+        rect.rotation = 30.0;
+        validate(std::slice::from_ref(&rect), 50, 40).unwrap();
+        rect.rotation = 0.0;
+        assert!(validate(std::slice::from_ref(&rect), 50, 40).is_err());
+        rect.rotation = 30.0;
+        rect.start = Point { x: -40.0, y: 10.0 };
+        rect.end = Point { x: -10.0, y: 20.0 };
+        assert!(validate(std::slice::from_ref(&rect), 50, 40).is_err());
+
+        // 扇形：从 0°（右）顺时针扫 90°，只占右下四分之一。
+        let mut pie = shape();
+        pie.kind = Kind::Ellipse;
+        pie.start = Point { x: 0.0, y: 0.0 };
+        pie.end = Point { x: 40.0, y: 40.0 };
+        pie.fill = Fill::Solid;
+        pie.arc_sweep = 90.0;
+        validate(std::slice::from_ref(&pie), 50, 40).unwrap();
+        let sector = draw(&pie);
+        assert_eq!(sector.get_pixel(30, 30)[3], 255);
+        assert_eq!(sector.get_pixel(10, 10)[3], 0);
+        assert_eq!(sector.get_pixel(30, 10)[3], 0);
+        assert!(edit::hit_test(std::slice::from_ref(&pie), Point { x: 30.0, y: 30.0 }, 1.0, true, false).is_some());
+        assert!(edit::hit_test(std::slice::from_ref(&pie), Point { x: 10.0, y: 10.0 }, 1.0, true, true).is_none());
+        // 圆环：内圈半径为外圈一半，中心留空。
+        pie.arc_sweep = 0.0;
+        pie.inner_ratio = 0.5;
+        let ring = draw(&pie);
+        assert_eq!(ring.get_pixel(34, 20)[3], 255);
+        assert_eq!(ring.get_pixel(21, 20)[3], 0);
+        assert!(edit::hit_test(std::slice::from_ref(&pie), Point { x: 20.0, y: 20.0 }, 1.0, true, true).is_none());
+
+        // 参数只接受对该类型有意义的取值。
+        for (kind, rotation, sweep, inner) in [
+            (Kind::Ellipse, 0.0, 400.0, 0.0),
+            (Kind::Ellipse, 0.0, 0.0, 1.0),
+            (Kind::Rectangle, 0.0, 0.0, 0.5),
+            (Kind::Rectangle, 0.0, 90.0, 0.0),
+            (Kind::Line, 45.0, 0.0, 0.0),
+            (Kind::Ellipse, f64::NAN, 0.0, 0.0),
+        ] {
+            let mut s = shape();
+            (s.kind, s.rotation, s.arc_sweep, s.inner_ratio) = (kind, rotation, sweep, inner);
+            assert!(validate(&[s], 50, 40).is_err(), "{kind:?} {rotation} {sweep} {inner}");
+        }
+
+        // 缺省值不写出，旧版本仍能读取未使用新样式的历史；新字段用驼峰命名。
+        let mut s = shape();
+        s.kind = Kind::Ellipse;
+        assert!(!serde_json::to_string(&s).unwrap().contains("rotation"));
+        (s.rotation, s.arc_start, s.arc_sweep, s.inner_ratio) = (15.0, 270.0, 90.0, 0.6);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"rotation\":15") && json.contains("\"arcSweep\":90") && json.contains("\"innerRatio\":0.6"));
+        let back: Annotation = serde_json::from_str(&json).unwrap();
+        assert!(edit::same_shape(&s, &back));
     }
 
     #[test]

@@ -2296,8 +2296,20 @@ impl Overlay {
                         cx.notify();
                         return false;
                     }
+                    // 双击弯曲的直线或箭头恢复为直线。
+                    if s.editor.straighten_at(point, t) {
+                        s.sync();
+                        cx.notify();
+                        return false;
+                    }
                 }
                 let handle = s.editor.handle_at(point, t);
+                // Shift 按在直线或箭头上：拖动线身弯曲（手柄优先）。
+                if handle.is_none() && event.modifiers.shift && s.editor.begin_bend(point, t) {
+                    s.sync();
+                    cx.notify();
+                    return false;
+                }
                 s.editor.begin(point, t, handle, alt);
                 s.sync();
                 cx.notify();

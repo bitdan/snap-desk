@@ -221,6 +221,8 @@ pub mod icons {
     icon!(ARROW_TIP_OPEN, "arrow-tip-open");
     icon!(ARROW_TIP_SOLID, "arrow-tip-solid");
     icon!(ARROW_TIP_OUTLINE, "arrow-tip-outline");
+    icon!(SECTOR, "ellipse-sector");
+    icon!(RING, "ellipse-ring");
 }
 
 /// 样式条“圆角”按钮使用的半径（原图物理像素）。
@@ -243,8 +245,57 @@ pub struct Style {
     pub arrow_tip: ArrowTip,
     pub fill: Fill,
     pub corner_radius: f64,
+    /// 椭圆的扇形与圆环参数（含义见 [`Annotation`]），0 为关闭；由样式条的形态按钮切换。
+    pub arc_start: f64,
+    pub arc_sweep: f64,
+    pub inner_ratio: f64,
     pub text_background: bool,
     pub text_outline: bool,
+}
+
+impl Style {
+    pub fn ellipse_form(&self) -> EllipseForm {
+        EllipseForm::of(self.arc_sweep, self.inner_ratio)
+    }
+}
+
+/// 样式条“扇形”按钮的默认参数：从正上方顺时针扫过四分之三圈。
+pub const SECTOR_START: f64 = 270.0;
+pub const SECTOR_SWEEP: f64 = 270.0;
+/// 样式条“圆环”按钮的默认内外半径比。
+pub const RING_RATIO: f64 = 0.6;
+
+/// 椭圆的形态。扇形角度与圆环粗细用选中图形上的手柄调整；环形扇区只能由数据得到，样式条上不高亮任何形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EllipseForm {
+    Full,
+    Sector,
+    Ring,
+    /// 扇形与圆环同时开启。
+    Both,
+}
+
+impl EllipseForm {
+    fn of(sweep: f64, inner: f64) -> Self {
+        match (sweep > 0.0, inner > 0.0) {
+            (false, false) => Self::Full,
+            (true, false) => Self::Sector,
+            (false, true) => Self::Ring,
+            (true, true) => Self::Both,
+        }
+    }
+
+    /// 切换到该形态后的 `(起始角, 扫角, 半径比)`：已经是扇形或圆环的保留原有角度与粗细。
+    fn apply(self, start: f64, sweep: f64, inner: f64) -> (f64, f64, f64) {
+        let sector = if sweep > 0.0 { (start, sweep) } else { (SECTOR_START, SECTOR_SWEEP) };
+        let ring = if inner > 0.0 { inner } else { RING_RATIO };
+        match self {
+            Self::Full => (0.0, 0.0, 0.0),
+            Self::Sector => (sector.0, sector.1, 0.0),
+            Self::Ring => (0.0, 0.0, ring),
+            Self::Both => (sector.0, sector.1, ring),
+        }
+    }
 }
 
 impl Default for Style {
@@ -261,6 +312,9 @@ impl Default for Style {
             arrow_tip: ArrowTip::Open,
             fill: Fill::None,
             corner_radius: 0.0,
+            arc_start: 0.0,
+            arc_sweep: 0.0,
+            inner_ratio: 0.0,
             text_background: false,
             text_outline: false,
         }
@@ -281,6 +335,9 @@ pub enum StylePatch {
     ArrowTip(ArrowTip),
     Fill(Fill),
     CornerRadius(f64),
+    EllipseForm(EllipseForm),
+    /// 旋转角归零。
+    ResetRotation,
     TextBackground(bool),
     TextOutline(bool),
 }
@@ -313,6 +370,8 @@ enum Mode {
     Draw,
     Move,
     Resize(Handle),
+    /// Shift 拖动直线或箭头的线身：曲线参数 t 处跟着鼠标弯曲。
+    Bend(f64),
 }
 
 struct Gesture {
@@ -509,6 +568,9 @@ impl Editor {
             if s.kind == Kind::Rectangle {
                 self.style.corner_radius = s.corner_radius;
             }
+            if s.kind == Kind::Ellipse {
+                (self.style.arc_start, self.style.arc_sweep, self.style.inner_ratio) = (s.arc_start, s.arc_sweep, s.inner_ratio);
+            }
             if s.kind == Kind::Text {
                 self.style.text_background = s.background.is_some();
                 self.style.text_outline = s.outline.is_some();
@@ -560,26 +622,60 @@ impl Editor {
         }
     }
 
-    /// 选中图形上命中的缩放手柄。
+    /// 选中图形上命中的手柄。`tolerance` 是宿主按约 6 个屏幕像素换算的原图距离，
+    /// 旋转手柄离上边四倍于它（约 24 个屏幕像素，与 [`selection_overlay`] 一致）。
     pub fn handle_at(&self, p: Point, tolerance: f64) -> Option<Handle> {
         let shape = self.shapes().get(self.selected?)?;
         let near = |q: Point| (p.x - q.x).abs() <= tolerance && (p.y - q.y).abs() <= tolerance;
-        if edit::uses_endpoints(shape.kind) {
-            // 端点优先：极短的箭头上弯曲手柄与端点重叠时仍能拖动端点。
-            let bend = (shape.kind == Kind::Arrow).then(|| (Handle::Control, edit::curve_midpoint(shape)));
-            return [(Handle::Start, shape.start), (Handle::End, shape.end)]
-                .into_iter()
-                .chain(bend)
-                .find(|(_, q)| near(*q))
-                .map(|(h, _)| h);
-        }
-        let b = edit::bounds(shape);
-        Handle::BOX.into_iter().find(|h| near(h.point(b)))
+        edit::handles(shape, tolerance * 4.0).into_iter().find(|(_, q)| near(*q)).map(|(h, _)| h)
     }
 
     /// 某点是否落在已有图形上（宿主据此决定交给编辑器还是选区）。
     pub fn hit(&self, p: Point, tolerance: f64) -> Option<usize> {
         edit::hit_test(self.shapes(), p, tolerance, true, true)
+    }
+
+    /// 命中的直线或箭头（文字、滤镜等不在此列）。
+    fn curve_at(&self, p: Point, tolerance: f64) -> Option<usize> {
+        self.hit(p, tolerance).filter(|&i| edit::curved(self.shapes()[i].kind))
+    }
+
+    /// 按住 Shift 按下：命中直线或箭头时选中它，随后的拖动从按下处把线身弯成曲线，不必对准弯曲手柄。
+    /// 未命中时返回 false，宿主照常处理（绘制、选区等）。
+    pub fn begin_bend(&mut self, p: Point, tolerance: f64) -> bool {
+        self.open_group = None;
+        if self.locked() || self.interacting() {
+            return false;
+        }
+        let p = self.crop.clamp(p);
+        let Some(index) = self.curve_at(p, tolerance) else {
+            return false;
+        };
+        self.select(Some(index));
+        let shape = self.shapes()[index].clone();
+        self.gesture = Some(Gesture {
+            start: p,
+            mode: Mode::Bend(edit::nearest_t(&shape, p)),
+            shape: shape.clone(),
+            threshold: 0.0,
+        });
+        self.draft = Some(shape);
+        self.touch_draft();
+        true
+    }
+
+    /// 双击弯曲的直线或箭头恢复为直线（一步历史）；未命中曲线时返回 false，宿主照常处理双击。
+    pub fn straighten_at(&mut self, p: Point, tolerance: f64) -> bool {
+        if self.locked() || self.interacting() {
+            return false;
+        }
+        let Some(index) = self.curve_at(p, tolerance).filter(|&i| self.shapes()[i].control.is_some()) else {
+            return false;
+        };
+        let shape = edit::straighten(&self.shapes()[index]);
+        self.apply(Target::Replace(index), shape);
+        self.select(Some(index));
+        true
     }
 
     /// 按下：命中手柄则缩放；选择工具或绘制几何图形时命中已有图形则选中并准备移动；否则开始绘制。
@@ -664,8 +760,13 @@ impl Editor {
             arrow_heads: if kind == Kind::Arrow { self.style.arrow_heads } else { ArrowHeads::End },
             arrow_tip: if kind == Kind::Arrow { self.style.arrow_tip } else { ArrowTip::Open },
             control: None,
+            control2: None,
             fill: if kind.has_fill() { self.style.fill } else { Fill::None },
             corner_radius: if kind == Kind::Rectangle { self.style.corner_radius } else { 0.0 },
+            rotation: 0.0,
+            arc_start: if kind == Kind::Ellipse { self.style.arc_start } else { 0.0 },
+            arc_sweep: if kind == Kind::Ellipse { self.style.arc_sweep } else { 0.0 },
+            inner_ratio: if kind == Kind::Ellipse { self.style.inner_ratio } else { 0.0 },
             background: None,
             outline: None,
         };
@@ -733,8 +834,13 @@ impl Editor {
             arrow_heads: ArrowHeads::End,
             arrow_tip: Default::default(),
             control: None,
+            control2: None,
             fill: Fill::None,
             corner_radius: 0.0,
+            rotation: 0.0,
+            arc_start: 0.0,
+            arc_sweep: 0.0,
+            inner_ratio: 0.0,
             background: None,
             outline: None,
         };
@@ -791,6 +897,7 @@ impl Editor {
                 edit::move_shape(&gesture.shape, p.x - gesture.start.x, p.y - gesture.start.y, self.crop)
             }
             Mode::Resize(handle) => edit::resize_shape(&gesture.shape, handle, p, self.crop),
+            Mode::Bend(t) => edit::bend_shape(&gesture.shape, t, p.x - gesture.start.x, p.y - gesture.start.y),
             Mode::Draw if !draft.points.is_empty() => {
                 let last = *draft.points.last().unwrap_or(&p);
                 if (p.x - last.x).hypot(p.y - last.y) < 1.0 || draft.points.len() >= MAX_POINTS {
@@ -1042,10 +1149,15 @@ impl Editor {
             StylePatch::ArrowTip(value) => s.arrow_tip = *value,
             StylePatch::Fill(value) => s.fill = *value,
             StylePatch::CornerRadius(radius) => s.corner_radius = radius.clamp(0.0, annotations::MAX_CORNER_RADIUS),
+            StylePatch::EllipseForm(form) => {
+                (s.arc_start, s.arc_sweep, s.inner_ratio) = form.apply(s.arc_start, s.arc_sweep, s.inner_ratio);
+            }
+            StylePatch::ResetRotation => {}
             StylePatch::TextBackground(on) => s.text_background = *on,
             StylePatch::TextOutline(on) => s.text_outline = *on,
         }
         let style = self.style.clone();
+        let crop = self.crop;
         // 只改图形支持的属性；不支持时图形不变，随后的 same_shape 判断会直接返回，不产生空的历史步骤。
         let restyle = |shape: &mut Annotation| match &patch {
             StylePatch::Color(_) | StylePatch::TextBackground(_) | StylePatch::TextOutline(_)
@@ -1064,11 +1176,22 @@ impl Editor {
             StylePatch::ArrowTip(_) if shape.kind == Kind::Arrow => shape.arrow_tip = style.arrow_tip,
             StylePatch::Fill(_) if shape.kind.has_fill() => shape.fill = style.fill,
             StylePatch::CornerRadius(_) if shape.kind == Kind::Rectangle => shape.corner_radius = style.corner_radius,
+            // 选中的扇形改回扇形时保留它自己的角度，而不是套用样式里的默认值。
+            StylePatch::EllipseForm(form) if shape.kind == Kind::Ellipse => {
+                (shape.arc_start, shape.arc_sweep, shape.inner_ratio) =
+                    form.apply(shape.arc_start, shape.arc_sweep, shape.inner_ratio);
+            }
+            StylePatch::ResetRotation if shape.kind.rotatable() => {
+                shape.rotation = 0.0;
+                *shape = edit::fit_unrotated(shape, crop);
+            }
             StylePatch::LineStyle(_)
             | StylePatch::ArrowHeads(_)
             | StylePatch::ArrowTip(_)
             | StylePatch::Fill(_)
             | StylePatch::CornerRadius(_)
+            | StylePatch::EllipseForm(_)
+            | StylePatch::ResetRotation
             | StylePatch::TextBackground(_)
             | StylePatch::TextOutline(_) => {}
         };
@@ -1867,7 +1990,32 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
                 group = group.child(on(b, Action::Style(StylePatch::CornerRadius(radius)), enabled, host));
             }
         }
+        if kind == Kind::Ellipse {
+            group = group.child(divider());
+            let form = e.style.ellipse_form();
+            for (index, (value, name, data)) in [
+                (EllipseForm::Full, "完整椭圆", icons::CIRCLE),
+                (EllipseForm::Sector, "扇形", icons::SECTOR),
+                (EllipseForm::Ring, "圆环", icons::RING),
+            ].into_iter().enumerate() {
+                let pressed = form == value;
+                let b = sample_button(("annotation-ellipse-form", index), (props.text)(name), pressed, icon(data, sample(pressed)));
+                group = group.child(on(b, Action::Style(StylePatch::EllipseForm(value)), enabled, host));
+            }
+        }
         row = row.child(group);
+    }
+    // 选中已旋转的矩形、椭圆时显示角度，并可一键转回水平。
+    if let Some(rotation) = e.selected.and_then(|i| e.shapes().get(i)).filter(|s| s.kind.rotatable() && s.rotation != 0.0).map(|s| s.rotation) {
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.0))
+                .child(label(format!("{} {}°", (props.text)("旋转"), rotation.round())))
+                .child(on(text_button("annotation-rotation-reset", (props.text)("归零"), false), Action::Style(StylePatch::ResetRotation), enabled, host)),
+        );
     }
     if magnify {
         let mut zoom = div().flex().flex_none().items_center().gap(px(2.0)).child(label((props.text)("倍率")));
@@ -1926,6 +2074,10 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
         "点击连续放置序号；选择 / 编辑可移动和缩放"
     } else if e.tool == Tool::Polyline {
         "逐点点击，Enter 完成"
+    } else if kind.is_some_and(edit::curved) {
+        "拖动方块手柄弯曲，Shift 拖动线身调整弧度，双击曲线恢复直线；Alt 拖动叠加绘制"
+    } else if kind.is_some_and(|k| k.rotatable()) {
+        "单击标注拖动；拖动上方圆点旋转，扇形与圆环拖动方块调整；Alt 拖动叠加绘制"
     } else {
         "单击标注拖动；Alt 拖动叠加绘制"
     };
@@ -1975,7 +2127,16 @@ pub fn options_width(editor: &Editor) -> f32 {
                 groups.push(if kind == Kind::Arrow { 200.0 } else { 80.0 });
             }
             if kind.has_fill() {
-                groups.push(if kind == Kind::Rectangle { 140.0 } else { 80.0 });
+                // 矩形另有直角/圆角，椭圆另有完整/扇形/圆环。
+                groups.push(match kind {
+                    Kind::Rectangle => 140.0,
+                    Kind::Ellipse => 170.0,
+                    _ => 80.0,
+                });
+            }
+            let rotated = editor.selected.and_then(|i| editor.shapes().get(i)).is_some_and(|s| s.rotation != 0.0);
+            if rotated {
+                groups.push(130.0);
             }
             if kind == Kind::Magnify {
                 groups.push(130.0);
@@ -2030,55 +2191,79 @@ pub fn selection_overlay(editor: &Editor, map: &dyn Fn(Point) -> gpui_kit::Point
             return elements;
         }
     };
-    let b = edit::bounds(shape);
-    let (a, c) = (map(Point { x: b.x, y: b.y }), map(Point { x: b.right(), y: b.bottom() }));
-    elements.push(
-        div()
+    // 原图一像素对应的屏幕长度：旋转手柄离图形 24 个屏幕像素（与 Editor::handle_at 一致）。
+    let origin = map(Point { x: 0.0, y: 0.0 });
+    let unit = f64::from((map(Point { x: 1.0, y: 0.0 }).x - origin.x) / px(1.0)).abs().max(1e-6);
+    let handles = edit::handles(shape, 24.0 / unit);
+    if shape.kind.rotatable() && shape.rotation != 0.0 {
+        // 旋转后的外框画成跟随图形的多边形；div 边框只能画轴对齐矩形。
+        let corners: Vec<_> = edit::corners(shape).iter().map(|p| map(*p)).collect();
+        elements.push(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let points: Vec<_> = corners.iter().map(|p| *p + bounds.origin).collect();
+                    let mut path = PathBuilder::stroke(px(1.0));
+                    path.add_polygon(&points, true);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(0x2f80ff));
+                    }
+                },
+            )
             .absolute()
-            .left(a.x - px(2.0))
-            .top(a.y - px(2.0))
-            .w(c.x - a.x + px(4.0))
-            .h(c.y - a.y + px(4.0))
-            .border_1()
-            .border_dashed()
-            .border_color(rgb(0x2f80ff))
+            .size_full()
             .into_any_element(),
-    );
-    let handles: Vec<Point> = if edit::uses_endpoints(shape.kind) {
-        vec![shape.start, shape.end]
+        );
     } else {
-        Handle::BOX.iter().map(|h| h.point(b)).collect()
-    };
-    for p in handles {
-        let q = map(p);
+        let b = edit::bounds(shape);
+        let (a, c) = (map(Point { x: b.x, y: b.y }), map(Point { x: b.right(), y: b.bottom() }));
         elements.push(
             div()
                 .absolute()
-                .left(q.x - px(4.0))
-                .top(q.y - px(4.0))
-                .size(px(8.0))
-                .rounded_full()
-                .bg(rgb(0xffffff))
+                .left(a.x - px(2.0))
+                .top(a.y - px(2.0))
+                .w(c.x - a.x + px(4.0))
+                .h(c.y - a.y + px(4.0))
                 .border_1()
+                .border_dashed()
                 .border_color(rgb(0x2f80ff))
                 .into_any_element(),
         );
     }
-    // 箭头的弯曲手柄画在曲线中点，用实心小方块与端点区分。
-    if shape.kind == Kind::Arrow {
-        let q = map(edit::curve_midpoint(shape));
+    // 旋转手柄与上边中点之间的连线。
+    if let (Some((_, top)), Some((_, knob))) = (
+        handles.iter().find(|(h, _)| *h == Handle::N),
+        handles.iter().find(|(h, _)| *h == Handle::Rotate),
+    ) {
+        let (top, knob) = (map(*top), map(*knob));
         elements.push(
-            div()
-                .absolute()
-                .left(q.x - px(4.0))
-                .top(q.y - px(4.0))
-                .size(px(8.0))
-                .rounded_sm()
-                .bg(rgb(0x2f80ff))
-                .border_1()
-                .border_color(rgb(0xffffff))
-                .into_any_element(),
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let mut path = PathBuilder::stroke(px(1.0));
+                    path.add_polygon(&[top + bounds.origin, knob + bounds.origin], false);
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(0x2f80ff));
+                    }
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
         );
+    }
+    for (handle, p) in handles {
+        let q = map(p);
+        let knob = div().absolute().left(q.x - px(4.0)).top(q.y - px(4.0)).size(px(8.0)).border_1();
+        // 位置、大小手柄为白色圆点；弯曲、扇形与圆环手柄是实心小方块；旋转手柄是实心圆点。
+        let knob = match handle {
+            Handle::Bend1 | Handle::Bend2 | Handle::ArcStart | Handle::ArcEnd | Handle::Inner => {
+                knob.rounded_sm().bg(rgb(0x2f80ff)).border_color(rgb(0xffffff))
+            }
+            Handle::Rotate => knob.rounded_full().bg(rgb(0x2f80ff)).border_color(rgb(0xffffff)),
+            _ => knob.rounded_full().bg(rgb(0xffffff)).border_color(rgb(0x2f80ff)),
+        };
+        elements.push(knob.into_any_element());
     }
     elements
 }
@@ -2094,8 +2279,8 @@ pub fn user_font() -> Option<Vec<u8>> {
 mod tests {
     // 不能 `use super::*`：gpui 的 `test` 宏会遮蔽标准库 #[test]。
     use super::{
-        ArrowHeads, ArrowTip, Bounds, Editor, Fill, Handle, Kind, Layers, LineStyle, Point, ROUNDED_RADIUS, RgbaImage, StylePatch, Tool,
-        UiAction, annotations, options_width, raster, text_input_colors,
+        ArrowHeads, ArrowTip, Bounds, EllipseForm, Editor, Fill, Handle, Kind, Layers, LineStyle, Point, RING_RATIO, ROUNDED_RADIUS,
+        RgbaImage, SECTOR_START, SECTOR_SWEEP, StylePatch, Tool, UiAction, annotations, edit, options_width, raster, text_input_colors,
     };
 
     const CROP: Bounds = Bounds { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
@@ -2382,26 +2567,95 @@ mod tests {
     }
 
     #[test]
-    fn arrow_tip_style_applies_and_middle_handle_bends_the_arrow() {
+    fn ellipse_forms_rotation_handle_and_reset_each_take_one_history_step() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Ellipse);
+        assert!(e.style(StylePatch::EllipseForm(EllipseForm::Sector)).is_none());
+        assert_eq!(e.style.ellipse_form(), EllipseForm::Sector);
+        e.begin(p(20.0, 20.0), 6.0, None, false);
+        e.drag(p(80.0, 80.0));
+        e.finish(false);
+        let pie = &e.shapes()[0];
+        assert_eq!((pie.arc_start, pie.arc_sweep, pie.inner_ratio), (SECTOR_START, SECTOR_SWEEP, 0.0));
+        // 选中后拖扇形终点；再切回扇形时保留拖出的角度，切到圆环清掉角度。
+        e.set_tool(Tool::Edit);
+        e.select(Some(0));
+        let end = edit::handles(&e.shapes()[0], 24.0).into_iter().find(|(h, _)| *h == Handle::ArcEnd).unwrap().1;
+        assert_eq!(e.handle_at(end, 6.0), Some(Handle::ArcEnd));
+        e.begin(end, 6.0, Some(Handle::ArcEnd), false);
+        e.drag(p(80.0, 51.0));
+        e.finish(false);
+        assert_eq!(e.shapes()[0].arc_sweep, 90.0);
+        e.style(StylePatch::EllipseForm(EllipseForm::Sector));
+        assert_eq!(e.shapes()[0].arc_sweep, 90.0);
+        e.style(StylePatch::EllipseForm(EllipseForm::Ring));
+        assert_eq!((e.shapes()[0].arc_sweep, e.shapes()[0].inner_ratio), (0.0, RING_RATIO));
+        assert_eq!(e.style.ellipse_form(), EllipseForm::Ring);
+        // 旋转手柄在上边中点上方 4 倍容差处；拖动一次是一步历史，归零也是一步。
+        let knob = p(50.0, 20.0 - 24.0);
+        assert_eq!(e.handle_at(knob, 6.0), Some(Handle::Rotate));
+        e.begin(knob, 6.0, Some(Handle::Rotate), false);
+        e.drag(p(80.0, 50.0));
+        e.drag(p(90.0, 50.0));
+        e.finish(false);
+        assert_eq!(e.shapes()[0].rotation, 90.0);
+        annotations::validate(e.shapes(), 200, 100).unwrap();
+        e.select(Some(0));
+        let wider = options_width(&e);
+        assert!(e.style(StylePatch::ResetRotation).is_none());
+        assert_eq!(e.shapes()[0].rotation, 0.0);
+        assert!(options_width(&e) < wider, "归零后不再显示旋转角度");
+        e.undo();
+        assert_eq!(e.shapes()[0].rotation, 90.0);
+        // 其他图形不接受形态与归零。
+        e.set_tool(Tool::Rectangle);
+        e.begin(p(120.0, 10.0), 6.0, None, false);
+        e.drag(p(150.0, 40.0));
+        e.finish(false);
+        assert_eq!((e.shapes()[1].arc_sweep, e.shapes()[1].inner_ratio), (0.0, 0.0));
+        annotations::validate(e.shapes(), 200, 100).unwrap();
+    }
+
+    #[test]
+    fn arrow_tip_style_applies_and_bend_handles_shift_drag_and_double_click_shape_the_curve() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Arrow);
         e.style(StylePatch::ArrowTip(ArrowTip::Solid));
         e.begin(p(20.0, 60.0), 6.0, None, false);
-        e.drag(p(120.0, 60.0));
+        e.drag(p(110.0, 60.0));
         e.finish(false);
         assert_eq!(e.shapes()[0].arrow_tip, ArrowTip::Solid);
+        // 两个弯曲手柄在三等分点；拖第一个弯曲，一步历史。
         e.set_tool(Tool::Edit);
         e.select(Some(0));
-        assert_eq!(e.handle_at(p(70.0, 60.0), 6.0), Some(Handle::Control));
-        assert_eq!(e.handle_at(p(120.0, 60.0), 6.0), Some(Handle::End));
-        e.begin(p(70.0, 60.0), 6.0, e.handle_at(p(70.0, 60.0), 6.0), false);
-        e.drag(p(70.0, 30.0));
+        assert_eq!(e.handle_at(p(50.0, 60.0), 6.0), Some(Handle::Bend1));
+        assert_eq!(e.handle_at(p(80.0, 60.0), 6.0), Some(Handle::Bend2));
+        assert_eq!(e.handle_at(p(110.0, 60.0), 6.0), Some(Handle::End));
+        e.begin(p(50.0, 60.0), 6.0, Some(Handle::Bend1), false);
+        e.drag(p(50.0, 30.0));
         e.finish(false);
-        let control = e.shapes()[0].control.expect("arrow is bent");
-        assert_eq!((control.x, control.y), (70.0, 0.0));
+        let [m1, _] = edit::curve_handles(&e.shapes()[0]);
+        assert!((m1.x - 50.0).abs() < 1e-9 && (m1.y - 30.0).abs() < 1e-9);
         annotations::validate(e.shapes(), 200, 100).unwrap();
         e.undo();
         assert!(e.shapes()[0].control.is_none());
+        // Shift 按在线身上：不必对准手柄，拖动即弯曲；未命中直线或箭头时交还宿主。
+        assert!(!e.begin_bend(p(150.0, 20.0), 6.0));
+        assert!(e.begin_bend(p(65.0, 60.0), 6.0));
+        assert_eq!(e.selected, Some(0));
+        e.drag(p(65.0, 90.0));
+        e.finish(false);
+        let bent = &e.shapes()[0];
+        assert!(bent.control.is_some() && bent.control2.is_some());
+        let lowest = edit::curve_points(bent).iter().map(|q| q.y).fold(f64::MIN, f64::max);
+        assert!((lowest - 90.0).abs() < 0.5, "曲线经过拖到的位置：{lowest}");
+        // 双击曲线恢复直线（一步历史）；双击直的箭头不处理。
+        let version = e.version;
+        assert!(e.straighten_at(p(65.0, 90.0), 6.0));
+        assert!(e.shapes()[0].control.is_none() && e.version == version + 1);
+        assert!(!e.straighten_at(p(65.0, 60.0), 6.0));
+        e.undo();
+        assert!(e.shapes()[0].control.is_some());
     }
 
     #[test]
