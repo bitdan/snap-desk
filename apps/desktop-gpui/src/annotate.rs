@@ -1315,8 +1315,8 @@ impl Editor {
             }
         }
         let needs = match shape.kind {
-            // 不透明度在合成时才乘上，文字图片不必重画。
-            Kind::Text => !matches!(patch, StylePatch::Opacity(_)),
+            // 不透明度在合成时才乘上，旋转在合成时才转动字形，文字图片都不必重画。
+            Kind::Text => !matches!(patch, StylePatch::Opacity(_) | StylePatch::ResetRotation),
             Kind::Number => matches!(patch, StylePatch::Color(_)),
             Kind::Mosaic | Kind::Blur | Kind::Magnify => true,
             _ => false,
@@ -2783,7 +2783,8 @@ mod tests {
         assert_eq!((job.shape.start.x, job.shape.end.y, job.shape.rotation), (turned.start.x, turned.end.y, 30.0));
         assert_eq!(job.crop.width, CROP.width);
         e.complete(job, Err("stop".into()));
-        // 归零：转回水平并收回选区内。
+        // 归零：转回水平并收回选区内（先关掉排版失败后保留的输入框）。
+        e.cancel_text();
         e.select(Some(0));
         assert!(e.style(StylePatch::ResetRotation).is_none());
         assert_eq!(e.shapes()[0].rotation, 0.0);
