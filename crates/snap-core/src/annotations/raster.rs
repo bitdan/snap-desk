@@ -7,7 +7,7 @@
 //! 用完即释放，不常驻内存。
 use super::{
     edit::{bounds, clamp, is_raster, magnifier_source, with_bounds, Bounds},
-    live_filter, Annotation, Kind,
+    live_filter, Annotation, Kind, Point,
 };
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -25,6 +25,28 @@ const BOX_PAD_Y: f64 = 0.15;
 const BOX_RADIUS: f64 = 0.25;
 /// 描边宽度上限（em）：再粗字形内部的空隙会被填满，文字认不出来。
 const MAX_OUTLINE: f64 = 0.3;
+/// 合成粗体每侧外扩的宽度（em）。
+const BOLD_GROW: f64 = 0.03;
+/// 合成斜体的倾斜率（水平位移 / 高度），约 11°，与常见斜体字形相近。
+const ITALIC_SLANT: f64 = 0.2;
+
+/// 合成粗体每侧外扩的宽度（原图像素）；非粗体为 0。
+fn bold_grow(shape: &Annotation) -> f64 {
+    if shape.bold {
+        shape.font_size.unwrap_or(24.0) * BOLD_GROW
+    } else {
+        0.0
+    }
+}
+
+/// 合成斜体在右侧多占的宽度（原图像素）：行顶相对行底右移的距离；非斜体为 0。
+fn italic_room(shape: &Annotation) -> f64 {
+    if shape.italic {
+        (shape.font_size.unwrap_or(24.0) * LINE_HEIGHT * ITALIC_SLANT).ceil()
+    } else {
+        0.0
+    }
+}
 
 /// 有背景框或描边的文字：字形、描边与底色叠在同一张 PNG 里，改色时不能只替换颜色。
 pub fn decorated(shape: &Annotation) -> bool {
@@ -38,8 +60,14 @@ fn outline_width(shape: &Annotation) -> f64 {
 }
 
 /// 文字图片四周留白（原图像素，水平、垂直）：基础 2 像素；描边向外扩出描边宽度；
-/// 背景框按字号留内边距，内边距不小于描边宽度，描边不会画出框外。
+/// 背景框按字号留内边距，内边距不小于描边宽度，描边不会画出框外；粗体再多留加粗的宽度。
 pub fn text_inset(shape: &Annotation) -> (f64, f64) {
+    let (x, y) = decoration_inset(shape);
+    let grow = bold_grow(shape);
+    (x + grow, y + grow)
+}
+
+fn decoration_inset(shape: &Annotation) -> (f64, f64) {
     let size = shape.font_size.unwrap_or(24.0);
     let outline = if shape.outline.is_some() {
         outline_width(shape)
@@ -186,7 +214,7 @@ pub struct TextLayout {
 }
 
 /// 按字换行（中英文一致），保留空行；宽度上限 2048，规则与前端 `annotationTextLayout` 相同。
-/// `inset` 为四周留白（见 [`text_inset`]），无装饰文字为 2 像素。
+/// `inset` 为四周留白（见 [`text_inset`]），无装饰文字为 2 像素；`spacing` 为每个字额外的字距（粗体用）。
 pub fn text_layout(
     text: &str,
     size: f64,
@@ -194,6 +222,7 @@ pub fn text_layout(
     fonts: &Fonts,
     family: &str,
     inset: (f64, f64),
+    spacing: f64,
 ) -> Result<TextLayout, String> {
     let stack = fonts.stack(family)?;
     let max_width = available_width.floor().clamp(1.0, 2048.0);
@@ -203,7 +232,7 @@ pub fn text_layout(
     for paragraph in text.split('\n') {
         let (mut line, mut used) = (String::new(), 0.0);
         for c in paragraph.chars() {
-            let width = advance(&stack, c, size)?;
+            let width = advance(&stack, c, size)? + spacing;
             if !line.is_empty() && used + width > max_width - inset.0 * 2.0 {
                 widest = widest.max(used);
                 lines.push(std::mem::take(&mut line));
@@ -237,10 +266,23 @@ pub(crate) fn draw_text(
     origin: (f64, f64),
     rgb: [u8; 3],
 ) -> Result<f64, String> {
+    draw_spaced(image, stack, text, size, origin, rgb, 0.0)
+}
+
+/// 同 [`draw_text`]，每个字后再加 `spacing` 字距（PNG 像素）。
+fn draw_spaced(
+    image: &mut RgbaImage,
+    stack: &[FontRef<'_>],
+    text: &str,
+    size: f64,
+    origin: (f64, f64),
+    rgb: [u8; 3],
+    spacing: f64,
+) -> Result<f64, String> {
     let mut x = origin.0;
     for c in text.chars() {
         if c == '\t' {
-            x += advance(stack, ' ', size)? * 4.0;
+            x += advance(stack, ' ', size)? * 4.0 + spacing;
             continue;
         }
         let font = glyph_font(stack, c)?;
@@ -269,7 +311,7 @@ pub(crate) fn draw_text(
                 }
             });
         }
-        x += f64::from(scaled.h_advance(id));
+        x += f64::from(scaled.h_advance(id)) + spacing;
     }
     Ok(x)
 }
@@ -362,7 +404,11 @@ fn text_image(
     }
     let family = shape.font_family.as_deref().unwrap_or("sans");
     let inset = text_inset(shape);
-    let layout = text_layout(text, size, crop.width, fonts, family, inset)?;
+    let grow = bold_grow(shape);
+    // 斜体向右倾斜，换行宽度先扣掉倾斜多占的宽度，排好后再加回去。
+    let room = italic_room(shape);
+    let mut layout = text_layout(text, size, (crop.width - room).max(1.0), fonts, family, inset, grow * 2.0)?;
+    layout.width = (layout.width + room).min(2048.0);
     if layout.height > crop.height + 0.5 {
         return Err("文字超出区域，请减少文字、缩小字号或扩大选区。".into());
     }
@@ -377,26 +423,97 @@ fn text_image(
     let offset = line_offset(&stack, size);
     for (index, line) in layout.lines.iter().enumerate() {
         let top = inset.1 + index as f64 * size * LINE_HEIGHT + offset;
-        draw_text(
+        draw_spaced(
             &mut image,
             &stack,
             line,
             size * scale,
             (inset.0 * scale, top * scale),
             rgb,
+            grow * 2.0 * scale,
         )?;
+    }
+    if shape.italic {
+        image = slant(&image, inset.1 * scale, size * LINE_HEIGHT * scale, layout.lines.len());
+    }
+    if shape.bold {
+        embolden(&mut image, grow * scale, rgb);
     }
     if decorated(shape) {
         image = decorate(&image, shape, scale)?;
     }
-    let b = bounds(shape);
-    let placed = Bounds {
-        x: clamp(b.x, crop.x, crop.right() - layout.width),
-        y: clamp(b.y, crop.y, crop.bottom() - layout.height),
-        width: layout.width,
-        height: layout.height,
+    let placed = if shape.rotation != 0.0 {
+        // 旋转的文字以中心为锚点：改字、改字号后整体仍绕原来的中心，不会沿旋转方向漂移。
+        let center = crop.clamp(Point {
+            x: (shape.start.x + shape.end.x) / 2.0,
+            y: (shape.start.y + shape.end.y) / 2.0,
+        });
+        Bounds {
+            x: center.x - layout.width / 2.0,
+            y: center.y - layout.height / 2.0,
+            width: layout.width,
+            height: layout.height,
+        }
+    } else {
+        let b = bounds(shape);
+        Bounds {
+            x: clamp(b.x, crop.x, crop.right() - layout.width),
+            y: clamp(b.y, crop.y, crop.bottom() - layout.height),
+            width: layout.width,
+            height: layout.height,
+        }
     };
     Ok((image, placed))
+}
+
+/// 合成斜体：每行以行底为轴，行内越靠上的像素向右平移越多（`ITALIC_SLANT` × 到行底的距离），
+/// 小数位移按相邻像素线性插值，倾斜后的笔画边缘仍抗锯齿。`top` 为首行顶部、`line` 为行高（PNG 像素）。
+fn slant(glyphs: &RgbaImage, top: f64, line: f64, lines: usize) -> RgbaImage {
+    let (w, h) = (glyphs.width(), glyphs.height());
+    let mut out = RgbaImage::new(w, h);
+    let last = lines.max(1) - 1;
+    for y in 0..h {
+        let center = f64::from(y) + 0.5;
+        let index = (((center - top) / line).floor().max(0.0) as usize).min(last);
+        let bottom = top + (index + 1) as f64 * line;
+        let shift = ((bottom - center) * ITALIC_SLANT).clamp(0.0, line * ITALIC_SLANT);
+        let whole = shift.floor();
+        let fraction = shift - whole;
+        for x in 0..w {
+            // 输出像素 x 取自源像素 x - shift，落在 x0 与 x0 + 1 之间。
+            let x0 = f64::from(x) - whole - 1.0;
+            let sample = |sx: f64| {
+                if sx < 0.0 || sx >= f64::from(w) {
+                    Rgba([0, 0, 0, 0])
+                } else {
+                    *glyphs.get_pixel(sx as u32, y)
+                }
+            };
+            let (a, b) = (sample(x0), sample(x0 + 1.0));
+            let alpha = f64::from(a[3]) * fraction + f64::from(b[3]) * (1.0 - fraction);
+            if alpha <= 0.0 {
+                continue;
+            }
+            // 字形层是单色的，颜色取任一有覆盖的像素即可。
+            let color = if b[3] > 0 { b } else { a };
+            out.put_pixel(x, y, Rgba([color[0], color[1], color[2], alpha.round().min(255.0) as u8]));
+        }
+    }
+    out
+}
+
+/// 合成粗体：字形向外扩 `radius`（PNG 像素），复用描边的距离变换，外缘保持抗锯齿。
+fn embolden(glyphs: &mut RgbaImage, radius: f64, rgb: [u8; 3]) {
+    if radius <= 0.0 {
+        return;
+    }
+    let distance = glyph_distance(glyphs);
+    for (pixel, d) in glyphs.pixels_mut().zip(distance) {
+        let alpha = ((radius + 1.0 - f64::from(d)).clamp(0.0, 1.0) * 255.0).round() as u8;
+        if alpha > pixel[3] {
+            *pixel = Rgba([rgb[0], rgb[1], rgb[2], alpha]);
+        }
+    }
 }
 
 /// 在单色字形层下垫背景框与描边，自下而上：圆角背景框 → 描边 → 字形，三层按覆盖率依次混色。
@@ -614,6 +731,8 @@ mod tests {
             inner_ratio: 0.0,
             background: None,
             outline: None,
+            bold: false,
+            italic: false,
         }
     }
     const CROP: Bounds = Bounds {
@@ -622,6 +741,57 @@ mod tests {
         width: 200.0,
         height: 120.0,
     };
+
+    /// 渲染到 200×120 的透明图上，返回 (总覆盖率, 有墨像素的外接框宽, 高)。
+    fn ink(shape: &Annotation) -> (u64, u32, u32) {
+        let mut image = RgbaImage::new(200, 120);
+        render(&mut image, std::slice::from_ref(shape), Point { x: 0.0, y: 0.0 }).unwrap();
+        let (mut sum, mut x0, mut y0, mut x1, mut y1) = (0u64, u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in image.enumerate_pixels() {
+            if p[3] > 64 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+            sum += u64::from(p[3]);
+        }
+        (sum, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+
+    #[test]
+    fn bold_italic_and_rotated_text_render_validate_and_round_trip() {
+        let mut plain = shape(Kind::Text, (20.0, 40.0), (20.0, 40.0));
+        plain.text = Some("Hello".into());
+        plain.font_size = Some(24.0);
+        plain.font_family = Some("sans".into());
+        plain.opacity = 1.0;
+        let base = rasterize(&plain, &RgbaImage::new(1, 1), CROP, &fonts(), false).unwrap();
+        let bold = rasterize(&Annotation { bold: true, ..plain.clone() }, &RgbaImage::new(1, 1), CROP, &fonts(), false).unwrap();
+        let italic = rasterize(&Annotation { italic: true, ..plain.clone() }, &RgbaImage::new(1, 1), CROP, &fonts(), false).unwrap();
+        // 粗体：字距和留白都加宽，墨量明显增加；斜体：多出倾斜的宽度，墨量基本不变。
+        assert!(bold.end.x - bold.start.x > base.end.x - base.start.x);
+        assert!(ink(&bold).0 > ink(&base).0 * 11 / 10);
+        assert!(italic.end.x - italic.start.x >= base.end.x - base.start.x + (24.0 * 1.3 * 0.2_f64).ceil() - 1.0);
+        let (base_ink, italic_ink) = (ink(&base).0 as f64, ink(&italic).0 as f64);
+        assert!((italic_ink / base_ink - 1.0).abs() < 0.1);
+        // 旋转 90°：水平的一行字竖了过来，中心不动。
+        let turned = Annotation { rotation: 90.0, ..base.clone() };
+        let (_, w, h) = ink(&base);
+        let (_, tw, th) = ink(&turned);
+        assert!(w > h && th > tw && th + 3 >= w && tw <= h + 3);
+        validate(&[bold.clone(), italic.clone(), turned.clone()], 200, 120).unwrap();
+        // 旋转后改内容重新排版：以中心为锚点。
+        let relaid = rasterize(&Annotation { text: Some("Hello world".into()), ..turned.clone() }, &RgbaImage::new(1, 1), CROP, &fonts(), false).unwrap();
+        let center = |s: &Annotation| ((s.start.x + s.end.x) / 2.0, (s.start.y + s.end.y) / 2.0);
+        let (a, b) = (center(&turned), center(&relaid));
+        assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01 && relaid.rotation == 90.0);
+        // 序列化只在开启时写出，读回不变；粗体只允许用在文字上。
+        let json = serde_json::to_string(&bold).unwrap();
+        assert!(json.contains("\"bold\":true") && !json.contains("italic"));
+        let back: Annotation = serde_json::from_str(&json).unwrap();
+        assert!(back.bold && !back.italic);
+        let mut rect = shape(Kind::Rectangle, (10.0, 10.0), (50.0, 50.0));
+        rect.bold = true;
+        assert!(validate(&[rect], 200, 120).is_err());
+    }
 
     #[test]
     fn text_is_laid_out_inside_crop_and_exports_visible_pixels() {
@@ -727,7 +897,7 @@ mod tests {
     #[test]
     fn text_wraps_and_rejects_overflow_empty_and_missing_glyphs() {
         let fonts = fonts();
-        let layout = text_layout(&"word ".repeat(40), 16.0, 120.0, &fonts, "sans", (PADDING, PADDING)).unwrap();
+        let layout = text_layout(&"word ".repeat(40), 16.0, 120.0, &fonts, "sans", (PADDING, PADDING), 0.0).unwrap();
         assert!(layout.lines.len() > 3 && layout.width <= 120.0);
         let mut s = shape(Kind::Text, (0.0, 0.0), (0.0, 0.0));
         s.text = Some("x\n".repeat(30));
@@ -832,6 +1002,8 @@ mod system_tests {
                 inner_ratio: 0.0,
                 background: None,
                 outline: None,
+                bold: false,
+                italic: false,
             };
             let crop = Bounds {
                 x: 0.0,

@@ -379,6 +379,8 @@ pub fn highlighter_marks(rects: &[Rect], color: &str, opacity: f64, width: u32, 
                 inner_ratio: 0.0,
                 background: None,
                 outline: None,
+                bold: false,
+                italic: false,
             }
         })
         .collect()

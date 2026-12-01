@@ -251,6 +251,9 @@ pub struct Style {
     pub inner_ratio: f64,
     pub text_background: bool,
     pub text_outline: bool,
+    /// 文字的合成粗体与斜体（见 `Annotation::bold`）。
+    pub bold: bool,
+    pub italic: bool,
 }
 
 impl Style {
@@ -317,6 +320,8 @@ impl Default for Style {
             inner_ratio: 0.0,
             text_background: false,
             text_outline: false,
+            bold: false,
+            italic: false,
         }
     }
 }
@@ -340,6 +345,8 @@ pub enum StylePatch {
     ResetRotation,
     TextBackground(bool),
     TextOutline(bool),
+    Bold(bool),
+    Italic(bool),
 }
 
 /// 文字的三种颜色都由颜色板上的一种颜色推导，样式条只需一组色块：
@@ -363,6 +370,12 @@ pub fn text_input_colors(shape: &Annotation) -> (u32, u32) {
     let text = parse(&shape.color).unwrap_or(0xef4444);
     let background = shape.background.as_deref().and_then(parse).map_or(0xffffff18, |c| (c << 8) | 0xff);
     (text, background)
+}
+
+/// 文字输入框跟随草稿的粗体、斜体，输入时就能看出效果；导出用合成字形，粗细与倾斜略有差别。
+pub fn text_input_font<E: Styled>(element: E, shape: &Annotation) -> E {
+    let element = if shape.bold { element.font_weight(FontWeight::BOLD) } else { element };
+    if shape.italic { element.italic() } else { element }
 }
 
 #[derive(Clone, Copy)]
@@ -574,6 +587,7 @@ impl Editor {
             if s.kind == Kind::Text {
                 self.style.text_background = s.background.is_some();
                 self.style.text_outline = s.outline.is_some();
+                (self.style.bold, self.style.italic) = (s.bold, s.italic);
             }
         }
     }
@@ -769,6 +783,8 @@ impl Editor {
             inner_ratio: if kind == Kind::Ellipse { self.style.inner_ratio } else { 0.0 },
             background: None,
             outline: None,
+            bold: false,
+            italic: false,
         };
         match kind {
             Kind::Magnify => shape.magnification = Some(self.style.magnification),
@@ -843,8 +859,11 @@ impl Editor {
             inner_ratio: 0.0,
             background: None,
             outline: None,
+            bold: false,
+            italic: false,
         };
         paint_text(&mut shape, &color, self.style.text_background, self.style.text_outline);
+        (shape.bold, shape.italic) = (self.style.bold, self.style.italic);
         self.text = Some(TextDraft {
             id: self.text_serial,
             shape,
@@ -1094,18 +1113,26 @@ impl Editor {
             x: (draft.shape.start.x - dx).max(c.x),
             y: (draft.shape.start.y - dy).max(c.y),
         };
-        let shape = Annotation {
-            text: Some(value.to_owned()),
-            start,
-            end: start,
-            ..draft.shape.clone()
-        };
-        // 文字从输入框左上角起排，可用宽度为到选区右边缘的距离（最多 2048）。
-        let crop = Bounds {
-            x: shape.start.x,
-            y: shape.start.y,
-            width: (c.right() - shape.start.x).min(2048.0),
-            height: c.bottom() - shape.start.y,
+        let rotated = draft.index.and_then(|i| self.shapes().get(i)).filter(|s| s.rotation != 0.0).cloned();
+        let (shape, crop) = if let Some(original) = rotated {
+            // 旋转的文字保持原来的中心重新排版（见 raster::rasterize），可用宽度为整个选区。
+            let shape = Annotation { text: Some(value.to_owned()), start: original.start, end: original.end, ..draft.shape.clone() };
+            (shape, Bounds { width: c.width.min(2048.0), ..c })
+        } else {
+            let shape = Annotation {
+                text: Some(value.to_owned()),
+                start,
+                end: start,
+                ..draft.shape.clone()
+            };
+            // 文字从输入框左上角起排，可用宽度为到选区右边缘的距离（最多 2048）。
+            let crop = Bounds {
+                x: shape.start.x,
+                y: shape.start.y,
+                width: (c.right() - shape.start.x).min(2048.0),
+                height: c.bottom() - shape.start.y,
+            };
+            (shape, crop)
         };
         let target = match (draft.index, draft.arrow) {
             (Some(i), _) => Target::Replace(i),
@@ -1155,6 +1182,8 @@ impl Editor {
             StylePatch::ResetRotation => {}
             StylePatch::TextBackground(on) => s.text_background = *on,
             StylePatch::TextOutline(on) => s.text_outline = *on,
+            StylePatch::Bold(on) => s.bold = *on,
+            StylePatch::Italic(on) => s.italic = *on,
         }
         let style = self.style.clone();
         let crop = self.crop;
@@ -1181,6 +1210,8 @@ impl Editor {
                 (shape.arc_start, shape.arc_sweep, shape.inner_ratio) =
                     form.apply(shape.arc_start, shape.arc_sweep, shape.inner_ratio);
             }
+            StylePatch::Bold(_) if shape.kind == Kind::Text => shape.bold = style.bold,
+            StylePatch::Italic(_) if shape.kind == Kind::Text => shape.italic = style.italic,
             StylePatch::ResetRotation if shape.kind.rotatable() => {
                 shape.rotation = 0.0;
                 *shape = edit::fit_unrotated(shape, crop);
@@ -1193,7 +1224,9 @@ impl Editor {
             | StylePatch::EllipseForm(_)
             | StylePatch::ResetRotation
             | StylePatch::TextBackground(_)
-            | StylePatch::TextOutline(_) => {}
+            | StylePatch::TextOutline(_)
+            | StylePatch::Bold(_)
+            | StylePatch::Italic(_) => {}
         };
         if let Some(text) = self.text.as_mut() {
             if self.gesture.is_none() {
@@ -1261,11 +1294,16 @@ impl Editor {
                 }
             }
         }
-        let font = matches!(patch, StylePatch::FontSize(_) | StylePatch::FontFamily(_));
+        // 粗体、斜体改变字形与排版，和字号、字体一样要重新排版，不能只换色。
+        let font = matches!(
+            patch,
+            StylePatch::FontSize(_) | StylePatch::FontFamily(_) | StylePatch::Bold(_) | StylePatch::Italic(_)
+        );
         // 有装饰的文字三层颜色烤在同一张图里，开关装饰或改色都要重新排版（见 raster::rasterize）。
         let decorated = shape.kind == Kind::Text && (raster::decorated(&original) || raster::decorated(&shape));
         let mut crop = self.crop;
-        if shape.kind == Kind::Text {
+        // 旋转的文字由栅格化以中心为锚点重新摆放（见 raster::rasterize），不按留白平移起点。
+        if shape.kind == Kind::Text && shape.rotation == 0.0 {
             // 字形停在原处：装饰或字号改变了四周留白时，起点反向移动同样距离，框和描边向四周展开或收回。
             let (ox, oy) = raster::decoration_offset(&original);
             let (nx, ny) = raster::decoration_offset(&shape);
@@ -1277,8 +1315,8 @@ impl Editor {
             }
         }
         let needs = match shape.kind {
-            // 不透明度在合成时才乘上，文字图片不必重画。
-            Kind::Text => !matches!(patch, StylePatch::Opacity(_)),
+            // 不透明度在合成时才乘上，旋转在合成时才转动字形，文字图片都不必重画。
+            Kind::Text => !matches!(patch, StylePatch::Opacity(_) | StylePatch::ResetRotation),
             Kind::Number => matches!(patch, StylePatch::Color(_)),
             Kind::Mosaic | Kind::Blur | Kind::Magnify => true,
             _ => false,
@@ -2058,12 +2096,22 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
         decoration = decoration.child(on(text_button("annotation-text-background", (props.text)("背景"), background), Action::Style(StylePatch::TextBackground(!background)), enabled, host));
         decoration = decoration.child(on(text_button("annotation-text-outline", (props.text)("描边"), outline), Action::Style(StylePatch::TextOutline(!outline)), enabled, host));
         row = row.child(decoration);
+        let (bold, italic) = (e.style.bold, e.style.italic);
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.0))
+                .child(on(text_button("annotation-text-bold", (props.text)("粗体"), bold), Action::Style(StylePatch::Bold(!bold)), enabled, host))
+                .child(on(text_button("annotation-text-italic", (props.text)("斜体"), italic), Action::Style(StylePatch::Italic(!italic)), enabled, host)),
+        );
         if outline {
             row = row.child(width_control("粗细"));
         }
     }
     let hint = if text_mode {
-        "Ctrl+Enter 或点击输入框外完成；Esc 取消；双击文字重新编辑"
+        "Ctrl+Enter 或点击输入框外完成；Esc 取消；双击文字重新编辑，拖动上方圆点旋转"
     } else if e.tool == Tool::Erase {
         "拖动擦除已有标注并露出底图；可撤销"
     } else if spotlight {
@@ -2113,10 +2161,13 @@ pub fn options_width(editor: &Editor) -> f32 {
     }
     match kind {
         Some(Kind::Text) => {
-            // 字号、字体、背景与描边；开启描边时多一组粗细。
-            groups.extend([120.0, 190.0, 140.0]);
+            // 字号、字体、背景与描边、粗体与斜体；开启描边时多一组粗细，旋转过的多一组角度。
+            groups.extend([120.0, 190.0, 140.0, 110.0]);
             if editor.style.text_outline {
                 groups.push(100.0);
+            }
+            if editor.selected.and_then(|i| editor.shapes().get(i)).is_some_and(|s| s.rotation != 0.0) {
+                groups.push(130.0);
             }
         }
         Some(Kind::Number | Kind::Spotlight) => {}
@@ -2701,5 +2752,41 @@ mod tests {
         assert!(near(draft.start, p(before.x + dx, before.y + dy)));
         let job = e.finish_text("Hi there").expect("raster job");
         assert!(near(job.shape.start, before));
+    }
+
+    #[test]
+    fn bold_italic_relayout_and_rotated_text_keeps_its_center_when_reedited() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Text);
+        e.style(StylePatch::Bold(true));
+        e.begin(p(40.0, 30.0), 6.0, None, false);
+        assert!(e.text.as_ref().expect("text draft").shape.bold);
+        let job = e.finish_text("Hi").expect("raster job");
+        let mut done = job.shape.clone();
+        done.end = Point { x: done.start.x + 60.0, y: done.start.y + 40.0 };
+        done.raster = Some("x".into());
+        e.complete(job, Ok(done));
+        e.set_tool(Tool::Edit);
+        e.select(Some(0));
+        assert!(e.style.bold && !e.style.italic);
+        // 斜体改变排版：重新栅格化而不是只换色。
+        let job = e.style(StylePatch::Italic(true)).expect("relayout job");
+        assert!(!job.preserve && job.shape.italic && job.shape.bold);
+        e.complete(job, Err("stop".into()));
+        // 文字也有旋转手柄；转过的文字重新编辑后以原中心排版，可用宽度为整个选区。
+        let shape = e.shapes()[0].clone();
+        assert!(edit::handles(&shape, 10.0).iter().any(|(h, _)| *h == Handle::Rotate));
+        let turned = annotations::Annotation { rotation: 30.0, ..shape };
+        let mut e = Editor::new(CROP, vec![turned.clone()]);
+        e.edit_text(0);
+        let job = e.finish_text("Hi there").expect("raster job");
+        assert_eq!((job.shape.start.x, job.shape.end.y, job.shape.rotation), (turned.start.x, turned.end.y, 30.0));
+        assert_eq!(job.crop.width, CROP.width);
+        e.complete(job, Err("stop".into()));
+        // 归零：转回水平并收回选区内（先关掉排版失败后保留的输入框）。
+        e.cancel_text();
+        e.select(Some(0));
+        assert!(e.style(StylePatch::ResetRotation).is_none());
+        assert_eq!(e.shapes()[0].rotation, 0.0);
     }
 }
