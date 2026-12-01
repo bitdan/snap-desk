@@ -1577,6 +1577,18 @@ pub(crate) fn write_clipboard(cx: &App, _owner: isize, _image: &RgbaImage, png: 
 /// 把选区贴到屏幕上：图片首像素对准选区原位置，然后结束截图。
 /// 截图中按全局贴图键、工具栏“贴图”或“截图后动作 = 贴图”都走这里。
 pub fn pin(cx: &mut App) {
+    pin_with(cx, None);
+}
+
+/// 窗口贴图：选区正好是一个已识别窗口时，贴出后持续镜像该窗口（见 `pins::create_mirror`）。
+fn mirror_pin(cx: &mut App) {
+    let native = current(cx).and_then(|session| selected_native(session.read(cx)).map(|(_, native)| native));
+    if let Some(native) = native {
+        pin_with(cx, Some(native));
+    }
+}
+
+fn pin_with(cx: &mut App, mirror: Option<snap_core::capture::NativeWindow>) {
     let Some((session, image, rect, shapes, mask)) = begin_export(cx) else {
         return;
     };
@@ -1626,12 +1638,17 @@ pub fn pin(cx: &mut App) {
             .spawn(async move { snap_core::capture::compose_shaped(&image, rect, &[], mask.as_ref()) })
             .await;
         cx.update(|cx| {
+            let mirrored = mirror.is_some();
             let result = composed.and_then(|image| {
-                crate::pins::create(cx, image, shapes, crate::pins::Placement::Source { origin, scale, display }, None)
+                let placement = crate::pins::Placement::Source { origin, scale, display };
+                match mirror {
+                    Some(window) => crate::pins::create_mirror(cx, image, shapes, placement, window),
+                    None => crate::pins::create(cx, image, shapes, placement, None),
+                }
             });
             match result {
                 Ok(()) => {
-                    log::info!("event=gpui.capture_pinned width={} height={}", rect.width, rect.height);
+                    log::info!("event=gpui.capture_pinned width={} height={} mirror={mirrored}", rect.width, rect.height);
                     if let Some((source, shapes, mask)) = annotated {
                         auto_save_composed(cx, source, rect, shapes, mask);
                     }
@@ -3852,6 +3869,7 @@ impl Render for Overlay {
             ];
             if !replaying && !s.selection_locked() && selected_native(s).is_some() {
                 actions.push(export_button("capture-native", annotate::icons::APP_WINDOW, s.text("原生窗口截图"), false, native_window));
+                actions.push(export_button("capture-mirror", annotate::icons::CAST, s.text("窗口贴图：实时显示该窗口"), false, |cx, _| mirror_pin(cx)));
             }
             if !replaying {
                 actions.push(export_button("capture-scroll", annotate::icons::SCROLL, s.text("滚动截图：框选正文后慢慢滚动"), false, scroll));
