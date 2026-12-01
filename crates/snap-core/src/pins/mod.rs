@@ -365,6 +365,28 @@ pub fn transform_annotations(
             s.start = map(s.start);
             s.end = map(s.end);
             s.points = s.points.into_iter().map(map).collect();
+            s.control = s.control.map(map);
+            s.control2 = s.control2.map(map);
+            // 旋转角与扇形参数角随整图变换：转 90° 时外接矩形宽高互换、参数角平移 90°；
+            // 翻转时旋转方向反过来，参数角关于对应轴镜像。
+            let mirror = |start: f64, sweep: f64, axis: f64| (axis - start - sweep).rem_euclid(360.0);
+            match action {
+                Transform::RotateRight if s.arc_sweep > 0.0 => s.arc_start = (s.arc_start + 90.0).rem_euclid(360.0),
+                Transform::RotateLeft if s.arc_sweep > 0.0 => s.arc_start = (s.arc_start - 90.0).rem_euclid(360.0),
+                Transform::FlipHorizontal => {
+                    s.rotation = -s.rotation;
+                    if s.arc_sweep > 0.0 {
+                        s.arc_start = mirror(s.arc_start, s.arc_sweep, 180.0);
+                    }
+                }
+                Transform::FlipVertical => {
+                    s.rotation = -s.rotation;
+                    if s.arc_sweep > 0.0 {
+                        s.arc_start = mirror(s.arc_start, s.arc_sweep, 0.0);
+                    }
+                }
+                _ => {}
+            }
             if matches!(
                 s.kind,
                 Kind::Text | Kind::Number | Kind::Mosaic | Kind::Blur | Kind::Magnify
@@ -526,6 +548,36 @@ mod tests {
         assert_eq!(flipped[0].start.x, 90.0);
         let inverted = transform_annotations(&source, 100, 50, Transform::Invert).unwrap();
         assert_eq!(inverted[0].color, "#00ffff");
+    }
+
+    #[test]
+    fn rotated_sectors_and_curved_arrows_follow_pin_rotation_and_flip() {
+        let shapes: Vec<crate::annotations::Annotation> = serde_json::from_value(serde_json::json!([
+            {"kind":"ellipse", "start":{"x":20,"y":10}, "end":{"x":70,"y":40}, "color":"#ff0000", "width":3,
+             "fill":"translucent", "rotation":25, "arcStart":300, "arcSweep":110, "innerRatio":0.4},
+            {"kind":"arrow", "start":{"x":10,"y":45}, "end":{"x":90,"y":45}, "control":{"x":35,"y":15}, "control2":{"x":70,"y":49},
+             "color":"#00ff00", "width":2}
+        ]))
+        .unwrap();
+        let draw = |shapes: &[crate::annotations::Annotation], w: u32, h: u32| {
+            crate::annotations::validate(shapes, w, h).unwrap();
+            let mut image = RgbaImage::new(w, h);
+            crate::annotations::render(&mut image, shapes, crate::annotations::Point { x: 0.0, y: 0.0 }).unwrap();
+            image
+        };
+        let original = draw(&shapes, 100, 50);
+        // 先画再整图变换，与先变换标注再画，结果应只差抗锯齿的浮点误差。
+        for action in [Transform::RotateRight, Transform::RotateLeft, Transform::FlipHorizontal, Transform::FlipVertical] {
+            let moved = transform_annotations(&shapes, 100, 50, action).unwrap();
+            let expected = transform(&original, &original, action);
+            let actual = draw(&moved, expected.width(), expected.height());
+            let differing = expected
+                .pixels()
+                .zip(actual.pixels())
+                .filter(|(a, b)| a.0.iter().zip(b.0.iter()).any(|(x, y)| x.abs_diff(*y) > 40))
+                .count();
+            assert!(differing < 20, "{action:?}: {differing} pixels differ");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! 供截图与贴图共用。
 //! 坐标全部是原图物理像素；`crop` 是允许编辑的范围（截图选区或贴图整图）。
-use super::{Annotation, ArrowHeads, ArrowTip, Fill, Kind, Point};
+use super::{ellipse_point, region_coverage, stroke_path, Annotation, ArrowHeads, ArrowTip, Fill, Frame, Kind, Point};
 use std::collections::HashSet;
 
 /// 原图像素中的浮点矩形；宽高非负。
@@ -38,7 +38,7 @@ pub fn clamp(value: f64, min: f64, max: f64) -> f64 {
     max.min(min.max(value))
 }
 
-/// 缩放手柄：外接矩形八个方位，直线与箭头改用起点/终点；箭头另有曲线中点的弯曲手柄。
+/// 缩放手柄：外接矩形八个方位，直线与箭头改用起点/终点与两个弯曲手柄。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
     NW,
@@ -51,8 +51,16 @@ pub enum Handle {
     W,
     Start,
     End,
-    /// 箭头曲线中点：拖动它把箭头弯成二次贝塞尔曲线。
-    Control,
+    /// 直线与箭头曲线上 t = 1/3、2/3 处的点：拖动把线弯成三次贝塞尔曲线，另一个手柄不动。
+    Bend1,
+    Bend2,
+    /// 矩形、椭圆上边中点外侧：拖动它绕中心旋转。
+    Rotate,
+    /// 扇形弧线的起点与终点：拖动改起始角与扫角。
+    ArcStart,
+    ArcEnd,
+    /// 圆环内圈：拖动改内外半径比。
+    Inner,
 }
 
 impl Handle {
@@ -78,7 +86,9 @@ impl Handle {
             Self::S => (0.5, 1.0),
             Self::SW => (0.0, 1.0),
             Self::W => (0.0, 0.5),
-            Self::Start | Self::End | Self::Control => (0.0, 0.0),
+            Self::Start | Self::End | Self::Bend1 | Self::Bend2 | Self::Rotate | Self::ArcStart | Self::ArcEnd | Self::Inner => {
+                (0.0, 0.0)
+            }
         };
         Point {
             x: b.x + b.width * fx,
@@ -137,41 +147,127 @@ pub fn resize_bounds(b: Bounds, handle: Handle, p: Point) -> Bounds {
     normalize(a, c)
 }
 
-/// 箭头曲线中点（t = 0.5）：弯曲手柄的位置；直线箭头为两端点的中点。
-pub fn curve_midpoint(shape: &Annotation) -> Point {
+/// 可以弯成曲线的标注：直线与箭头（含箭头文字的箭头）。
+pub fn curved(kind: Kind) -> bool {
+    matches!(kind, Kind::Line | Kind::Arrow)
+}
+
+fn lerp(a: Point, b: Point, t: f64) -> Point {
+    Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y)
+}
+
+/// 曲线的两个三次贝塞尔控制点。三次曲线原样返回；旧版二次曲线升阶为形状完全相同的三次曲线；
+/// 直线返回两端点之间的三等分点（此时曲线就是这条直线）。
+pub fn cubic_controls(shape: &Annotation) -> (Point, Point) {
     let (a, b) = (shape.start, shape.end);
-    let c = shape.control.unwrap_or(Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 });
-    Point {
-        x: 0.25 * a.x + 0.5 * c.x + 0.25 * b.x,
-        y: 0.25 * a.y + 0.5 * c.y + 0.25 * b.y,
+    match (shape.control.filter(|_| curved(shape.kind)), shape.control2) {
+        (Some(c1), Some(c2)) => (c1, c2),
+        (Some(c), None) => (lerp(a, c, 2.0 / 3.0), lerp(b, c, 2.0 / 3.0)),
+        _ => (lerp(a, b, 1.0 / 3.0), lerp(a, b, 2.0 / 3.0)),
     }
 }
 
-/// 让曲线在 t = 0.5 处经过 `m` 的控制点；离直线中点不到 2 像素时视为拉直，返回 None。
-pub fn control_through(start: Point, end: Point, m: Point) -> Option<Point> {
-    let mid = Point { x: (start.x + end.x) / 2.0, y: (start.y + end.y) / 2.0 };
-    ((m.x - mid.x).hypot(m.y - mid.y) >= 2.0).then_some(Point { x: 2.0 * m.x - mid.x, y: 2.0 * m.y - mid.y })
+/// 三次贝塞尔曲线在 `t` 处的点。
+fn cubic_at(shape: &Annotation, t: f64) -> Point {
+    let (a, b) = (shape.start, shape.end);
+    let (c1, c2) = cubic_controls(shape);
+    let u = 1.0 - t;
+    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    Point {
+        x: k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x,
+        y: k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y,
+    }
 }
 
-/// 箭头主线经过的点：直线为起止两点，曲线按长度采样二次贝塞尔曲线（约每 4 像素一段）。
+/// 两个弯曲手柄：曲线上 t = 1/3 与 t = 2/3 处的点，直线时为三等分点。
+pub fn curve_handles(shape: &Annotation) -> [Point; 2] {
+    [cubic_at(shape, 1.0 / 3.0), cubic_at(shape, 2.0 / 3.0)]
+}
+
+/// 让曲线在 t = 1/3、2/3 处分别经过 `m1`、`m2` 的控制点（解二元一次方程组）。
+/// 两点都离直线三等分点不到 2 像素时视为拉直，控制点清空。
+fn through(shape: &Annotation, m1: Point, m2: Point) -> Annotation {
+    let (a, b) = (shape.start, shape.end);
+    let straight = distance(m1, lerp(a, b, 1.0 / 3.0)) < 2.0 && distance(m2, lerp(a, b, 2.0 / 3.0)) < 2.0;
+    if straight {
+        return straighten(shape);
+    }
+    // B(1/3) = (8a + 12c1 + 6c2 + b) / 27，B(2/3) = (a + 6c1 + 12c2 + 8b) / 27。
+    let r1 = Point { x: 27.0 * m1.x - 8.0 * a.x - b.x, y: 27.0 * m1.y - 8.0 * a.y - b.y };
+    let r2 = Point { x: 27.0 * m2.x - a.x - 8.0 * b.x, y: 27.0 * m2.y - a.y - 8.0 * b.y };
+    Annotation {
+        control: Some(Point { x: (2.0 * r1.x - r2.x) / 18.0, y: (2.0 * r1.y - r2.y) / 18.0 }),
+        control2: Some(Point { x: (2.0 * r2.x - r1.x) / 18.0, y: (2.0 * r2.y - r1.y) / 18.0 }),
+        ..shape.clone()
+    }
+}
+
+/// 恢复为直线（双击曲线）。
+pub fn straighten(shape: &Annotation) -> Annotation {
+    Annotation { control: None, control2: None, ..shape.clone() }
+}
+
+/// 曲线上离 `p` 最近处的参数 t（按 64 段采样，Shift 拖动线身时决定从哪里弯）。
+pub fn nearest_t(shape: &Annotation, p: Point) -> f64 {
+    (0..=64)
+        .map(|i| f64::from(i) / 64.0)
+        .min_by(|x, y| distance(cubic_at(shape, *x), p).total_cmp(&distance(cubic_at(shape, *y), p)))
+        .unwrap_or(0.5)
+}
+
+/// Shift 拖动线身：让曲线 t 处的点跟着鼠标移动 (dx, dy)，两端点不动。
+/// 两个控制点按各自对该点的影响权重分摊位移（满足约束的最小改动），t 越靠近哪一端，那一侧弯得越多。
+pub fn bend_shape(shape: &Annotation, t: f64, dx: f64, dy: f64) -> Annotation {
+    let t = clamp(t, 0.15, 0.85);
+    let (c1, c2) = cubic_controls(shape);
+    let (w1, w2) = (3.0 * (1.0 - t) * (1.0 - t) * t, 3.0 * (1.0 - t) * t * t);
+    let k = 1.0 / (w1 * w1 + w2 * w2);
+    let next = Annotation {
+        control: Some(Point { x: c1.x + w1 * k * dx, y: c1.y + w1 * k * dy }),
+        control2: Some(Point { x: c2.x + w2 * k * dx, y: c2.y + w2 * k * dy }),
+        ..shape.clone()
+    };
+    let [m1, m2] = curve_handles(&next);
+    through(&next, m1, m2)
+}
+
+/// 端点移动后控制点随两端连线一起平移、旋转、缩放，曲线保持原来的弯曲形状。
+fn carry_controls(shape: &Annotation, start: Point, end: Point) -> Annotation {
+    let (a, b) = (shape.start, shape.end);
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let squared = dx * dx + dy * dy;
+    let (ex, ey) = (end.x - start.x, end.y - start.y);
+    let carry = |c: Point| {
+        // c - a = u·d + v·d⊥，换到新的连线上。
+        let (rx, ry) = (c.x - a.x, c.y - a.y);
+        let (u, v) = ((rx * dx + ry * dy) / squared, (ry * dx - rx * dy) / squared);
+        Point { x: start.x + u * ex - v * ey, y: start.y + u * ey + v * ex }
+    };
+    let follow = squared > 1e-9 && curved(shape.kind);
+    Annotation {
+        start,
+        end,
+        control: if follow { shape.control.map(carry) } else { shape.control },
+        control2: if follow { shape.control2.map(carry) } else { shape.control2 },
+        ..shape.clone()
+    }
+}
+
+/// 直线与箭头主线经过的点：直的为起止两点，曲线按长度采样三次贝塞尔曲线（约每 4 像素一段）。
 /// 其他标注返回起止两点。
 pub fn curve_points(shape: &Annotation) -> Vec<Point> {
     let (a, b) = (shape.start, shape.end);
-    let Some(c) = shape.control.filter(|_| shape.kind == Kind::Arrow) else {
+    if !curved(shape.kind) || shape.control.is_none() {
         return vec![a, b];
-    };
-    let length = (c.x - a.x).hypot(c.y - a.y) + (b.x - c.x).hypot(b.y - c.y);
+    }
+    let (c1, c2) = cubic_controls(shape);
+    let length = distance(a, c1) + distance(c1, c2) + distance(c2, b);
     let count = ((length / 4.0).ceil() as usize).clamp(8, 512);
-    (0..=count)
-        .map(|i| {
-            let t = i as f64 / count as f64;
-            let u = 1.0 - t;
-            Point {
-                x: u * u * a.x + 2.0 * u * t * c.x + t * t * b.x,
-                y: u * u * a.y + 2.0 * u * t * c.y + t * t * b.y,
-            }
-        })
-        .collect()
+    (0..=count).map(|i| cubic_at(shape, i as f64 / count as f64)).collect()
 }
 
 /// 闭合头部（实心、轮廓）时把主线两端缩到三角形底边，避免线头从尖端或空心三角里露出来。
@@ -218,11 +314,14 @@ fn trim_from_end(mut points: Vec<Point>, mut length: f64) -> Vec<Point> {
     points
 }
 
-/// 路径类标注取全部路径点，曲线箭头取曲线采样点，其他取起止点。
+/// 路径类标注取全部路径点，曲线箭头取曲线采样点，旋转的矩形、椭圆取旋转后四角，其他取起止点。
 pub fn bounds(shape: &Annotation) -> Bounds {
     let curve;
     let points: &[Point] = if !shape.points.is_empty() {
         &shape.points
+    } else if shape.kind.rotatable() && shape.rotation != 0.0 {
+        curve = corners(shape).to_vec();
+        &curve
     } else {
         curve = curve_points(shape);
         &curve
@@ -261,15 +360,24 @@ pub fn map_shape(shape: &Annotation, map: impl Fn(Point) -> Point) -> Annotation
         end: map(shape.end),
         points: shape.points.iter().copied().map(&map).collect(),
         control: shape.control.map(&map),
+        control2: shape.control2.map(&map),
         ..shape.clone()
     }
 }
 
+/// 矩形、椭圆旋转后外接矩形的四角（局部坐标 NW、NE、SE、SW 转到原图）。
+pub fn corners(shape: &Annotation) -> [Point; 4] {
+    let frame = Frame::of(shape);
+    let (hx, hy) = frame.half;
+    [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)].map(|(x, y)| frame.world(Point { x, y }))
+}
+
 /// 整体平移；位移先限制在 `crop` 内，图形不会被拖出可编辑范围。
+/// 旋转后已经探出范围的图形可以往回拖，但不会被拖得更远。
 pub fn move_shape(shape: &Annotation, dx: f64, dy: f64, crop: Bounds) -> Annotation {
     let b = bounds(shape);
-    let dx = clamp(dx, crop.x - b.x, crop.right() - b.right());
-    let dy = clamp(dy, crop.y - b.y, crop.bottom() - b.bottom());
+    let dx = clamp(dx, (crop.x - b.x).min(0.0), (crop.right() - b.right()).max(0.0));
+    let dy = clamp(dy, (crop.y - b.y).min(0.0), (crop.bottom() - b.bottom()).max(0.0));
     map_shape(shape, |p| Point {
         x: p.x + dx,
         y: p.y + dy,
@@ -280,18 +388,18 @@ pub fn move_shape(shape: &Annotation, dx: f64, dy: f64, crop: Bounds) -> Annotat
 pub fn resize_shape(shape: &Annotation, handle: Handle, p: Point, crop: Bounds) -> Annotation {
     let p = crop.clamp(p);
     match handle {
-        Handle::Start => Annotation {
-            start: p,
-            ..shape.clone()
-        },
-        Handle::End => Annotation {
-            end: p,
-            ..shape.clone()
-        },
-        Handle::Control => Annotation {
-            control: control_through(shape.start, shape.end, p),
-            ..shape.clone()
-        },
+        Handle::Start => carry_controls(shape, p, shape.end),
+        Handle::End => carry_controls(shape, shape.start, p),
+        Handle::Bend1 | Handle::Bend2 => {
+            let [m1, m2] = curve_handles(shape);
+            if handle == Handle::Bend1 {
+                through(shape, p, m2)
+            } else {
+                through(shape, m1, p)
+            }
+        }
+        Handle::Rotate | Handle::ArcStart | Handle::ArcEnd | Handle::Inner => fit_unrotated(&turn_shape(shape, handle, p), crop),
+        _ if shape.kind.rotatable() => fit_unrotated(&resize_local(shape, handle, p, crop), crop),
         _ => {
             let b = bounds(shape);
             let next = resize_bounds(b, handle, p);
@@ -311,6 +419,129 @@ pub fn resize_shape(shape: &Annotation, handle: Handle, p: Point, crop: Bounds) 
             })
         }
     }
+}
+
+/// 矩形、椭圆按局部坐标缩放：手柄所在的边跟随鼠标，对边在原图中保持不动，旋转角不变。
+/// 中心限制在 `crop` 内，旋转后探出范围的图形仍可导出。
+fn resize_local(shape: &Annotation, handle: Handle, p: Point, crop: Bounds) -> Annotation {
+    let frame = Frame::of(shape);
+    let (hx, hy) = frame.half;
+    let local = Bounds { x: -hx, y: -hy, width: hx * 2.0, height: hy * 2.0 };
+    let next = resize_bounds(local, handle, frame.local(p));
+    let center = crop.clamp(frame.world(Point { x: next.x + next.width / 2.0, y: next.y + next.height / 2.0 }));
+    let (w, h) = (next.width / 2.0, next.height / 2.0);
+    Annotation {
+        start: Point { x: center.x - w, y: center.y - h },
+        end: Point { x: center.x + w, y: center.y + h },
+        ..shape.clone()
+    }
+}
+
+/// 未旋转的矩形、椭圆须完整落在 `crop` 内（只有旋转后的才允许探出）：转回 0° 或取消旋转时
+/// 先整体平移回范围内，仍放不下再把两角裁到范围内。其他图形与旋转中的图形原样返回。
+pub fn fit_unrotated(shape: &Annotation, crop: Bounds) -> Annotation {
+    if !shape.kind.rotatable() || shape.rotation != 0.0 {
+        return shape.clone();
+    }
+    let b = normalize(shape.start, shape.end);
+    let dx = clamp(0.0, crop.x - b.x, crop.right() - b.right());
+    let dy = clamp(0.0, crop.y - b.y, crop.bottom() - b.bottom());
+    let moved = map_shape(shape, |p| Point { x: p.x + dx, y: p.y + dy });
+    Annotation { start: crop.clamp(moved.start), end: crop.clamp(moved.end), ..moved }
+}
+
+/// 角度靠近 45° 的整数倍（4° 以内）时吸附过去，转回水平或常用角度不必对得很准。
+fn snap_angle(degrees: f64) -> f64 {
+    let nearest = (degrees / 45.0).round() * 45.0;
+    if (degrees - nearest).abs() <= 4.0 {
+        nearest
+    } else {
+        degrees
+    }
+}
+
+/// 把角度规范到 (-180, 180]。
+fn wrap_angle(degrees: f64) -> f64 {
+    let d = degrees.rem_euclid(360.0);
+    if d > 180.0 {
+        d - 360.0
+    } else {
+        d
+    }
+}
+
+/// 旋转手柄与扇形、圆环手柄：鼠标换算到局部坐标后求角度或半径比。
+fn turn_shape(shape: &Annotation, handle: Handle, p: Point) -> Annotation {
+    use super::{MAX_ARC_SWEEP, MAX_INNER_RATIO, MIN_ARC_SWEEP, MIN_INNER_RATIO};
+    let frame = Frame::of(shape);
+    let (hx, hy) = frame.half;
+    let mut next = shape.clone();
+    let local = frame.local(p);
+    // 鼠标所在的椭圆参数角；半轴为 0 时退化成方向角。
+    let parametric = || (local.y / hy.max(1e-9)).atan2(local.x / hx.max(1e-9)).to_degrees();
+    match handle {
+        Handle::Rotate if shape.kind.rotatable() => {
+            let (dx, dy) = (p.x - frame.center.x, p.y - frame.center.y);
+            if dx.hypot(dy) >= 1.0 {
+                // 手柄在上方：鼠标正上方为 0°。
+                next.rotation = wrap_angle(snap_angle(wrap_angle(dy.atan2(dx).to_degrees() + 90.0)));
+            }
+        }
+        Handle::ArcStart if shape.kind == Kind::Ellipse && shape.arc_sweep > 0.0 => {
+            let end = shape.arc_start + shape.arc_sweep;
+            let start = snap_angle(parametric());
+            next.arc_sweep = clamp((end - start).rem_euclid(360.0), MIN_ARC_SWEEP, MAX_ARC_SWEEP);
+            next.arc_start = (end - next.arc_sweep).rem_euclid(360.0);
+        }
+        Handle::ArcEnd if shape.kind == Kind::Ellipse && shape.arc_sweep > 0.0 => {
+            let end = snap_angle(parametric());
+            next.arc_sweep = clamp((end - shape.arc_start).rem_euclid(360.0), MIN_ARC_SWEEP, MAX_ARC_SWEEP);
+        }
+        Handle::Inner if shape.kind == Kind::Ellipse && shape.inner_ratio > 0.0 && hx > 0.0 && hy > 0.0 => {
+            next.inner_ratio = clamp((local.x / hx).hypot(local.y / hy), MIN_INNER_RATIO, MAX_INNER_RATIO);
+        }
+        _ => {}
+    }
+    next
+}
+
+/// 圆环内圈手柄所在的参数角：扇形取弧线中间，完整圆环取右下方，避开外接矩形的八个手柄。
+fn inner_angle(shape: &Annotation) -> f64 {
+    if shape.arc_sweep > 0.0 {
+        shape.arc_start + shape.arc_sweep / 2.0
+    } else {
+        45.0
+    }
+}
+
+/// 选中图形的编辑手柄与位置（原图像素），命中时按此顺序优先。`rotate_offset` 为旋转手柄到上边的距离，
+/// 由宿主按屏幕像素换算，缩放后手柄离图形的距离不变。
+pub fn handles(shape: &Annotation, rotate_offset: f64) -> Vec<(Handle, Point)> {
+    if uses_endpoints(shape.kind) {
+        // 端点优先：极短的箭头上弯曲手柄与端点重叠时仍能拖动端点。
+        let [m1, m2] = curve_handles(shape);
+        return vec![(Handle::Start, shape.start), (Handle::End, shape.end), (Handle::Bend1, m1), (Handle::Bend2, m2)];
+    }
+    if !shape.kind.rotatable() {
+        let b = bounds(shape);
+        return Handle::BOX.into_iter().map(|h| (h, h.point(b))).collect();
+    }
+    let frame = Frame::of(shape);
+    let (hx, hy) = frame.half;
+    let mut out = Vec::new();
+    if shape.kind == Kind::Ellipse {
+        if shape.arc_sweep > 0.0 {
+            out.push((Handle::ArcStart, frame.world(ellipse_point(hx, hy, 1.0, shape.arc_start))));
+            out.push((Handle::ArcEnd, frame.world(ellipse_point(hx, hy, 1.0, shape.arc_start + shape.arc_sweep))));
+        }
+        if shape.inner_ratio > 0.0 {
+            out.push((Handle::Inner, frame.world(ellipse_point(hx, hy, shape.inner_ratio, inner_angle(shape)))));
+        }
+    }
+    let local = Bounds { x: -hx, y: -hy, width: hx * 2.0, height: hy * 2.0 };
+    out.extend(Handle::BOX.into_iter().map(|h| (h, frame.world(h.point(local)))));
+    out.push((Handle::Rotate, frame.world(Point { x: 0.0, y: -hy - rotate_offset })));
+    out
 }
 
 /// 箭头头部 `(尖端, 两翼端点)`：单向在终点，反向在起点，双向与尺寸标注线两端都有；`render` 与命中测试共用。
@@ -349,9 +580,15 @@ pub fn dimension_ticks(shape: &Annotation) -> Vec<(Point, Point)> {
         .collect()
 }
 
-/// 端点 `p` 处切线的来向：曲线为控制点（与端点重合时退回另一端），直线为另一端 `other`。
+/// 端点 `p` 处切线的来向：曲线为该端的控制点（与端点重合时依次退回另一个控制点、另一端），直线为另一端 `other`。
 fn direction_from(shape: &Annotation, p: Point, other: Point) -> Point {
-    shape.control.filter(|c| shape.kind == Kind::Arrow && (c.x, c.y) != (p.x, p.y)).unwrap_or(other)
+    if !curved(shape.kind) || shape.control.is_none() {
+        return other;
+    }
+    let (c1, c2) = cubic_controls(shape);
+    let at_end = (p.x, p.y) == (shape.end.x, shape.end.y);
+    let (near, far) = if at_end { (c2, c1) } else { (c1, c2) };
+    [near, far].into_iter().find(|c| (c.x, c.y) != (p.x, p.y)).unwrap_or(other)
 }
 
 /// 箭头翼长：随线宽变大，至少 10 像素；短箭头的翼不超过两端点距离的 45%，双向箭头两端合计也不会重叠。
@@ -419,31 +656,16 @@ pub fn hit_test(
                         wings.iter().any(|w| segment_distance(p, *w, *tip) <= t)
                     }));
         }
-        // 填充过的内部也是实际笔迹，整项删除时点在内部同样命中。
-        let interiors = interiors || s.fill != Fill::None;
-        if matches!(s.kind, Kind::Ellipse) {
-            let (rx, ry) = (b.width / 2.0, b.height / 2.0);
-            if rx <= 0.0 || ry <= 0.0 {
-                return false;
+        // 矩形、椭圆（含旋转、扇形、圆环）：靠近轮廓即命中；内部只在选择/移动或有填充时算命中
+        // （填充过的内部也是实际笔迹，整项删除时点在内部同样命中）。
+        if s.kind.rotatable() {
+            if stroke_path(s).0.iter().any(|(a, c)| segment_distance(p, *a, *c) <= t) {
+                return true;
             }
-            let radius = ((p.x - b.x - rx) / rx).hypot((p.y - b.y - ry) / ry);
-            return if interiors {
-                radius <= 1.0 + t / rx.min(ry)
-            } else {
-                (radius - 1.0).abs() <= t / rx.min(ry)
-            };
+            let frame = Frame::of(s);
+            return (interiors || s.fill != Fill::None) && region_coverage(s, &frame, frame.local(p)) > 0.0;
         }
-        let inside =
-            p.x >= b.x - t && p.x <= b.right() + t && p.y >= b.y - t && p.y <= b.bottom() + t;
-        inside
-            && (!matches!(s.kind, Kind::Rectangle)
-                || interiors
-                || (p.x - b.x)
-                    .abs()
-                    .min((p.x - b.right()).abs())
-                    .min((p.y - b.y).abs())
-                    .min((p.y - b.bottom()).abs())
-                    <= t)
+        p.x >= b.x - t && p.x <= b.right() + t && p.y >= b.y - t && p.y <= b.bottom() + t
     };
     (0..shapes.len())
         .rev()
@@ -529,12 +751,16 @@ pub fn same_shape(a: &Annotation, b: &Annotation) -> bool {
         && a.line_style == b.line_style
         && a.arrow_heads == b.arrow_heads
         && a.arrow_tip == b.arrow_tip
-        && match (a.control, b.control) {
+        && [(a.control, b.control), (a.control2, b.control2)].into_iter().all(|pair| match pair {
             (Some(x), Some(y)) => point(x, y),
             (x, y) => x.is_none() && y.is_none(),
-        }
+        })
         && a.fill == b.fill
         && a.corner_radius == b.corner_radius
+        && a.rotation == b.rotation
+        && a.arc_start == b.arc_start
+        && a.arc_sweep == b.arc_sweep
+        && a.inner_ratio == b.inner_ratio
         && a.background == b.background
         && a.outline == b.outline
         && a.points.len() == b.points.len()
@@ -637,8 +863,13 @@ mod tests {
             arrow_heads: Default::default(),
             arrow_tip: Default::default(),
             control: None,
+            control2: None,
             fill: Default::default(),
             corner_radius: 0.0,
+            rotation: 0.0,
+            arc_start: 0.0,
+            arc_sweep: 0.0,
+            inner_ratio: 0.0,
             background: None,
             outline: None,
         }
@@ -795,5 +1026,58 @@ mod tests {
         assert!(same_shape(&a, &b));
         b.end.x = 11.0;
         assert!(!same_shape(&a, &b));
+    }
+
+    #[test]
+    fn rotate_handle_turns_and_box_handles_resize_in_the_rotated_frame() {
+        let near = |a: Point, x: f64, y: f64| (a.x - x).abs() < 1e-9 && (a.y - y).abs() < 1e-9;
+        let s = shape(Kind::Ellipse, (20.0, 40.0), (60.0, 60.0));
+        let at = |s: &Annotation, h: Handle| handles(s, 8.0).into_iter().find(|(k, _)| *k == h).map(|(_, p)| p).unwrap();
+        // 旋转手柄在上边中点上方 8 像素；拖到右侧（偏 3° 内）吸附为 90°。
+        assert!(near(at(&s, Handle::Rotate), 40.0, 32.0));
+        let turned = resize_shape(&s, Handle::Rotate, Point { x: 60.0, y: 51.0 }, CROP);
+        assert_eq!(turned.rotation, 90.0);
+        assert_eq!(bounds(&turned), Bounds { x: 30.0, y: 30.0, width: 20.0, height: 40.0 });
+        let free = resize_shape(&s, Handle::Rotate, Point { x: 60.0, y: 40.0 }, CROP);
+        assert!((free.rotation - 63.43).abs() < 0.01);
+        // 命中测试跟着旋转：竖起来后上方在内部，原来右侧不再命中。
+        let list = std::slice::from_ref(&turned);
+        assert!(hit_test(list, Point { x: 40.0, y: 35.0 }, 1.0, false, true).is_some());
+        assert!(hit_test(list, Point { x: 55.0, y: 50.0 }, 1.0, false, true).is_none());
+        // 转 90° 后局部 E 手柄在下方；向下拖 10 像素，对边（局部 W，上方）不动。
+        assert!(near(at(&turned, Handle::E), 40.0, 70.0));
+        let longer = resize_shape(&turned, Handle::E, Point { x: 40.0, y: 80.0 }, CROP);
+        assert!(near(at(&longer, Handle::W), 40.0, 30.0) && near(at(&longer, Handle::E), 40.0, 80.0));
+        assert_eq!(longer.rotation, 90.0);
+        // 转回 0° 时外接矩形若探出范围会被移回来。
+        let mut edge = shape(Kind::Rectangle, (0.0, 0.0), (100.0, 10.0));
+        edge.rotation = 90.0;
+        edge = move_shape(&edge, -45.0, 0.0, CROP);
+        let flat = resize_shape(&edge, Handle::Rotate, Point { x: edge.start.x + 50.0, y: -100.0 }, CROP);
+        assert_eq!(flat.rotation, 0.0);
+        assert!(CROP.contains(flat.start) && CROP.contains(flat.end));
+    }
+
+    #[test]
+    fn sector_and_ring_handles_change_angles_and_thickness() {
+        let mut s = shape(Kind::Ellipse, (20.0, 20.0), (60.0, 60.0));
+        s.arc_sweep = 90.0;
+        let at = |s: &Annotation, h: Handle| handles(s, 8.0).into_iter().find(|(k, _)| *k == h).map(|(_, p)| p);
+        let start = at(&s, Handle::ArcStart).unwrap();
+        assert!((start.x - 60.0).abs() < 1e-9 && (start.y - 40.0).abs() < 1e-9);
+        // 终点拖到左侧：扫角 180°；起点拖到上方：终点不动，扫角变为 270°。
+        let half = resize_shape(&s, Handle::ArcEnd, Point { x: 10.0, y: 41.0 }, CROP);
+        assert_eq!((half.arc_start, half.arc_sweep), (0.0, 180.0));
+        let wide = resize_shape(&half, Handle::ArcStart, Point { x: 40.0, y: 0.0 }, CROP);
+        assert_eq!((wide.arc_start, wide.arc_sweep), (270.0, 270.0));
+        assert!(at(&s, Handle::Inner).is_none());
+        s.inner_ratio = 0.5;
+        s.arc_sweep = 0.0;
+        assert!(at(&s, Handle::ArcStart).is_none());
+        let inner = at(&s, Handle::Inner).unwrap();
+        let thin = resize_shape(&s, Handle::Inner, Point { x: 40.0 + (inner.x - 40.0) * 1.6, y: 40.0 + (inner.y - 40.0) * 1.6 }, CROP);
+        assert!((thin.inner_ratio - 0.8).abs() < 1e-9);
+        let clamped = resize_shape(&s, Handle::Inner, Point { x: 40.0, y: 40.0 }, CROP);
+        assert_eq!(clamped.inner_ratio, crate::annotations::MIN_INNER_RATIO);
     }
 }

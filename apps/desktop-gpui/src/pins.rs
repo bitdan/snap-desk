@@ -1743,6 +1743,16 @@ impl Pin {
                         self.after_edit(window, cx);
                         return;
                     }
+                    // 双击弯曲的直线或箭头恢复为直线。
+                    if self.editor.straighten_at(p, tolerance) {
+                        self.after_edit(window, cx);
+                        return;
+                    }
+                }
+                // Shift 按在直线或箭头上：拖动线身弯曲（手柄优先）。
+                if handle.is_none() && event.modifiers.shift && self.editor.begin_bend(p, tolerance) {
+                    self.after_edit(window, cx);
+                    return;
                 }
                 self.editor.begin(p, tolerance, handle, event.modifiers.alt);
                 self.after_edit(window, cx);
