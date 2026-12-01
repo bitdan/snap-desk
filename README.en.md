@@ -254,6 +254,16 @@ Use the [issue forms](https://github.com/bitdan/snap-desk/issues/new/choose); Ch
 - [wechat_ocr_sdk](https://github.com/MapleREHub/wechat_ocr_sdk): provides the Rust adapter for WeChat PC's built-in OCR engine.
 - [LINUX DO](https://linux.do): a sincere, friendly and professional tech community; thanks to its members for trying Snap Desk and sending feedback.
 
+## Star History
+
+<a href="https://www.star-history.com/#bitdan/snap-desk&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date" />
+    <img alt="Star history chart for Snap Desk" src="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date" />
+  </picture>
+</a>
+
 ## License
 
 [GPL-3.0-only](LICENSE)
