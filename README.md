@@ -253,6 +253,16 @@ tccutil reset All io.snapdesk.app
 - [wechat_ocr_sdk](https://github.com/MapleREHub/wechat_ocr_sdk)：提供调用 WeChat PC 内置 OCR 引擎的 Rust 适配层。
 - [LINUX DO](https://linux.do)：真诚、友善、团结、专业的技术社区，感谢佬友们的试用与反馈。
 
+## Star 趋势
+
+<a href="https://www.star-history.com/#bitdan/snap-desk&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date" />
+    <img alt="Snap Desk 的 Star 趋势图" src="https://api.star-history.com/svg?repos=bitdan/snap-desk&type=Date" />
+  </picture>
+</a>
+
 ## 许可证
 
 [GPL-3.0-only](LICENSE)
