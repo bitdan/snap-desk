@@ -689,6 +689,16 @@ pub fn native_window(
         .map_err(|_| "原生窗口截图超时或中断，请使用区域截图。".to_string())?
 }
 
+/// 窗口贴图（实时镜像）的一帧：重抓窗口内容（被遮挡的部分也能取到），不含光标。
+/// 与 [`native_window`] 不同，它由贴图自己的后台任务逐帧调用，不占用截图的全局原生任务名额；
+/// 目标无响应时只卡住这一张贴图的下一帧。窗口最小化时返回 `Ok(None)`，调用方保留上一帧。
+pub fn mirror_window(window: &NativeWindow) -> Result<Option<RgbaImage>, String> {
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    native_window_inner(window, false).map(|(image, _, _)| Some(image))
+}
+
 fn native_window_inner(
     window: &NativeWindow,
     include_cursor: bool,

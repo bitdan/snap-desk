@@ -212,6 +212,7 @@ pub mod icons {
     icon!(RESELECT, "rotate-ccw");
     icon!(GRIP, "grip-vertical");
     icon!(APP_WINDOW, "app-window");
+    icon!(CAST, "cast");
     icon!(CHECK, "check");
     icon!(INFO, "info");
     icon!(ARROW_END, "move-right");

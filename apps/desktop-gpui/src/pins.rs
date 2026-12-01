@@ -118,6 +118,30 @@ fn log_memory(cx: &mut App, reason: &str) {
     log::info!("event=gpui.pins_memory reason={reason} count={} rgba_bytes={bytes}", pins.len());
 }
 
+/// 窗口贴图（实时镜像）的目标间隔：约 10 帧每秒，够看视频、日志滚动，又不会让 PrintWindow 占满 CPU。
+const MIRROR_INTERVAL: Duration = Duration::from_millis(100);
+/// 抓取再快也至少歇这么久，给目标窗口和主线程留出余地。
+const MIRROR_REST: Duration = Duration::from_millis(30);
+/// 连续失败这么多次（约 2 秒）就停止镜像：窗口已关闭、被替换或一直无响应。
+const MIRROR_FAILURES: u32 = 20;
+
+/// 窗口贴图：在后台逐帧重抓截图时选中的窗口，替换贴图底图。底图始终是最近一帧，复制、保存、识别都用它；
+/// 选择文字时暂停更新，保证文字层与画面一致。窗口尺寸变化、关闭或旋转等处理后停止镜像，保留最后一帧。
+struct Mirror {
+    window: snap_core::capture::NativeWindow,
+    running: bool,
+    failures: u32,
+    /// 抓帧循环；替换或丢弃即取消。
+    _task: Option<Task<()>>,
+}
+
+/// 镜像换帧的结果：换下的旧画面（交给贴图窗口释放纹理）与窗口尺寸是否变化。
+struct MirrorTick {
+    retired: Option<Arc<RenderImage>>,
+    own: Option<AnyWindowHandle>,
+    resized: bool,
+}
+
 /// BGRA 帧交给 GPU；原图 RGBA 仍保留用于导出和变换。
 fn render_image(image: &RgbaImage) -> Arc<RenderImage> {
     let mut frame = image.clone();
@@ -140,10 +164,22 @@ pub fn create(
     placement: Placement,
     drag_text: Option<String>,
 ) -> Result<(), String> {
-    create_with(cx, image, annotations, placement, drag_text, Vec::new())
+    create_with(cx, image, annotations, placement, drag_text, Vec::new(), None)
 }
 
-/// 同 [`create`]；`frames` 至少两帧时为动态贴图，创建后即开始循环播放。帧像素计入贴图总容量。
+/// 窗口贴图：`image` 为截图时的窗口画面，创建后立即开始实时镜像 `window`。
+pub fn create_mirror(
+    cx: &mut App,
+    image: RgbaImage,
+    annotations: Vec<Annotation>,
+    placement: Placement,
+    window: snap_core::capture::NativeWindow,
+) -> Result<(), String> {
+    create_with(cx, image, annotations, placement, None, Vec::new(), Some(window))
+}
+
+/// 同 [`create`]；`frames` 至少两帧时为动态贴图，创建后即开始循环播放；`mirror` 为窗口贴图的镜像来源。
+/// 动图帧与镜像的当前帧都计入贴图总容量。
 fn create_with(
     cx: &mut App,
     image: RgbaImage,
@@ -151,12 +187,15 @@ fn create_with(
     placement: Placement,
     drag_text: Option<String>,
     frames: Vec<(Arc<RenderImage>, Duration)>,
+    mirror: Option<snap_core::capture::NativeWindow>,
 ) -> Result<(), String> {
     snap_core::annotations::validate(&annotations, image.width(), image.height())?;
     let pins = alive(cx);
     let used: u64 = pins.iter().map(|(_, pin)| retained(pin.read(cx))).sum();
     let frames = if frames.len() >= 2 { frames } else { Vec::new() };
-    let extra = frames.len() as u64 * u64::from(image.width()) * u64::from(image.height());
+    // 镜像时当前帧与原图分开存放，按两份计入容量。
+    let current = if mirror.is_some() { 1 } else { 0 };
+    let extra = (frames.len() as u64 + current) * u64::from(image.width()) * u64::from(image.height());
     core_pins::validate_capacity(image.width(), image.height(), pins.len(), used + extra)?;
     let settings = crate::shell::settings(cx);
     let layout = PinLayout::load();
@@ -281,12 +320,14 @@ fn create_with(
                 own: None,
                 toolbar_window: None,
                 animation: (!frames.is_empty()).then(|| Animation { frames, index: 0, playing: true, _tick: None }),
+                mirror: mirror.map(|window| Mirror { window, running: true, failures: 0, _task: None }),
                 _bounds: None,
             }});
             // 贴图移动或缩放时，工具栏窗口跟着重新定位。
             crate::native::frameless(window);
             pin.update(cx, |pin, cx| {
                 pin.schedule_frame(cx);
+                pin.schedule_mirror(cx);
                 pin.remember_place(window);
                 pin._bounds = Some(cx.observe_window_bounds(window, |pin: &mut Pin, window, cx| {
                     pin.remember_place(window);
@@ -737,7 +778,7 @@ pub fn open_file(cx: &mut App) {
         cx.update(|cx| {
             let result = loaded.and_then(|(image, frames, limited)| {
                 let animated = !frames.is_empty();
-                create_with(cx, image, Vec::new(), Placement::Centered, None, frames).map(|()| (animated, limited))
+                create_with(cx, image, Vec::new(), Placement::Centered, None, frames, None).map(|()| (animated, limited))
             });
             match result {
                 Ok((animated, limited)) => {
@@ -803,6 +844,8 @@ enum Item {
     ClearAnnotations,
     /// 动态贴图才出现：播放 / 暂停。
     Animation,
+    /// 窗口贴图才出现：实时镜像 / 暂停。
+    Mirror,
     Close,
     Separator,
 }
@@ -1082,6 +1125,8 @@ pub struct Pin {
     toolbar_window: Option<AnyWindowHandle>,
     /// 动态贴图的逐帧画面；静态贴图或变换后为 None。
     animation: Option<Animation>,
+    /// 窗口贴图的镜像来源；普通贴图或镜像停止后为 None。
+    mirror: Option<Mirror>,
     _bounds: Option<Subscription>,
 }
 
@@ -1160,6 +1205,110 @@ impl Pin {
         cx.notify();
     }
 
+    /// 启动或停止抓帧循环。每轮在后台线程抓一帧，回到主线程换上新画面，再按 [`MIRROR_INTERVAL`] 补足间隔；
+    /// 换下的旧画面交还贴图窗口释放纹理，长时间镜像不会累积显存。
+    fn schedule_mirror(&mut self, cx: &mut Context<Self>) {
+        let Some(mirror) = self.mirror.as_mut() else {
+            return;
+        };
+        if !mirror.running {
+            mirror._task = None;
+            return;
+        }
+        let window = mirror.window.clone();
+        mirror._task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let started = std::time::Instant::now();
+                let target = window.clone();
+                let grabbed = cx
+                    .background_executor()
+                    .spawn(async move { snap_core::capture::mirror_window(&target) })
+                    .await;
+                let Ok(Some(tick)) = this.update(cx, |pin, cx| pin.mirror_frame(grabbed, cx)) else {
+                    break;
+                };
+                if let Some(own) = tick.own {
+                    let pin = this.clone();
+                    let _ = cx.update(|cx| {
+                        own.update(cx, |_, window, cx| {
+                            if let Some(old) = tick.retired {
+                                cx.drop_image(old, Some(window));
+                            }
+                            // 窗口尺寸变了：贴图窗口按新画面重新计算大小。
+                            if tick.resized {
+                                if let Some(pin) = pin.upgrade() {
+                                    pin.read(cx).fit_window(window);
+                                }
+                            }
+                        })
+                    });
+                }
+                let wait = MIRROR_INTERVAL.saturating_sub(started.elapsed()).max(MIRROR_REST);
+                cx.background_executor().timer(wait).await;
+            }
+        }));
+    }
+
+    /// 换上镜像抓到的一帧。返回 None 表示镜像已停止。最小化或选择文字时保留当前画面；
+    /// 连续失败时停止并提示。窗口尺寸变化时，没有标注就跟着换成新尺寸，有标注则停止（标注坐标与尺寸绑定）。
+    fn mirror_frame(&mut self, grabbed: Result<Option<RgbaImage>, String>, cx: &mut Context<Self>) -> Option<MirrorTick> {
+        let idle = MirrorTick { retired: None, own: self.own, resized: false };
+        let mirror = self.mirror.as_mut().filter(|m| m.running)?;
+        let image = match grabbed {
+            Ok(image) => {
+                mirror.failures = 0;
+                image
+            }
+            Err(error) => {
+                mirror.failures += 1;
+                if mirror.failures < MIRROR_FAILURES {
+                    return Some(idle);
+                }
+                crate::logging::event("gpui.pin_mirror_stopped").message(&error).warn();
+                self.stop_mirror("窗口已关闭或无法读取，镜像已停止", cx);
+                return None;
+            }
+        };
+        let Some(image) = image.filter(|_| self.text_select.is_none() && !self.busy && !self.editor.interacting()) else {
+            return Some(idle);
+        };
+        let resized = image.dimensions() != self.image.dimensions();
+        if resized {
+            let total = u64::from(image.width()) * u64::from(image.height());
+            if !self.editor.shapes().is_empty() || total > core_pins::MAX_IMAGE_PIXELS {
+                self.stop_mirror("窗口尺寸已变化，镜像已停止；重新截图可再次贴出", cx);
+                return None;
+            }
+        }
+        let image = Arc::new(image);
+        let frame = render_image(&image);
+        self.image = image;
+        if resized {
+            self.editor.crop = image_bounds(&self.image);
+        }
+        // 画面变了：识别过的文字层作废（选择文字时不会走到这里）。
+        self.image_serial = self.image_serial.wrapping_add(1);
+        self.text_cache = None;
+        let old = std::mem::replace(&mut self.frame, frame);
+        cx.notify();
+        Some(MirrorTick { retired: Some(old), own: self.own, resized })
+    }
+
+    fn stop_mirror(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.mirror = None;
+        let message = self.text(message);
+        self.flash_for(message, 4000, cx);
+    }
+
+    fn toggle_mirror(&mut self, cx: &mut Context<Self>) {
+        if let Some(mirror) = self.mirror.as_mut() {
+            mirror.running = !mirror.running;
+            mirror.failures = 0;
+        }
+        self.schedule_mirror(cx);
+        cx.notify();
+    }
+
     fn flash(&mut self, message: String, cx: &mut Context<Self>) {
         self.flash_for(message, 1200, cx);
     }
@@ -1210,6 +1359,9 @@ impl Pin {
         }
         if self.animation.is_some() {
             items.extend([Item::Animation, Item::Separator]);
+        }
+        if self.mirror.is_some() {
+            items.extend([Item::Mirror, Item::Separator]);
         }
         items.extend(MENU);
         let height = menu_height(&items);
@@ -1302,6 +1454,7 @@ impl Pin {
                 self.after_edit(window, cx);
             }
             Item::Animation => self.toggle_animation(cx),
+            Item::Mirror => self.toggle_mirror(cx),
             Item::Close => window.remove_window(),
             Item::Separator => {}
         }
@@ -1518,6 +1671,8 @@ impl Pin {
                     let old = std::mem::replace(&mut pin.frame, frame);
                     // 变换只作用于底图（首帧）：动画停在变换后的静态画面，释放逐帧画面。
                     let stopped = pin.animation.take().map(|a| a.frames).unwrap_or_default();
+                    // 处理后的画面不再是窗口原样：停止镜像，保留处理结果。
+                    pin.mirror = None;
                     pin.editor.crop = image_bounds(&pin.image);
                     pin.editor.reset(shapes);
                     pin.layers.update(&pin.editor);
@@ -2050,6 +2205,7 @@ impl Pin {
                 (self.opacity - OPACITIES[index]).abs() < 0.001,
             ),
             Item::Animation => (self.text("播放动画"), self.animation.as_ref().is_some_and(|a| a.playing)),
+            Item::Mirror => (self.text("实时镜像"), self.mirror.as_ref().is_some_and(|m| m.running)),
             Item::Close => (self.text("关闭贴图"), false),
             Item::Separator => (String::new(), false),
         }
