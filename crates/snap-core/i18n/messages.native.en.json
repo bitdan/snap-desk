@@ -1253,5 +1253,8 @@
   "无法初始化本地翻译运行时。": "Couldn't start the local translation runtime.",
   "英译中语言包": "English → Chinese pack",
   "正在处理…": "Working…",
-  "中译英语言包": "Chinese → English pack"
+  "中译英语言包": "Chinese → English pack",
+  "此标注类型不支持所选范围形状。": "This annotation type does not support the selected area shape.",
+  "笔刷直径无效。": "Invalid brush size.",
+  "剪贴板中没有可识别的颜色（如 #ef4444）。": "No colors found on the clipboard (for example #ef4444)."
 }

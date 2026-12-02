@@ -2,7 +2,10 @@
 //!
 //! 供截图与贴图共用。
 //! 坐标全部是原图物理像素；`crop` 是允许编辑的范围（截图选区或贴图整图）。
-use super::{ellipse_point, region_coverage, stroke_path, Annotation, ArrowHeads, ArrowTip, Fill, Frame, Kind, Point};
+use super::{
+    ellipse_point, region, region_coverage, stroke_path, uses_points, Annotation, ArrowHeads, ArrowTip, Caps, Fill, Frame,
+    Kind, Point, Region,
+};
 use std::collections::HashSet;
 
 /// 原图像素中的浮点矩形；宽高非负。
@@ -314,8 +317,182 @@ fn trim_from_end(mut points: Vec<Point>, mut length: f64) -> Vec<Point> {
     points
 }
 
+/// 平滑折线：均匀 Catmull-Rom 样条经过每个点，两端按首尾点复制补出切线。
+/// 每段按长度约 4 像素取一点（2～32 段），总点数有上限，导出与命中测试的耗时都有界。
+pub fn spline(points: &[Point]) -> Vec<Point> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let at = |i: isize| points[i.clamp(0, points.len() as isize - 1) as usize];
+    let mut out = vec![points[0]];
+    for i in 0..points.len() as isize - 1 {
+        let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+        let steps = ((distance(p1, p2) / 4.0).ceil() as usize).clamp(2, 32);
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            let axis = |a: f64, b: f64, c: f64, d: f64| {
+                0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3)
+            };
+            out.push(Point { x: axis(p0.x, p1.x, p2.x, p3.x), y: axis(p0.y, p1.y, p2.y, p3.y) });
+        }
+        if out.len() >= 16_384 {
+            break;
+        }
+    }
+    out
+}
+
+/// 折线实际经过的点（平滑时为样条采样点）。
+fn polyline_path(shape: &Annotation) -> Vec<Point> {
+    if shape.smooth {
+        spline(&shape.points)
+    } else {
+        shape.points.clone()
+    }
+}
+
+/// 折线端点箭头 `(尖端, 两翼端点)`，方向沿末段切线；翼长与箭头一致，短折线不超过总长的 45%。
+pub fn polyline_heads(shape: &Annotation) -> Vec<(Point, [Point; 2])> {
+    if shape.kind != Kind::Polyline || !matches!(shape.caps, Caps::End | Caps::Both) {
+        return Vec::new();
+    }
+    let path = polyline_path(shape);
+    let total: f64 = path.windows(2).map(|w| distance(w[0], w[1])).sum();
+    let size = (shape.width * 4.0).max(10.0).min(total * 0.45);
+    // 尖端前第一个与它不重合的点给出方向。
+    let head = |points: Vec<Point>| {
+        let tip = *points.first()?;
+        let from = *points.iter().find(|p| (p.x, p.y) != (tip.x, tip.y))?;
+        Some((tip, wings(from, tip, size)))
+    };
+    let mut out: Vec<_> = head(path.iter().rev().copied().collect()).into_iter().collect();
+    if shape.caps == Caps::Both {
+        out.extend(head(path));
+    }
+    out
+}
+
+/// 折线两端圆点 `(圆心, 直径)`：直径约 2.5 倍线宽，至少 6 像素。
+pub fn cap_dots(shape: &Annotation) -> Vec<(Point, f64)> {
+    if shape.kind != Kind::Polyline || shape.caps != Caps::Dots || shape.points.is_empty() {
+        return Vec::new();
+    }
+    let diameter = (shape.width * 2.5).max(6.0);
+    let (first, last) = (shape.points[0], shape.points[shape.points.len() - 1]);
+    vec![(first, diameter), (last, diameter)]
+}
+
+/// 画笔路径平滑：先按 2 像素等距重采样，再用前后各 3 个采样点的滑动平均消除手抖，
+/// 最后用 Douglas-Peucker（0.5 像素）去掉多余的点。两端点保持不动；Shift 画出的直线段只在拐角处略圆。
+pub fn smooth_points(points: &[Point]) -> Vec<Point> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut samples = vec![points[0]];
+    let mut carry = 0.0_f64;
+    for w in points.windows(2) {
+        let length = distance(w[0], w[1]);
+        let mut at = 2.0 - carry;
+        while at <= length {
+            samples.push(lerp(w[0], w[1], at / length));
+            at += 2.0;
+        }
+        carry = (carry + length) % 2.0;
+        if samples.len() > 16_384 {
+            return points.to_vec();
+        }
+    }
+    let last = points[points.len() - 1];
+    samples.push(last);
+    let n = samples.len();
+    let averaged: Vec<Point> = (0..n)
+        .map(|i| {
+            if i == 0 || i == n - 1 {
+                return samples[i];
+            }
+            // 靠近两端时窗口收窄，端点附近不会被拉向内侧。
+            let reach = 3.min(i).min(n - 1 - i);
+            let window = &samples[i - reach..=i + reach];
+            let count = window.len() as f64;
+            Point {
+                x: window.iter().map(|p| p.x).sum::<f64>() / count,
+                y: window.iter().map(|p| p.y).sum::<f64>() / count,
+            }
+        })
+        .collect();
+    let simplified = simplify(&averaged, 0.5);
+    if simplified.len() > 2048 {
+        points.to_vec()
+    } else {
+        simplified
+    }
+}
+
+/// Douglas-Peucker 折线化简，保留首尾点。
+fn simplify(points: &[Point], tolerance: f64) -> Vec<Point> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0, points.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        let (index, far) = (a + 1..b)
+            .map(|i| (i, segment_distance(points[i], points[a], points[b])))
+            .fold((a, 0.0), |best, item| if item.1 > best.1 { item } else { best });
+        if far > tolerance {
+            keep[index] = true;
+            stack.push((a, index));
+            stack.push((index, b));
+        }
+    }
+    points.iter().zip(keep).filter_map(|(p, k)| k.then_some(*p)).collect()
+}
+
+/// Shift 吸附：从 `from` 指向 `to` 的方向取最近的 45° 整数倍，长度为在该方向上的投影。
+pub fn snap_direction(from: Point, to: Point) -> Point {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let angle = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() * std::f64::consts::FRAC_PI_4;
+    let (ux, uy) = (angle.cos(), angle.sin());
+    let length = dx * ux + dy * uy;
+    Point { x: from.x + ux * length, y: from.y + uy * length }
+}
+
+/// Shift 拖出正方形、正圆：短边跟随长边，保持拖动方向。
+pub fn snap_square(from: Point, to: Point) -> Point {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let side = dx.abs().max(dy.abs());
+    Point { x: from.x + side * dx.signum(), y: from.y + side * dy.signum() }
+}
+
+/// 画笔形态的马赛克与模糊：笔迹外扩半个笔刷直径才是实际范围。
+fn brushed(shape: &Annotation) -> bool {
+    matches!(shape.kind, Kind::Mosaic | Kind::Blur) && region(shape) == Region::Brush
+}
+
+/// 命中测试与预览留白用的笔迹宽度：画笔形态的遮挡取笔刷直径，其余取线宽。
+pub fn stroke_width(shape: &Annotation) -> f64 {
+    if brushed(shape) {
+        shape.brush
+    } else {
+        shape.width
+    }
+}
+
 /// 路径类标注取全部路径点，曲线箭头取曲线采样点，旋转的矩形、椭圆取旋转后四角，其他取起止点。
+/// 画笔形态的遮挡再外扩半个笔刷直径。
 pub fn bounds(shape: &Annotation) -> Bounds {
+    let b = path_bounds(shape);
+    if brushed(shape) && !shape.points.is_empty() {
+        let r = shape.brush / 2.0;
+        return Bounds { x: b.x - r, y: b.y - r, width: b.width + shape.brush, height: b.height + shape.brush };
+    }
+    b
+}
+
+fn path_bounds(shape: &Annotation) -> Bounds {
     let curve;
     let points: &[Point] = if !shape.points.is_empty() {
         &shape.points
@@ -639,15 +816,21 @@ pub fn hit_test(
 ) -> Option<usize> {
     let hit = |s: &Annotation| {
         let b = bounds(s);
-        let t = tolerance + s.width / 2.0;
-        if matches!(s.kind, Kind::Erase) && s.points.len() == 1 {
-            return (p.x - s.start.x).hypot(p.y - s.start.y) <= t;
+        let t = tolerance + stroke_width(s) / 2.0;
+        // 单击落下的擦除点、遮挡笔刷点只有一个路径点。
+        if uses_points(s) && s.points.len() == 1 {
+            return distance(p, s.points[0]) <= t;
         }
         if !s.points.is_empty() {
-            return s
-                .points
-                .windows(2)
-                .any(|w| segment_distance(p, w[0], w[1]) <= t);
+            let path = if s.kind == Kind::Polyline { polyline_path(s) } else { s.points.clone() };
+            return path.windows(2).any(|w| segment_distance(p, w[0], w[1]) <= t)
+                || polyline_heads(s).iter().any(|(tip, wings)| wings.iter().any(|w| segment_distance(p, *w, *tip) <= t));
+        }
+        // 椭圆形态的荧光笔、擦除与遮挡按椭圆内部命中。
+        if region(s) == Region::Ellipse {
+            let frame = Frame::of(s);
+            let grown = Annotation { start: Point { x: b.x - t, y: b.y - t }, end: Point { x: b.right() + t, y: b.bottom() + t }, ..s.clone() };
+            return region_coverage(&grown, &Frame::of(&grown), frame.local(p)) > 0.0;
         }
         if matches!(s.kind, Kind::Line | Kind::Arrow) {
             return curve_points(s).windows(2).any(|w| segment_distance(p, w[0], w[1]) <= t)
@@ -730,7 +913,25 @@ pub fn magnifier_lens(source: Bounds, zoom: f64, crop: Bounds) -> Result<Bounds,
     })
 }
 
-/// 序号由当前图层推导：撤销/删除末项后可复用，删除中间项不重排已有序号。
+/// 删除第 `index` 项序号后补号：数值比它大的序号各减一，返回需要重新栅格化的下标与改好的标注
+/// （仍在原数组中的下标，调用方删除 `index` 后再写回）。删的不是序号时为空。
+pub fn renumber_after_removal(shapes: &[Annotation], index: usize) -> Vec<(usize, Annotation)> {
+    let value = |s: &Annotation| s.text.as_deref().and_then(|t| t.parse::<u16>().ok());
+    let Some(removed) = shapes.get(index).filter(|s| s.kind == Kind::Number).and_then(value) else {
+        return Vec::new();
+    };
+    shapes
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| *i != index && s.kind == Kind::Number)
+        .filter_map(|(i, s)| {
+            let current = value(s).filter(|v| *v > removed)?;
+            Some((i, Annotation { text: Some((current - 1).to_string()), raster: None, ..s.clone() }))
+        })
+        .collect()
+}
+
+/// 序号由当前图层推导：撤销/删除末项后可复用；删除中间项时由 [`renumber_after_removal`] 补号。
 pub fn next_number(shapes: &[Annotation]) -> u32 {
     shapes
         .iter()
@@ -771,6 +972,13 @@ pub fn same_shape(a: &Annotation, b: &Annotation) -> bool {
         && a.outline == b.outline
         && a.bold == b.bold
         && a.italic == b.italic
+        && a.region == b.region
+        && a.brush == b.brush
+        && a.blend == b.blend
+        && a.smooth == b.smooth
+        && a.caps == b.caps
+        && a.number_style == b.number_style
+        && a.badge == b.badge
         && a.points.len() == b.points.len()
         && a.points.iter().zip(&b.points).all(|(p, q)| point(*p, *q))
 }
@@ -853,6 +1061,43 @@ impl History {
 mod tests {
     use super::*;
 
+    #[test]
+    fn smoothing_keeps_ends_removes_jitter_and_keeps_straight_runs_straight() {
+        // 沿 y=10 的手抖折线：平滑后两端不动，各点更靠近中线，直线段化简成很少的点。
+        let jitter: Vec<Point> = (0..=60).map(|i| Point { x: f64::from(i), y: 10.0 + if i % 2 == 0 { 1.5 } else { -1.5 } }).collect();
+        let smooth = smooth_points(&jitter);
+        assert_eq!((smooth[0].x, smooth[0].y), (jitter[0].x, jitter[0].y));
+        let (last, end) = (smooth[smooth.len() - 1], jitter[jitter.len() - 1]);
+        assert_eq!((last.x, last.y), (end.x, end.y));
+        let inner = &smooth[1..smooth.len() - 1];
+        assert!(inner.iter().all(|p| (p.y - 10.0).abs() < 1.0), "抖动被抹平");
+        let straight = smooth_points(&[Point { x: 0.0, y: 0.0 }, Point { x: 50.0, y: 0.0 }, Point { x: 100.0, y: 0.0 }]);
+        assert_eq!(straight.len(), 2, "直线只留两端");
+        assert!(smooth_points(&[Point { x: 1.0, y: 1.0 }]).len() == 1);
+    }
+
+    #[test]
+    fn shift_snaps_directions_and_squares() {
+        let o = Point { x: 0.0, y: 0.0 };
+        let p = snap_direction(o, Point { x: 10.0, y: 1.0 });
+        assert!((p.y).abs() < 1e-9 && (p.x - 10.0).abs() < 0.1);
+        let p = snap_direction(o, Point { x: 10.0, y: 9.0 });
+        assert!((p.x - p.y).abs() < 1e-9, "接近对角线时吸附到 45°");
+        let p = snap_square(o, Point { x: -4.0, y: 9.0 });
+        assert_eq!((p.x, p.y), (-9.0, 9.0));
+    }
+
+    #[test]
+    fn deleting_a_number_renumbers_only_larger_numbers() {
+        let number = |value: &str| Annotation { text: Some(value.into()), raster: Some("x".into()), ..shape(Kind::Number, (0.0, 0.0), (10.0, 10.0)) };
+        let shapes = vec![number("1"), number("2"), shape(Kind::Line, (0.0, 0.0), (5.0, 5.0)), number("3"), number("4")];
+        let renumbered = renumber_after_removal(&shapes, 1);
+        let values: Vec<_> = renumbered.iter().map(|(i, s)| (*i, s.text.clone().unwrap(), s.raster.is_none())).collect();
+        assert_eq!(values, vec![(3, "2".into(), true), (4, "3".into(), true)]);
+        assert!(renumber_after_removal(&shapes, 4).is_empty(), "删除最大的序号不用补号");
+        assert!(renumber_after_removal(&shapes, 2).is_empty(), "删除的不是序号");
+    }
+
     fn shape(kind: Kind, a: (f64, f64), b: (f64, f64)) -> Annotation {
         Annotation {
             kind,
@@ -882,6 +1127,13 @@ mod tests {
             outline: None,
             bold: false,
             italic: false,
+            region: Default::default(),
+            brush: 0.0,
+            blend: Default::default(),
+            smooth: false,
+            caps: Default::default(),
+            number_style: Default::default(),
+            badge: Default::default(),
         }
     }
     const CROP: Bounds = Bounds {

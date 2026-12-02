@@ -323,7 +323,7 @@ impl Annotator {
         if annotations::dynamic_filter(&job.shape) {
             let mut shape = job.shape.clone();
             shape.raster = None;
-            self.editor.complete(job, Ok(shape));
+            self.editor.complete(job, Ok(shape.into()));
             return;
         }
         let image = self.blank.clone();
@@ -430,10 +430,7 @@ impl Annotator {
                 e.set_tool(tool);
                 None
             }
-            Action::Ui(ui) => {
-                e.ui(ui);
-                None
-            }
+            Action::Ui(ui) => e.ui(ui),
             Action::Undo => {
                 e.undo();
                 None
@@ -442,10 +439,7 @@ impl Annotator {
                 e.redo();
                 None
             }
-            Action::Delete => {
-                e.remove();
-                None
-            }
+            Action::Delete => e.remove(),
             Action::Clear => {
                 e.clear();
                 None
@@ -495,7 +489,13 @@ impl Annotator {
             self.after_edit(window, cx);
             return;
         }
-        self.editor.begin(p, tolerance, handle, event.modifiers.alt);
+        let mods = annotate::Mods {
+            draw: event.modifiers.alt,
+            copy: if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control },
+            shift: event.modifiers.shift,
+        };
+        let job = self.editor.begin(p, tolerance, handle, mods);
+        self.run(job, cx);
         self.after_edit(window, cx);
     }
 
@@ -507,7 +507,7 @@ impl Annotator {
             return;
         }
         let p = self.to_point(event.position);
-        self.editor.drag(p);
+        self.editor.drag(p, event.modifiers.shift);
         self.layers.update(&self.editor);
         for image in self.layers.take_retired() {
             cx.drop_image(image, Some(window));
@@ -578,7 +578,8 @@ impl Annotator {
                 self.after_edit(window, cx);
             }
             "delete" | "backspace" => {
-                self.editor.remove();
+                let job = self.editor.remove();
+                self.run(job, cx);
                 self.after_edit(window, cx);
             }
             "enter" if self.editor.tool == Tool::Polyline && self.editor.draft.is_some() => {
@@ -649,6 +650,8 @@ impl Annotator {
             grouped: true,
             collapsible: false,
             popover_up: self.toolbar.popover_up,
+            // 下面是实时画面，没有可取色的底图。
+            can_pick: false,
             text: &text,
         };
         let host = annotate::Host {

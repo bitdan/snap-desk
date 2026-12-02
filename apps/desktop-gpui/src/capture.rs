@@ -957,9 +957,12 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         grabbed.displays.len(),
                         grabbed.targets.len()
                     );
+                    // 截图同时作正片叠底预览的底图（标注与截图同一套坐标）。
+                    let image = Arc::new(grabbed.image);
+                    let layers = Layers::with_backdrop(image.clone());
                     let session = cx.new(|_| Session {
                         sid,
-                        image: Arc::new(grabbed.image),
+                        image,
                         origin: grabbed.origin,
                         displays: grabbed.displays,
                         targets: grabbed.targets,
@@ -987,7 +990,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         busy: false,
                         unmasked: false,
                         editor: Editor::new(ImageBounds { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, Vec::new()),
-                        layers: Layers::default(),
+                        layers,
                         annotating: false,
                         text_input: None,
                         picker: Picker::default(),
@@ -2298,10 +2301,25 @@ impl Overlay {
         let p = self.to_image(event.position, cx);
         let point = self.to_point(event.position, cx);
         let tolerance = (HANDLE_HIT * self.scale(cx)).round() as i64;
-        let alt = event.modifiers.alt;
+        let mods = annotate::Mods {
+            draw: event.modifiers.alt,
+            copy: if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control },
+            shift: event.modifiers.shift,
+        };
+        let mut job = None;
         let copy_now = self.session.update(cx, |s, cx| {
             let inside = s.selection.is_some_and(|r| selection::contains(r, p));
             let t = tolerance as f64;
+            // 吸管：单击选区内取截图在该处的颜色，不绘制。
+            if s.annotating && inside && s.editor.picking {
+                let (x, y) = (point.x.floor().max(0.0) as u32, point.y.floor().max(0.0) as u32);
+                if let Some(pixel) = s.image.get_pixel_checked(x, y) {
+                    job = s.editor.pick([pixel[0], pixel[1], pixel[2]]);
+                }
+                s.sync();
+                cx.notify();
+                return false;
+            }
             // 标注：选中图形的手柄 → 缩放；标注模式下选区内 → 编辑器（绘制或选中移动）。
             if s.annotating && inside {
                 if event.click_count >= 2 {
@@ -2327,13 +2345,13 @@ impl Overlay {
                     cx.notify();
                     return false;
                 }
-                s.editor.begin(point, t, handle, alt);
+                job = s.editor.begin(point, t, handle, mods);
                 s.sync();
                 cx.notify();
                 return false;
             }
             if let Some(handle) = s.editor.handle_at(point, t) {
-                s.editor.begin(point, t, Some(handle), false);
+                job = s.editor.begin(point, t, Some(handle), annotate::Mods::default());
                 s.sync();
                 cx.notify();
                 return false;
@@ -2404,6 +2422,7 @@ impl Overlay {
             cx.notify();
             false
         });
+        self.run(job, cx);
         self.after_edit(window, cx);
         if copy_now {
             copy(cx, crate::native::hwnd(window));
@@ -2451,7 +2470,7 @@ impl Overlay {
         let edited = self.session.update(cx, |s, cx| {
             let pressed = event.pressed_button == Some(MouseButton::Left);
             if pressed && s.drag.is_none() && s.editor.draft.is_some() {
-                s.editor.drag(point);
+                s.editor.drag(point, event.modifiers.shift);
                 s.layers.update(&s.editor);
                 cx.notify();
                 return true;
@@ -2777,7 +2796,8 @@ impl Overlay {
                 "z" if command && keystroke.modifiers.shift => e.redo(),
                 "z" if command => e.undo(),
                 "y" if command => e.redo(),
-                "delete" | "backspace" => e.remove(),
+                "delete" | "backspace" => job = e.remove(),
+                "escape" if e.picking => e.picking = false,
                 "escape" if e.interacting() => e.abort(),
                 "enter" if e.tool == Tool::Polyline && e.draft.is_some() => job = e.finish(true),
                 "left" | "right" | "up" | "down" if e.selected.is_some() => {
@@ -2906,10 +2926,7 @@ impl Overlay {
                     e.set_tool(tool);
                     None
                 }
-                Action::Ui(ui) => {
-                    e.ui(ui);
-                    None
-                }
+                Action::Ui(ui) => e.ui(ui),
                 Action::Undo => {
                     e.undo();
                     None
@@ -2918,10 +2935,7 @@ impl Overlay {
                     e.redo();
                     None
                 }
-                Action::Delete => {
-                    e.remove();
-                    None
-                }
+                Action::Delete => e.remove(),
                 Action::Clear => {
                     e.clear();
                     None
@@ -3829,6 +3843,7 @@ impl Render for Overlay {
             grouped,
             collapsible: true,
             popover_up,
+            can_pick: true,
             text: &text,
         };
         let host = annotate::Host { view: &view, window, dispatch: Self::action };

@@ -10,11 +10,45 @@
 use gpui_kit::{component::Icon, *};
 use image::RgbaImage;
 use snap_core::annotations::{
-    self, Annotation, ArrowHeads, ArrowTip, Fill, Kind, LineStyle, Point,
+    self, Annotation, ArrowHeads, ArrowTip, Badge, Blend, Caps, Fill, Kind, LineStyle, NumberStyle, Point, Region,
     edit::{self, Bounds, Handle, History},
+    prefs::{self, Prefs},
     raster,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// 标注偏好（色板、笔尖、按类型记忆的颜色）：进程内共享一份，首次用到时读取，修改后立即写回。
+/// 测试不读写数据目录，只用内存中的默认值。
+static PREFS: Mutex<Option<Prefs>> = Mutex::new(None);
+
+pub fn prefs() -> Prefs {
+    let mut guard = PREFS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(load_prefs).clone()
+}
+
+fn load_prefs() -> Prefs {
+    if cfg!(test) {
+        return Prefs::default();
+    }
+    prefs::default_path().map(|path| prefs::load(&path)).unwrap_or_default()
+}
+
+/// 修改偏好；`change` 返回 false 表示没有变化，不写文件。返回是否改动。
+pub fn update_prefs(change: impl FnOnce(&mut Prefs) -> bool) -> bool {
+    let mut guard = PREFS.lock().unwrap_or_else(|e| e.into_inner());
+    let prefs = guard.get_or_insert_with(load_prefs);
+    if !change(prefs) {
+        return false;
+    }
+    if !cfg!(test) {
+        if let Some(path) = prefs::default_path() {
+            if let Err(error) = prefs::save(&path, prefs) {
+                crate::logging::event("gpui.annotation_prefs_save_failed").message(&error).warn();
+            }
+        }
+    }
+    true
+}
 
 /// 标注数量上限，与 `annotations::validate` 一致。
 const MAX_SHAPES: usize = 100;
@@ -224,6 +258,9 @@ pub mod icons {
     icon!(ARROW_TIP_OUTLINE, "arrow-tip-outline");
     icon!(SECTOR, "ellipse-sector");
     icon!(RING, "ellipse-ring");
+    icon!(PIPETTE, "pipette");
+    icon!(BRUSH, "brush");
+    icon!(PALETTE, "palette");
 }
 
 /// 样式条“圆角”按钮使用的半径（原图物理像素）。
@@ -255,12 +292,58 @@ pub struct Style {
     /// 文字的合成粗体与斜体（见 `Annotation::bold`）。
     pub bold: bool,
     pub italic: bool,
+    /// 荧光笔、局部擦除、马赛克与模糊（两者共用）各自选用的范围形状，切换工具后各自保留。
+    pub highlight_region: Region,
+    pub erase_region: Region,
+    pub filter_region: Region,
+    /// 马赛克、模糊画笔形态的笔刷直径。
+    pub brush: f64,
+    pub blend: Blend,
+    /// 折线的平滑与端点。
+    pub smooth: bool,
+    pub caps: Caps,
+    pub number_style: NumberStyle,
+    pub badge: Badge,
 }
 
 impl Style {
     pub fn ellipse_form(&self) -> EllipseForm {
         EllipseForm::of(self.arc_sweep, self.inner_ratio)
     }
+
+    /// 该工具当前选用的范围形状（具体形态，不是 `Natural`）；不支持换形状的工具返回 `Natural`。
+    pub fn region(&self, kind: Kind) -> Region {
+        let chosen = match kind {
+            Kind::Highlighter => self.highlight_region,
+            Kind::Erase => self.erase_region,
+            Kind::Mosaic | Kind::Blur => self.filter_region,
+            _ => return Region::Natural,
+        };
+        if kind.regions().contains(&chosen) { chosen } else { kind.regions()[0] }
+    }
+
+    fn set_region(&mut self, kind: Kind, region: Region) {
+        match kind {
+            Kind::Highlighter => self.highlight_region = region,
+            Kind::Erase => self.erase_region = region,
+            Kind::Mosaic | Kind::Blur => self.filter_region = region,
+            _ => {}
+        }
+    }
+}
+
+/// 写进数据的范围形状：与该工具原有形态相同时写 `Natural`，旧版本也能读。
+fn stored_region(kind: Kind, region: Region) -> Region {
+    if kind.regions().first() == Some(&region) { Region::Natural } else { region }
+}
+
+/// 按下时的修饰键（宿主按平台换算）：`draw` 强制叠加绘制（Alt），`copy` 拖动复制已有标注（Ctrl/⌘），
+/// `shift` 角度、正方形吸附与画笔直线段。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mods {
+    pub draw: bool,
+    pub copy: bool,
+    pub shift: bool,
 }
 
 /// 样式条“扇形”按钮的默认参数：从正上方顺时针扫过四分之三圈。
@@ -323,6 +406,15 @@ impl Default for Style {
             text_outline: false,
             bold: false,
             italic: false,
+            highlight_region: Region::Brush,
+            erase_region: Region::Brush,
+            filter_region: Region::Rectangle,
+            brush: 32.0,
+            blend: Blend::Normal,
+            smooth: false,
+            caps: Caps::Plain,
+            number_style: NumberStyle::Decimal,
+            badge: Badge::Circle,
         }
     }
 }
@@ -348,6 +440,14 @@ pub enum StylePatch {
     TextOutline(bool),
     Bold(bool),
     Italic(bool),
+    /// 只作用于新画的标注：已有标注换形状要改几何，不在样式条里做。
+    Region(Region),
+    Brush(f64),
+    Blend(Blend),
+    Smooth(bool),
+    Caps(Caps),
+    NumberStyle(NumberStyle),
+    Badge(Badge),
 }
 
 /// 文字的三种颜色都由颜色板上的一种颜色推导，样式条只需一组色块：
@@ -386,6 +486,8 @@ enum Mode {
     Resize(Handle),
     /// Shift 拖动直线或箭头的线身：曲线参数 t 处跟着鼠标弯曲。
     Bend(f64),
+    /// Ctrl/⌘ 拖动已有标注：原标注不动，拖出一份副本，松开时追加。
+    Copy,
 }
 
 struct Gesture {
@@ -394,6 +496,8 @@ struct Gesture {
     mode: Mode,
     /// 移动前允许的抖动，避免单击选中时产生 1 像素位移。
     threshold: f64,
+    /// 按住 Shift 画直线段时，直线段起点在 `points` 中的下标；松开 Shift 后从直线段终点继续手绘。
+    anchor: Option<usize>,
 }
 
 /// 正在输入的文字。`shape.start` 为输入框左上角；`index` 为重新编辑的已有文字。
@@ -416,6 +520,8 @@ enum Target {
     ArrowText(Annotation),
     /// 修改样式；聚光灯颜色/透明度同步到全部亮区。
     Restyle(usize),
+    /// 删除第 `removed` 项序号并补号：`indices` 依次是 `shape` 与 `extra` 在原数组中的下标。
+    Renumber { removed: usize, indices: Vec<usize> },
 }
 
 /// 交给宿主在后台执行的栅格化任务。
@@ -424,8 +530,22 @@ pub struct Job {
     generation: u64,
     target: Target,
     pub shape: Annotation,
+    /// 同一步里一起栅格化的其他标注（删除后补号的各个序号），与 `shape` 用同一组字体。
+    pub extra: Vec<Annotation>,
     pub crop: Bounds,
     pub preserve: bool,
+}
+
+/// 栅格化结果：`shape` 与 `extra` 一一对应。
+pub struct Done {
+    pub shape: Annotation,
+    pub extra: Vec<Annotation>,
+}
+
+impl From<Annotation> for Done {
+    fn from(shape: Annotation) -> Self {
+        Self { shape, extra: Vec::new() }
+    }
 }
 
 impl Job {
@@ -439,7 +559,7 @@ impl Job {
     }
 
     /// 在后台线程执行：读取字体（需要时）并栅格化。
-    pub fn run(&self, source: &RgbaImage, user_font: Option<Vec<u8>>) -> Result<Annotation, String> {
+    pub fn run(&self, source: &RgbaImage, user_font: Option<Vec<u8>>) -> Result<Done, String> {
         let fonts = match self.fonts() {
             Some((family, bold)) => raster::Fonts::system(user_font, family.as_deref(), bold)?,
             None => raster::Fonts {
@@ -449,7 +569,13 @@ impl Job {
                 bold: None,
             },
         };
-        raster::rasterize(&self.shape, source, self.crop, &fonts, self.preserve)
+        let shape = raster::rasterize(&self.shape, source, self.crop, &fonts, self.preserve)?;
+        let extra = self
+            .extra
+            .iter()
+            .map(|s| raster::rasterize(s, source, self.crop, &fonts, self.preserve))
+            .collect::<Result<_, _>>()?;
+        Ok(Done { shape, extra })
     }
 }
 
@@ -477,6 +603,10 @@ pub struct Editor {
     pub open_group: Option<usize>,
     /// 各分组最近使用的工具。
     group_tools: [Tool; 7],
+    /// 吸管：下一次在画面上单击时取该处颜色作为当前颜色，不绘制。
+    pub picking: bool,
+    /// 色板菜单（添加当前颜色、复制 / 导入色板、恢复默认）是否展开。
+    pub palette_open: bool,
 }
 
 impl Editor {
@@ -498,6 +628,8 @@ impl Editor {
             text_serial: 0,
             open_group: None,
             group_tools: GROUPS.map(|(_, tools)| tools[0]),
+            picking: false,
+            palette_open: false,
         }
     }
 
@@ -518,7 +650,7 @@ impl Editor {
     pub fn editing_index(&self) -> Option<usize> {
         self.gesture
             .as_ref()
-            .filter(|g| !matches!(g.mode, Mode::Draw))
+            .filter(|g| !matches!(g.mode, Mode::Draw | Mode::Copy))
             .and(self.selected)
     }
 
@@ -590,6 +722,13 @@ impl Editor {
                 self.style.text_outline = s.outline.is_some();
                 (self.style.bold, self.style.italic) = (s.bold, s.italic);
             }
+            match s.kind {
+                Kind::Highlighter => self.style.blend = s.blend,
+                Kind::Polyline => (self.style.smooth, self.style.caps) = (s.smooth, s.caps),
+                Kind::Number => (self.style.number_style, self.style.badge) = (s.number_style, s.badge),
+                Kind::Mosaic | Kind::Blur if s.brush > 0.0 => self.style.brush = s.brush,
+                _ => {}
+            }
         }
     }
 
@@ -602,6 +741,8 @@ impl Editor {
         self.selected = None;
         self.error = None;
         self.open_group = None;
+        self.picking = false;
+        self.palette_open = false;
         self.group_tools[group_of(tool)] = tool;
         match tool {
             Tool::Highlighter => {
@@ -635,6 +776,34 @@ impl Editor {
                 self.style.opacity = 1.0;
             }
         }
+        // 按类型记忆的颜色：上次给这类标注选过颜色就沿用（聚光灯沿用已有亮区，遮挡滤镜没有颜色）。
+        if let Some(kind) = tool.kind().filter(|k| !matches!(k, Kind::Spotlight | Kind::Mosaic | Kind::Blur | Kind::Erase)) {
+            if let Some(color) = prefs().kind_color(kind) {
+                self.style.color = color.to_owned();
+            }
+        }
+    }
+
+    /// 记住这类标注最近用的颜色（新画或改色时）。
+    fn remember_color(&self, kind: Kind) {
+        if matches!(kind, Kind::Spotlight | Kind::Mosaic | Kind::Blur | Kind::Erase) {
+            return;
+        }
+        let color = self.style.color.clone();
+        update_prefs(|p| {
+            if p.kind_color(kind) == prefs::normalize_color(&color).as_deref() {
+                return false;
+            }
+            p.remember_color(kind, &color);
+            true
+        });
+    }
+
+    /// 吸管取到颜色：设为当前颜色（有选中标注或正在输入文字时一并改它们），退出吸管。
+    pub fn pick(&mut self, rgb: [u8; 3]) -> Option<Job> {
+        self.picking = false;
+        let color = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+        self.style(StylePatch::Color(color))
     }
 
     /// 选中图形上命中的手柄。`tolerance` 是宿主按约 6 个屏幕像素换算的原图距离，
@@ -673,6 +842,7 @@ impl Editor {
             mode: Mode::Bend(edit::nearest_t(&shape, p)),
             shape: shape.clone(),
             threshold: 0.0,
+            anchor: None,
         });
         self.draft = Some(shape);
         self.touch_draft();
@@ -694,27 +864,32 @@ impl Editor {
     }
 
     /// 按下：命中手柄则缩放；选择工具或绘制几何图形时命中已有图形则选中并准备移动；否则开始绘制。
-    /// `force_draw`（Alt）时总是绘制。返回整项删除等立即完成的操作不需要后台任务。
-    pub fn begin(&mut self, p: Point, tolerance: f64, handle: Option<Handle>, force_draw: bool) {
+    /// `mods.draw`（Alt）时总是绘制；`mods.copy`（Ctrl/⌘）按在已有标注上时拖出副本。
+    /// 整项删除序号后需要补号时返回栅格化任务，宿主照常在后台执行。
+    pub fn begin(&mut self, p: Point, tolerance: f64, handle: Option<Handle>, mods: Mods) -> Option<Job> {
         self.open_group = None;
+        self.palette_open = false;
         if self.locked() {
-            return;
+            return None;
         }
         let p = self.crop.clamp(p);
         if self.tool == Tool::Polyline {
             if let Some(draft) = self.draft.as_mut() {
                 if draft.points.len() < MAX_POINTS {
+                    // Shift 让新的一段从上一点按 45° 吸附。
+                    let last = draft.points.last().copied().unwrap_or(p);
+                    let p = if mods.shift { self.crop.clamp(edit::snap_direction(last, p)) } else { p };
                     draft.points.push(p);
                     draft.end = p;
                 }
                 self.touch_draft();
-                return;
+                return None;
             }
         }
         if self.interacting() {
-            return;
+            return None;
         }
-        let direct = !force_draw && !self.tool.draws_over();
+        let direct = !mods.draw && !self.tool.draws_over();
         let index = if handle.is_some() {
             self.selected
         } else {
@@ -726,37 +901,39 @@ impl Editor {
                 self.tool != Tool::Eraser,
             )
         };
+        // Ctrl/⌘ 按在已有标注上：拖出副本（任何绘制工具下都可以，不必先切到选择工具）。
+        let copy = mods.copy && handle.is_none() && self.tool != Tool::Eraser && index.is_some();
+        if copy && self.shapes().len() >= MAX_SHAPES {
+            self.error = Some("最多支持 100 个标注。".into());
+            return None;
+        }
         if handle.is_some()
+            || copy
             || matches!(self.tool, Tool::Eraser | Tool::Edit)
             || (direct && index.is_some())
         {
             self.select(index);
-            let Some(selected) = self.selected else {
-                return;
-            };
+            let selected = self.selected?;
             if self.tool == Tool::Eraser {
-                self.remove();
-                return;
+                return self.remove();
             }
             let shape = self.shapes()[selected].clone();
-            self.gesture = Some(Gesture {
-                start: p,
-                shape: shape.clone(),
-                mode: handle.map_or(Mode::Move, Mode::Resize),
-                threshold: tolerance / 2.0,
-            });
+            let mode = match handle {
+                Some(handle) => Mode::Resize(handle),
+                None if copy => Mode::Copy,
+                None => Mode::Move,
+            };
+            self.gesture = Some(Gesture { start: p, shape: shape.clone(), mode, threshold: tolerance / 2.0, anchor: None });
             self.draft = Some(shape);
             self.touch_draft();
-            return;
+            return None;
         }
         let reserve = if self.tool == Tool::ArrowText { 2 } else { 1 };
         if self.shapes().len() + reserve > MAX_SHAPES {
             self.error = Some("最多支持 100 个标注。".into());
-            return;
+            return None;
         }
-        let Some(kind) = self.tool.kind() else {
-            return;
-        };
+        let kind = self.tool.kind()?;
         self.selected = None;
         let mut shape = Annotation {
             kind,
@@ -771,7 +948,12 @@ impl Editor {
             font_size: None,
             font_family: None,
             raster: None,
-            line_style: if kind.has_line_style() { self.style.line_style } else { LineStyle::Solid },
+            // 波浪线只用于直线、折线与箭头；其他描边图形选了波浪线时按实线画。
+            line_style: match self.style.line_style {
+                LineStyle::Wavy if !kind.wavy() => LineStyle::Solid,
+                style if kind.has_line_style() => style,
+                _ => LineStyle::Solid,
+            },
             arrow_heads: if kind == Kind::Arrow { self.style.arrow_heads } else { ArrowHeads::End },
             arrow_tip: if kind == Kind::Arrow { self.style.arrow_tip } else { ArrowTip::Open },
             control: None,
@@ -786,7 +968,17 @@ impl Editor {
             outline: None,
             bold: false,
             italic: false,
+            region: stored_region(kind, self.style.region(kind)),
+            brush: 0.0,
+            blend: if kind == Kind::Highlighter { self.style.blend } else { Blend::Normal },
+            smooth: kind == Kind::Polyline && self.style.smooth,
+            caps: if kind == Kind::Polyline { self.style.caps } else { Caps::Plain },
+            number_style: if kind == Kind::Number { self.style.number_style } else { NumberStyle::Decimal },
+            badge: if kind == Kind::Number { self.style.badge } else { Badge::Circle },
         };
+        if matches!(kind, Kind::Mosaic | Kind::Blur) && annotations::region(&shape) == Region::Brush {
+            shape.brush = self.style.brush.clamp(annotations::MIN_BRUSH, annotations::MAX_BRUSH);
+        }
         match kind {
             Kind::Magnify => shape.magnification = Some(self.style.magnification),
             Kind::Number => {
@@ -797,7 +989,7 @@ impl Editor {
                     self.error = Some(
                         if value > 999 { "序号最多为 999。" } else { "选区太小，无法放置序号。" }.into(),
                     );
-                    return;
+                    return None;
                 }
                 let x = edit::clamp(p.x - size / 2.0, c.x, c.right() - size);
                 let y = edit::clamp(p.y - size / 2.0, c.y, c.bottom() - size);
@@ -805,23 +997,20 @@ impl Editor {
                 shape.end = Point { x: x + size, y: y + size };
                 shape.text = Some(value.to_string());
             }
-            Kind::Pen | Kind::Highlighter | Kind::Polyline | Kind::Erase => shape.points = vec![p],
             Kind::Text => {
                 self.start_text(p, None);
-                return;
+                return None;
             }
+            _ if annotations::uses_points(&shape) => shape.points = vec![p],
             _ => {}
         }
+        self.remember_color(kind);
         self.draft = Some(shape.clone());
         if kind != Kind::Polyline {
-            self.gesture = Some(Gesture {
-                start: p,
-                shape,
-                mode: Mode::Draw,
-                threshold: 0.0,
-            });
+            self.gesture = Some(Gesture { start: p, shape, mode: Mode::Draw, threshold: 0.0, anchor: None });
         }
         self.touch_draft();
+        None
     }
 
     /// 放置空输入框；靠近右/下边缘时让出可输入的空间。
@@ -862,9 +1051,19 @@ impl Editor {
             outline: None,
             bold: false,
             italic: false,
+            region: Default::default(),
+            brush: 0.0,
+            blend: Default::default(),
+            smooth: false,
+            caps: Default::default(),
+            number_style: Default::default(),
+            badge: Default::default(),
         };
         paint_text(&mut shape, &color, self.style.text_background, self.style.text_outline);
         (shape.bold, shape.italic) = (self.style.bold, self.style.italic);
+        if arrow.is_none() {
+            self.remember_color(Kind::Text);
+        }
         self.text = Some(TextDraft {
             id: self.text_serial,
             shape,
@@ -898,19 +1097,20 @@ impl Editor {
         self.touch_draft();
     }
 
-    pub fn drag(&mut self, p: Point) {
+    /// 拖动。`shift`：直线与箭头按 45° 吸附，框类图形拖成正方形 / 正圆，画笔类画出吸附角度的直线段。
+    pub fn drag(&mut self, p: Point, shift: bool) {
         if self.locked() {
             return;
         }
         let p = self.crop.clamp(p);
-        let Some(gesture) = self.gesture.as_ref() else {
+        let Some(gesture) = self.gesture.as_mut() else {
             return;
         };
         let Some(draft) = self.draft.as_ref() else {
             return;
         };
         let next = match gesture.mode {
-            Mode::Move => {
+            Mode::Move | Mode::Copy => {
                 if (p.x - gesture.start.x).hypot(p.y - gesture.start.y) < gesture.threshold {
                     return;
                 }
@@ -918,7 +1118,19 @@ impl Editor {
             }
             Mode::Resize(handle) => edit::resize_shape(&gesture.shape, handle, p, self.crop),
             Mode::Bend(t) => edit::bend_shape(&gesture.shape, t, p.x - gesture.start.x, p.y - gesture.start.y),
+            // 按住 Shift：从按下 Shift 时的最后一点拉出吸附角度的直线段，随鼠标替换段终点；
+            // 松开 Shift 后从段终点继续手绘。
+            Mode::Draw if !draft.points.is_empty() && shift => {
+                let anchor = *gesture.anchor.get_or_insert(draft.points.len() - 1);
+                let mut next = draft.clone();
+                next.points.truncate(anchor + 1);
+                let end = self.crop.clamp(edit::snap_direction(next.points[anchor], p));
+                next.points.push(end);
+                next.end = end;
+                next
+            }
             Mode::Draw if !draft.points.is_empty() => {
+                gesture.anchor = None;
                 let last = *draft.points.last().unwrap_or(&p);
                 if (p.x - last.x).hypot(p.y - last.y) < 1.0 || draft.points.len() >= MAX_POINTS {
                     return;
@@ -929,6 +1141,10 @@ impl Editor {
                 next
             }
             Mode::Draw if matches!(draft.kind, Kind::Number | Kind::Text) => return,
+            Mode::Draw if shift && edit::uses_endpoints(draft.kind) => {
+                Annotation { end: self.crop.clamp(edit::snap_direction(draft.start, p)), ..draft.clone() }
+            }
+            Mode::Draw if shift => Annotation { end: self.crop.clamp(edit::snap_square(draft.start, p)), ..draft.clone() },
             Mode::Draw => Annotation { end: p, ..draft.clone() },
         };
         self.draft = Some(next);
@@ -945,10 +1161,12 @@ impl Editor {
             return None;
         }
         let mut shape = self.draft.clone()?;
+        let copying = self.gesture.as_ref().is_some_and(|g| matches!(g.mode, Mode::Copy));
         let editing = self.selected.is_some()
             && self.gesture.as_ref().is_some_and(|g| !matches!(g.mode, Mode::Draw));
         let index = self.selected;
         if editing {
+            // 副本没拖动（单击）时不追加，与原标注重合的副本没有意义。
             if let Some(original) = index.and_then(|i| self.shapes().get(i)) {
                 if edit::same_shape(&shape, original) {
                     self.gesture = None;
@@ -960,20 +1178,21 @@ impl Editor {
         }
         let dx = (shape.end.x - shape.start.x).abs();
         let dy = (shape.end.y - shape.start.y).abs();
+        let pathless = !annotations::uses_points(&shape);
         let area = matches!(
             shape.kind,
             Kind::Rectangle
                 | Kind::Ellipse
                 | Kind::Text
                 | Kind::Number
-                | Kind::Mosaic
-                | Kind::Blur
                 | Kind::Spotlight
                 | Kind::Magnify
-        );
+        ) || (pathless && matches!(shape.kind, Kind::Mosaic | Kind::Blur | Kind::Highlighter | Kind::Erase));
+        // 单击即可落下的路径：擦除点与画笔形态的遮挡。
+        let dot = matches!(shape.kind, Kind::Erase | Kind::Mosaic | Kind::Blur) && !pathless;
         let too_small = if editing {
             area && (dx < 1.0 || dy < 1.0)
-        } else if matches!(shape.kind, Kind::Erase) {
+        } else if dot {
             false
         } else if !shape.points.is_empty() || shape.kind == Kind::Polyline {
             shape.points.len() < 2
@@ -985,6 +1204,11 @@ impl Editor {
         if too_small {
             self.abort();
             return None;
+        }
+        // 手绘笔迹松开时平滑一次，去掉手抖（见 edit::smooth_points）。
+        if !editing && matches!(shape.kind, Kind::Pen | Kind::Highlighter) && !pathless {
+            shape.points = edit::smooth_points(&shape.points);
+            shape.end = *shape.points.last().unwrap_or(&shape.end);
         }
         if !editing && self.tool == Tool::ArrowText && shape.kind == Kind::Arrow {
             // 松开箭头后转为文字输入；两层输入完成才统一提交。
@@ -1007,11 +1231,16 @@ impl Editor {
                 }
             }
         }
+        // 画笔形态的遮挡按笔刷外扩后可能伸出可编辑范围，起止点裁回范围内（录屏实时滤镜按它取样）。
         if !editing && edit::is_raster(shape.kind) {
-            shape = edit::with_bounds(&shape, edit::bounds(&shape));
+            let b = edit::bounds(&shape);
+            let c = self.crop;
+            let (x, y) = (b.x.max(c.x), b.y.max(c.y));
+            let clipped = Bounds { x, y, width: (b.right().min(c.right()) - x).max(0.0), height: (b.bottom().min(c.bottom()) - y).max(0.0) };
+            shape = edit::with_bounds(&shape, clipped);
         }
         let target = match (editing, index) {
-            (true, Some(i)) => Target::Replace(i),
+            (true, Some(i)) if !copying => Target::Replace(i),
             _ => Target::Append,
         };
         if raster::needs_raster(&shape, editing) {
@@ -1020,6 +1249,10 @@ impl Editor {
         }
         self.apply(target, shape);
         self.abort();
+        // 副本放下后选中它，可以接着拖动或再复制。
+        if copying {
+            self.select(Some(self.shapes().len() - 1));
+        }
         None
     }
 
@@ -1030,6 +1263,7 @@ impl Editor {
             generation: self.generation,
             target,
             shape,
+            extra: Vec::new(),
             crop,
             preserve,
         }
@@ -1059,19 +1293,35 @@ impl Editor {
                     }
                 }
             }
-            Target::Restyle(_) => return,
+            Target::Restyle(_) | Target::Renumber { .. } => return,
         }
         self.commit(next);
     }
 
     /// 后台栅格化完成。过期结果（期间撤销、取消或重置）丢弃；失败保留原图层并显示错误。
-    pub fn complete(&mut self, job: Job, result: Result<Annotation, String>) {
+    pub fn complete(&mut self, job: Job, result: Result<Done, String>) {
         if job.generation != self.generation {
             return;
         }
         self.pending = false;
         match result {
-            Ok(shape) => {
+            Ok(Done { shape, extra }) => {
+                // 删除序号并补号：换上重新栅格化的序号，再删掉原项，一步历史。
+                if let Target::Renumber { removed, indices } = &job.target {
+                    let mut next = self.shapes().to_vec();
+                    for (&i, s) in indices.iter().zip(std::iter::once(shape).chain(extra)) {
+                        if i < next.len() {
+                            next[i] = s;
+                        }
+                    }
+                    if *removed < next.len() {
+                        next.remove(*removed);
+                        self.commit(next);
+                    }
+                    self.selected = None;
+                    self.abort();
+                    return;
+                }
                 let restyle = matches!(job.target, Target::Restyle(_));
                 self.apply(job.target, shape);
                 if restyle {
@@ -1185,6 +1435,27 @@ impl Editor {
             StylePatch::TextOutline(on) => s.text_outline = *on,
             StylePatch::Bold(on) => s.bold = *on,
             StylePatch::Italic(on) => s.italic = *on,
+            StylePatch::Region(region) => {
+                if let Some(kind) = self.tool.kind() {
+                    s.set_region(kind, *region);
+                }
+            }
+            StylePatch::Brush(size) => s.brush = size.clamp(annotations::MIN_BRUSH, annotations::MAX_BRUSH),
+            StylePatch::Blend(value) => s.blend = *value,
+            StylePatch::Smooth(on) => s.smooth = *on,
+            StylePatch::Caps(value) => s.caps = *value,
+            StylePatch::NumberStyle(value) => s.number_style = *value,
+            StylePatch::Badge(value) => s.badge = *value,
+        }
+        if let StylePatch::Color(_) = patch {
+            let kind = if self.text.is_some() {
+                Some(Kind::Text)
+            } else {
+                self.selected.and_then(|i| self.shapes().get(i)).map(|s| s.kind).or(self.tool.kind())
+            };
+            if let Some(kind) = kind {
+                self.remember_color(kind);
+            }
         }
         let style = self.style.clone();
         let crop = self.crop;
@@ -1201,7 +1472,18 @@ impl Editor {
             StylePatch::Magnification(_) => shape.magnification = Some(style.magnification),
             StylePatch::FontSize(_) => shape.font_size = Some(style.font_size),
             StylePatch::FontFamily(_) => shape.font_family = Some(style.font_family.clone()),
+            StylePatch::LineStyle(LineStyle::Wavy) if !shape.kind.wavy() => {}
             StylePatch::LineStyle(_) if shape.kind.has_line_style() => shape.line_style = style.line_style,
+            // 笔刷变粗变细后范围随之变化，起止点重新按笔迹外扩（滤镜随后重新取样）。
+            StylePatch::Brush(_) if shape.brush > 0.0 => {
+                shape.brush = style.brush;
+                *shape = edit::with_bounds(shape, edit::bounds(shape));
+            }
+            StylePatch::Blend(_) if shape.kind == Kind::Highlighter => shape.blend = style.blend,
+            StylePatch::Smooth(_) if shape.kind == Kind::Polyline => shape.smooth = style.smooth,
+            StylePatch::Caps(_) if shape.kind == Kind::Polyline => shape.caps = style.caps,
+            StylePatch::NumberStyle(_) if shape.kind == Kind::Number => shape.number_style = style.number_style,
+            StylePatch::Badge(_) if shape.kind == Kind::Number => shape.badge = style.badge,
             StylePatch::ArrowHeads(_) if shape.kind == Kind::Arrow => shape.arrow_heads = style.arrow_heads,
             StylePatch::ArrowTip(_) if shape.kind == Kind::Arrow => shape.arrow_tip = style.arrow_tip,
             StylePatch::Fill(_) if shape.kind.has_fill() => shape.fill = style.fill,
@@ -1227,7 +1509,14 @@ impl Editor {
             | StylePatch::TextBackground(_)
             | StylePatch::TextOutline(_)
             | StylePatch::Bold(_)
-            | StylePatch::Italic(_) => {}
+            | StylePatch::Italic(_)
+            | StylePatch::Region(_)
+            | StylePatch::Brush(_)
+            | StylePatch::Blend(_)
+            | StylePatch::Smooth(_)
+            | StylePatch::Caps(_)
+            | StylePatch::NumberStyle(_)
+            | StylePatch::Badge(_) => {}
         };
         if let Some(text) = self.text.as_mut() {
             if self.gesture.is_none() {
@@ -1318,7 +1607,7 @@ impl Editor {
         let needs = match shape.kind {
             // 不透明度在合成时才乘上，旋转在合成时才转动字形，文字图片都不必重画。
             Kind::Text => !matches!(patch, StylePatch::Opacity(_) | StylePatch::ResetRotation),
-            Kind::Number => matches!(patch, StylePatch::Color(_)),
+            Kind::Number => matches!(patch, StylePatch::Color(_) | StylePatch::NumberStyle(_) | StylePatch::Badge(_)),
             Kind::Mosaic | Kind::Blur | Kind::Magnify => true,
             _ => false,
         };
@@ -1330,8 +1619,9 @@ impl Editor {
         None
     }
 
-    /// 工具栏自身的界面状态（分组下拉、展开/折叠）。
-    pub fn ui(&mut self, action: UiAction) {
+    /// 工具栏自身的界面状态（分组下拉、展开/折叠、吸管、色板与笔尖）。
+    /// 笔尖与滚轮调不透明度会改选中标注，需要重新栅格化时返回任务。
+    pub fn ui(&mut self, action: UiAction) -> Option<Job> {
         match action {
             UiAction::OpenGroup(index) => {
                 self.open_group = if self.open_group == Some(index) { None } else { Some(index) };
@@ -1340,21 +1630,99 @@ impl Editor {
                 EXPANDED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                 self.open_group = None;
             }
+            UiAction::Pick => {
+                if !self.locked() {
+                    self.picking = !self.picking;
+                    self.palette_open = false;
+                }
+            }
+            UiAction::Palette => {
+                self.palette_open = !self.palette_open;
+                self.picking = false;
+            }
+            UiAction::UseTip(index) => {
+                if let Some(width) = prefs().tips.get(index).copied() {
+                    return self.style(StylePatch::Width(width));
+                }
+            }
+            UiAction::SaveTip(index) => {
+                let width = self.style.width;
+                update_prefs(|p| match p.tips.get_mut(index) {
+                    Some(tip) if *tip != width => {
+                        *tip = width;
+                        true
+                    }
+                    _ => false,
+                });
+            }
+            UiAction::AddColor => {
+                let color = self.style.color.clone();
+                if !update_prefs(|p| p.add_color(&color)) {
+                    // 色板上限见 prefs::MAX_COLORS（16 色）。
+                    self.error = Some("色板已有该颜色或已满（最多 16 色）。".into());
+                }
+                self.palette_open = false;
+            }
+            UiAction::RemoveColor(index) => {
+                update_prefs(|p| p.remove_color(index));
+            }
+            UiAction::MoveColor(from, to) => {
+                update_prefs(|p| p.move_color(from, to));
+            }
+            UiAction::ResetPalette => {
+                update_prefs(|p| {
+                    let colors = Prefs::default().colors;
+                    let changed = p.colors != colors;
+                    p.colors = colors;
+                    changed
+                });
+                self.palette_open = false;
+            }
+            UiAction::ImportPalette(text) => {
+                match prefs::parse_palette(&text) {
+                    Ok(colors) => {
+                        update_prefs(|p| {
+                            let changed = p.colors != colors;
+                            p.colors = colors;
+                            changed
+                        });
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+                self.palette_open = false;
+            }
+            UiAction::OpacityStep(step) => {
+                // 滚轮微调不透明度：每格 5%，范围与校验一致（5%～100%）。
+                let next = ((self.style.opacity + step) * 20.0).round() / 20.0;
+                return self.style(StylePatch::Opacity(next.clamp(0.05, 1.0)));
+            }
         }
+        None
     }
 
-    pub fn remove(&mut self) {
+    /// 删除选中的标注。删的是序号且后面还有更大的序号时补号：返回栅格化任务，
+    /// 完成后删除与补号作为一步历史提交（见 [`Editor::complete`]）。
+    pub fn remove(&mut self) -> Option<Job> {
         if self.locked() || self.interacting() {
-            return;
+            return None;
         }
-        let Some(index) = self.selected.take() else {
-            return;
-        };
+        let index = self.selected.take()?;
         let mut next = self.shapes().to_vec();
-        if index < next.len() {
+        if index >= next.len() {
+            return None;
+        }
+        let mut renumbered = edit::renumber_after_removal(&next, index);
+        if renumbered.is_empty() {
             next.remove(index);
             self.commit(next);
+            return None;
         }
+        let (indices, mut shapes): (Vec<usize>, Vec<Annotation>) = renumbered.drain(..).unzip();
+        let first = shapes.remove(0);
+        let mut job = self.job(first, self.crop, false, Target::Renumber { removed: index, indices });
+        job.extra = shapes;
+        Some(job)
     }
 
     pub fn clear(&mut self) {
@@ -1406,6 +1774,7 @@ impl Editor {
             shape: shape.clone(),
             mode: Mode::Move,
             threshold: 0.0,
+            anchor: None,
         });
         self.draft = Some(edit::move_shape(&shape, dx, dy, self.crop));
         (true, self.finish(false))
@@ -1420,6 +1789,9 @@ pub struct Layers {
     base: Option<(LayerKey, Layer)>,
     draft: Option<(u64, Layer)>,
     retired: Vec<Arc<RenderImage>>,
+    /// 标注所在的底图（与标注同一套原图坐标）：正片叠底的荧光笔据此算出与导出一致的颜色。
+    /// 录屏标注下面是实时画面，没有底图，正片叠底预览按普通叠加显示（录像里仍按实际画面相乘）。
+    backdrop: Option<Arc<RgbaImage>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1429,6 +1801,8 @@ struct LayerKey {
     crop: (i64, i64, u32, u32),
     /// 合并草稿时为草稿版本。
     merged: Option<u64>,
+    /// 见 [`Layers::backdrop_key`]。
+    backdrop: Option<usize>,
 }
 
 /// 一张预览图与其在原图中的位置（物理像素）。
@@ -1462,13 +1836,22 @@ fn to_layer(mut image: RgbaImage, rect: (i64, i64, u32, u32)) -> Layer {
     }
 }
 
-fn draw(shapes: &[Annotation], rect: (i64, i64, u32, u32)) -> Option<RgbaImage> {
+fn draw(shapes: &[Annotation], rect: (i64, i64, u32, u32), backdrop: Option<&RgbaImage>) -> Option<RgbaImage> {
     if rect.2 == 0 || rect.3 == 0 || shapes.is_empty() {
         return None;
     }
     let mut image = RgbaImage::new(rect.2, rect.3);
     let origin = Point { x: rect.0 as f64, y: rect.1 as f64 };
-    match annotations::render(&mut image, shapes, origin) {
+    // 只有正片叠底需要底图；层上 (x, y) 对应底图 (x + rect.x, y + rect.y)。
+    let multiply = shapes.iter().any(|s| s.blend == Blend::Multiply);
+    let result = match backdrop.filter(|_| multiply) {
+        Some(image_below) => {
+            let backdrop = annotations::Backdrop { image: image_below, dx: rect.0, dy: rect.1 };
+            annotations::render_over(&mut image, shapes, origin, backdrop)
+        }
+        None => annotations::render(&mut image, shapes, origin),
+    };
+    match result {
         Ok(()) => Some(image),
         Err(error) => {
             crate::logging::event("gpui.annotation_preview_failed").message(&error).warn();
@@ -1493,17 +1876,35 @@ impl Layers {
         std::mem::take(&mut self.retired)
     }
 
+    pub fn with_backdrop(image: Arc<RgbaImage>) -> Self {
+        Self { backdrop: Some(image), ..Self::default() }
+    }
+
+    /// 设置底图（宿主打开或替换图片时调用）。只有含正片叠底的底层依赖它，下次 `update` 时才按新底图重绘。
+    pub fn set_backdrop(&mut self, image: Option<Arc<RgbaImage>>) {
+        self.backdrop = image;
+    }
+
+    /// 底层键里的底图标识：底层含正片叠底时为底图地址，换底图即重绘；不含时为 None，换底图不重绘。
+    fn backdrop_key(&self, multiply: bool) -> Option<usize> {
+        self.backdrop.as_ref().filter(|_| multiply).map(|image| Arc::as_ptr(image) as usize)
+    }
+
     /// 按编辑器状态更新图层；未变化时不重绘。
     pub fn update(&mut self, editor: &Editor) {
         let crop = pixel_rect(editor.crop);
         let excluded = editor.editing_index();
         let draft = editor.draft.as_ref().filter(|d| drawable(d));
-        let merged = draft.filter(|d| matches!(d.kind, Kind::Spotlight | Kind::Erase));
+        // 正片叠底的草稿要压在已有标注上相乘，和聚光灯、擦除一样与底层合并重绘。
+        let merged = draft.filter(|d| matches!(d.kind, Kind::Spotlight | Kind::Erase) || d.blend == Blend::Multiply);
+        let multiply = merged.is_some_and(|d| d.blend == Blend::Multiply)
+            || editor.shapes().iter().any(|s| s.blend == Blend::Multiply);
         let key = LayerKey {
             version: editor.version,
             excluded,
             crop,
             merged: merged.map(|_| editor.draft_version),
+            backdrop: self.backdrop_key(multiply),
         };
         if self.base.as_ref().map(|(k, _)| k) != Some(&key) {
             let mut shapes: Vec<Annotation> = editor
@@ -1517,7 +1918,7 @@ impl Layers {
             if let Some(d) = merged {
                 shapes.push(d.clone());
             }
-            let layer = draw(&shapes, crop).map(|image| to_layer(image, crop));
+            let layer = draw(&shapes, crop, self.backdrop.as_deref()).map(|image| to_layer(image, crop));
             if let Some((_, old)) = self.base.take() {
                 self.retired.push(old.image);
             }
@@ -1549,7 +1950,7 @@ impl Layers {
             ..grown
         };
         let rect = pixel_rect(grown);
-        let layer = draw(std::slice::from_ref(shape), rect).map(|image| to_layer(image, rect));
+        let layer = draw(std::slice::from_ref(shape), rect, self.backdrop.as_deref()).map(|image| to_layer(image, rect));
         if let Some((_, old)) = self.draft.take() {
             self.retired.push(old.image);
         }
@@ -1579,16 +1980,28 @@ pub enum Action {
     Style(StylePatch),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     OpenGroup(usize),
     ToggleExpanded,
+    /// 开关吸管。
+    Pick,
+    /// 开关色板菜单。
+    Palette,
+    /// 单击笔尖：用它的粗细；右键：把当前粗细存进该笔尖。
+    UseTip(usize),
+    SaveTip(usize),
+    AddColor,
+    RemoveColor(usize),
+    /// 拖动色块排序：从第一个位置移到第二个位置。
+    MoveColor(usize, usize),
+    ResetPalette,
+    /// 导入分享的色板文本（宿主从剪贴板读出）。
+    ImportPalette(String),
+    /// 滚轮微调不透明度，正数更不透明。
+    OpacityStep(f64),
 }
 
-/// 预设颜色：GPUI 没有原生取色控件，提供常用色板。
-pub const COLORS: [&str; 9] = [
-    "#ef4444", "#f97316", "#facc15", "#22c55e", "#3b82f6", "#a855f7", "#ec4899", "#000000", "#ffffff",
-];
 const OPACITIES: [f64; 4] = [1.0, 0.7, 0.35, 0.15];
 
 /// 界面色随主题变化（见 `theme.rs`）。
@@ -1714,13 +2127,35 @@ fn sample_button(id: impl Into<ElementId>, tooltip: String, pressed: bool, sampl
     button
 }
 
-/// 线型样张：一条实线、三段短划、四个圆点或“划 点 划”，宽度相近，按钮排在一起时对齐。
+/// 折线“两端圆点”样张：两个圆点夹一段线。
+fn caps_dots_sample(color: u32) -> Div {
+    let dot = || div().size(px(5.0)).rounded_full().bg(rgb(color));
+    div().flex().items_center().child(dot()).child(div().w(px(6.0)).h(px(2.0)).bg(rgb(color))).child(dot())
+}
+
+/// 序号外观样张。
+fn badge_sample(badge: Badge, color: u32) -> Div {
+    let base = div().size(px(13.0)).flex().items_center().justify_center();
+    match badge {
+        Badge::Circle => base.rounded_full().bg(rgb(color)),
+        Badge::Square => base.rounded(px(3.0)).bg(rgb(color)),
+        Badge::Ring => base.rounded_full().border_2().border_color(rgb(color)),
+        Badge::Bare => base.text_xs().text_color(rgb(color)).child("1"),
+    }
+}
+
+/// 线型样张：一条实线、三段短划、四个圆点、“划 点 划”或上下错开的短线（波浪），宽度相近，按钮排在一起时对齐。
 fn line_sample(style: LineStyle, color: u32) -> Div {
+    if style == LineStyle::Wavy {
+        return div().flex().items_center().gap(px(0.0)).children(
+            [-2.0_f32, 2.0, -2.0, 2.0].into_iter().map(move |dy| div().w(px(3.5)).h(px(2.0)).mt(px(dy)).rounded(px(1.0)).bg(rgb(color))),
+        );
+    }
     let lengths: &[f32] = match style {
         LineStyle::Solid => &[14.0],
         LineStyle::Dashed => &[4.0, 4.0, 4.0],
         LineStyle::Dotted => &[2.0, 2.0, 2.0, 2.0],
-        LineStyle::DashDot => &[5.0, 2.0, 5.0],
+        LineStyle::DashDot | LineStyle::Wavy => &[5.0, 2.0, 5.0],
     };
     div()
         .flex()
@@ -1752,6 +2187,8 @@ pub struct ToolbarProps<'a> {
     pub collapsible: bool,
     /// 分组下拉向上弹出（工具栏在内容下方、下方空间不足时）。
     pub popover_up: bool,
+    /// 宿主能在单击处取到画面颜色时显示吸管（录屏标注下面是实时画面，没有可取色的底图）。
+    pub can_pick: bool,
     pub text: &'a dyn Fn(&'static str) -> String,
 }
 
@@ -1772,6 +2209,191 @@ fn on<T: 'static>(element: Stateful<Div>, action: Action, enabled: bool, host: &
     element.on_click(host.window.listener_for(host.view, move |this, _: &ClickEvent, window, cx| {
         dispatch(this, action.clone(), window, cx);
     }))
+}
+
+/// 点击时才决定发出的操作（需要读写剪贴板的色板分享）；返回 None 时不发出。
+fn on_app<T: 'static>(
+    element: Stateful<Div>,
+    make: impl Fn(&mut App) -> Option<Action> + 'static,
+    enabled: bool,
+    host: &Host<T>,
+) -> Stateful<Div> {
+    if !enabled {
+        return element;
+    }
+    let dispatch = host.dispatch;
+    element.on_click(host.window.listener_for(host.view, move |this, _: &ClickEvent, window, cx| {
+        if let Some(action) = make(cx) {
+            dispatch(this, action, window, cx);
+        }
+    }))
+}
+
+/// 右键按下时发出操作（删除色块、保存笔尖）；同时截住事件，不弹出宿主的右键菜单。
+fn on_right<T: 'static>(element: Stateful<Div>, action: Action, enabled: bool, host: &Host<T>) -> Stateful<Div> {
+    if !enabled {
+        return element;
+    }
+    let dispatch = host.dispatch;
+    element.on_mouse_down(
+        MouseButton::Right,
+        host.window.listener_for(host.view, move |this, _: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            dispatch(this, action.clone(), window, cx);
+        }),
+    )
+}
+
+/// 滚轮微调不透明度（色板与不透明度两组上都可以滚）：向上更不透明，每格 5%。
+fn on_opacity_wheel<T: 'static>(element: Div, enabled: bool, host: &Host<T>) -> Div {
+    if !enabled {
+        return element;
+    }
+    let dispatch = host.dispatch;
+    element.on_scroll(host.window.listener_for(host.view, move |this, event: &ScrollEvent, window, cx| {
+        let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
+        if dy.abs() < 1.0 {
+            return;
+        }
+        cx.stop_propagation();
+        let step = if dy > 0.0 { 0.05 } else { -0.05 };
+        dispatch(this, Action::Ui(UiAction::OpacityStep(step)), window, cx);
+    }))
+}
+
+/// 拖动色块排序时携带的原位置。
+#[derive(Clone, Copy)]
+struct SwatchDrag(usize);
+
+/// 拖动中跟随鼠标的色块。
+struct SwatchGhost(u32);
+impl Render for SwatchGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(18.0)).rounded_full().border_2().border_color(rgb(active_fg())).bg(rgb(self.0))
+    }
+}
+
+fn hex_color(color: &str) -> u32 {
+    u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0)
+}
+
+/// 颜色组：标签、色板（单击取色，右键移出色板，拖动排序，滚轮调不透明度）、吸管与色板菜单。
+fn palette_group<T: 'static>(props: &ToolbarProps, host: &Host<T>, enabled: bool) -> Div {
+    let e = props.editor;
+    let colors = prefs().colors;
+    let removable = colors.len() > 1;
+    let tip = (props.text)("单击使用；拖动排序；右键移出色板；滚轮调不透明度");
+    let mut group = div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .child(div().flex_none().text_xs().text_color(rgb(muted())).child((props.text)("颜色")));
+    for (index, color) in colors.iter().enumerate() {
+        let current = e.style.color.eq_ignore_ascii_case(color);
+        let value = hex_color(color);
+        let tip = format!("{color} · {tip}");
+        let mut swatch = div()
+            .id(("annotation-color", index))
+            .size(px(18.0))
+            .flex_none()
+            .rounded_full()
+            .border_2()
+            .border_color(rgb(if current { active_fg() } else { border() }))
+            .bg(rgb(value))
+            .cursor_pointer()
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone().into())).into());
+        if enabled {
+            let dispatch = host.dispatch;
+            swatch = swatch
+                .on_drag(SwatchDrag(index), move |_, _, _, cx| cx.new(|_| SwatchGhost(value)))
+                .drag_over::<SwatchDrag>(|style, _, _, _| style.border_color(rgb(active_fg())))
+                .on_drop(host.window.listener_for(host.view, move |this, drag: &SwatchDrag, window, cx| {
+                    dispatch(this, Action::Ui(UiAction::MoveColor(drag.0, index)), window, cx);
+                }));
+        }
+        let swatch = on(swatch, Action::Style(StylePatch::Color(color.clone())), enabled, host);
+        group = group.child(on_right(swatch, Action::Ui(UiAction::RemoveColor(index)), enabled && removable, host));
+    }
+    if props.can_pick {
+        let pick = icon_button("annotation-pick", icons::PIPETTE, (props.text)("吸管：单击画面取色"), e.picking, !enabled).size(px(24.0));
+        group = group.child(on(pick, Action::Ui(UiAction::Pick), enabled, host));
+    }
+    let menu_button = icon_button("annotation-palette", icons::PALETTE, (props.text)("色板"), e.palette_open, !enabled).size(px(24.0));
+    group = group.child(on(menu_button, Action::Ui(UiAction::Palette), enabled, host));
+    if e.palette_open && enabled {
+        let item = |id: &'static str, name: &'static str| {
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(hover())))
+                .text_xs()
+                .text_color(rgb(text()))
+                .whitespace_nowrap()
+                .child((props.text)(name))
+        };
+        let shared = prefs::format_palette(&colors);
+        let menu = div()
+            .absolute()
+            .right(px(0.0))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(border()))
+            .bg(rgb(surface()))
+            .shadow_lg()
+            .child(on(item("annotation-palette-add", "把当前颜色加入色板"), Action::Ui(UiAction::AddColor), true, host))
+            .child(on_app(
+                item("annotation-palette-copy", "复制色板（分享给他人）"),
+                move |cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(shared.clone()));
+                    Some(Action::Ui(UiAction::Palette))
+                },
+                true,
+                host,
+            ))
+            .child(on_app(
+                item("annotation-palette-paste", "从剪贴板导入色板"),
+                |cx| {
+                    let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                    Some(Action::Ui(UiAction::ImportPalette(text)))
+                },
+                true,
+                host,
+            ))
+            .child(on(item("annotation-palette-reset", "恢复默认色板"), Action::Ui(UiAction::ResetPalette), true, host));
+        let menu = if props.popover_up { menu.bottom(px(30.0)) } else { menu.top(px(30.0)) };
+        // 与工具分组下拉一样延后绘制并截住按下，菜单在最上层且不会把按下漏给截图浮层。
+        let menu = menu.occlude().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        group = group.child(deferred(menu).with_priority(1));
+    }
+    on_opacity_wheel(group, enabled, host)
+}
+
+/// 笔尖组：5 个保存的粗细，圆点大小示意粗细；单击使用，右键把当前粗细存进该笔尖。
+fn tips_group<T: 'static>(props: &ToolbarProps, host: &Host<T>, enabled: bool) -> Div {
+    let tips = prefs().tips;
+    let width = props.editor.style.width;
+    let mut group = div().flex().flex_none().items_center().gap(px(1.0));
+    for (index, tip) in tips.into_iter().enumerate() {
+        let pressed = (width - tip).abs() < 0.01;
+        let dot = (tip as f32).clamp(2.0, 14.0);
+        let name = format!("{} {} · {}px · {}", (props.text)("笔尖"), index + 1, tip, (props.text)("右键保存当前粗细"));
+        let color = if pressed { active_fg() } else { text() };
+        let b = sample_button(("annotation-tip", index), name, pressed, div().size(px(dot)).rounded_full().bg(rgb(color)));
+        let b = on(b, Action::Ui(UiAction::UseTip(index)), enabled, host);
+        group = group.child(on_right(b, Action::Ui(UiAction::SaveTip(index)), enabled, host));
+    }
+    group
 }
 
 /// 工具行：全部工具 + 撤销/重做/删除/清空；`leading`、`trailing` 由宿主追加（移动按钮、导出动作等）。
@@ -1941,21 +2563,7 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
         .bg(rgb(surface()))
         .shadow_lg();
     if !filter {
-        let mut swatches = div().flex().flex_none().items_center().gap(px(4.0)).child(label((props.text)("颜色")));
-        for (index, color) in COLORS.into_iter().enumerate() {
-            let current = e.style.color.eq_ignore_ascii_case(color);
-            let swatch = div()
-                .id(("annotation-color", index))
-                .size(px(18.0))
-                .flex_none()
-                .rounded_full()
-                .border_2()
-                .border_color(rgb(if current { active_fg() } else { border() }))
-                .bg(rgb(u32::from_str_radix(&color[1..], 16).unwrap_or(0)))
-                .cursor_pointer();
-            swatches = swatches.child(on(swatch, Action::Style(StylePatch::Color(color.into())), enabled, host));
-        }
-        row = row.child(swatches);
+        row = row.child(palette_group(props, host, enabled));
     }
     let width_control = |name: &'static str| {
         let width = e.style.width;
@@ -1982,12 +2590,86 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
         row = row.child(width_control(name));
     }
     let sample = |pressed: bool| if pressed { active_fg() } else { text() };
+    let selected = e.selected.and_then(|i| e.shapes().get(i));
+    // 线条、形状与笔刷类有 5 个笔尖可存取常用粗细。
+    if kind.is_some_and(|k| {
+        matches!(k, Kind::Rectangle | Kind::Ellipse | Kind::Line | Kind::Arrow | Kind::Polyline | Kind::Pen | Kind::Highlighter | Kind::Erase)
+    }) {
+        row = row.child(tips_group(props, host, enabled));
+    }
+    // 荧光笔、擦除、马赛克与模糊的范围形状，只作用于接下来新画的标注。
+    if let Some(kind) = kind.filter(|k| !k.regions().is_empty() && selected.is_none()) {
+        let current = e.style.region(kind);
+        let mut group = div().flex().flex_none().items_center().gap(px(2.0));
+        for (index, value) in kind.regions().iter().copied().enumerate() {
+            let (name, data) = match value {
+                Region::Rectangle => ("矩形范围", icons::SQUARE),
+                Region::Ellipse => ("椭圆范围", icons::CIRCLE),
+                _ => ("画笔涂抹", icons::BRUSH),
+            };
+            let pressed = current == value;
+            let b = sample_button(("annotation-region", index), (props.text)(name), pressed, icon(data, sample(pressed)));
+            group = group.child(on(b, Action::Style(StylePatch::Region(value)), enabled, host));
+        }
+        row = row.child(group);
+    }
+    // 画笔形态的马赛克、模糊另有笔刷直径（“粗细”仍是块大小 / 模糊半径）。
+    let brushed = match selected {
+        Some(s) => s.brush > 0.0,
+        None => kind.is_some_and(|k| matches!(k, Kind::Mosaic | Kind::Blur) && e.style.region(k) == Region::Brush),
+    };
+    if brushed {
+        let size = e.style.brush;
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.0))
+                .child(label((props.text)("笔刷")))
+                .child(on(text_button("annotation-brush-down", "−".into(), false), Action::Style(StylePatch::Brush(size - 8.0)), enabled, host))
+                .child(div().w(px(26.0)).flex().justify_center().text_xs().text_color(rgb(text())).child(format!("{size}")))
+                .child(on(text_button("annotation-brush-up", "+".into(), false), Action::Style(StylePatch::Brush(size + 8.0)), enabled, host)),
+        );
+    }
+    if kind == Some(Kind::Highlighter) {
+        let multiply = e.style.blend == Blend::Multiply;
+        let value = if multiply { Blend::Normal } else { Blend::Multiply };
+        let b = text_button("annotation-blend", (props.text)("正片叠底"), multiply)
+            .tooltip({
+                let tip = (props.text)("深色文字保持原样，只给浅色底面染色");
+                move |_, cx| cx.new(|_| Tooltip(tip.clone().into())).into()
+            });
+        row = row.child(on(b, Action::Style(StylePatch::Blend(value)), enabled, host));
+    }
     if let Some(kind) = kind.filter(|k| k.has_line_style()) {
         let mut group = div().flex().flex_none().items_center().gap(px(2.0));
-        for (index, (value, name)) in [(LineStyle::Solid, "实线"), (LineStyle::Dashed, "虚线"), (LineStyle::Dotted, "点线"), (LineStyle::DashDot, "点划线")].into_iter().enumerate() {
+        let mut styles = vec![(LineStyle::Solid, "实线"), (LineStyle::Dashed, "虚线"), (LineStyle::Dotted, "点线"), (LineStyle::DashDot, "点划线")];
+        if kind.wavy() {
+            styles.push((LineStyle::Wavy, "波浪线"));
+        }
+        for (index, (value, name)) in styles.into_iter().enumerate() {
             let pressed = e.style.line_style == value;
             let b = sample_button(("annotation-line-style", index), (props.text)(name), pressed, line_sample(value, sample(pressed)));
             group = group.child(on(b, Action::Style(StylePatch::LineStyle(value)), enabled, host));
+        }
+        if kind == Kind::Polyline {
+            group = group.child(divider());
+            let smooth = e.style.smooth;
+            group = group.child(on(text_button("annotation-smooth", (props.text)("平滑"), smooth), Action::Style(StylePatch::Smooth(!smooth)), enabled, host));
+            group = group.child(divider());
+            for (index, (value, name)) in [(Caps::Plain, "无端点"), (Caps::End, "终点箭头"), (Caps::Both, "两端箭头"), (Caps::Dots, "两端圆点")].into_iter().enumerate() {
+                let pressed = e.style.caps == value;
+                let color = sample(pressed);
+                let glyph = match value {
+                    Caps::Plain => icon(icons::MINUS, color).into_any_element(),
+                    Caps::End => icon(icons::ARROW_END, color).into_any_element(),
+                    Caps::Both => icon(icons::ARROW_BOTH, color).into_any_element(),
+                    Caps::Dots => caps_dots_sample(color).into_any_element(),
+                };
+                let b = sample_button(("annotation-caps", index), (props.text)(name), pressed, glyph);
+                group = group.child(on(b, Action::Style(StylePatch::Caps(value)), enabled, host));
+            }
         }
         if kind == Kind::Arrow {
             group = group.child(divider());
@@ -2064,12 +2746,42 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
         }
         row = row.child(zoom);
     }
+    if number {
+        let mut group = div().flex().flex_none().items_center().gap(px(2.0));
+        for (index, (value, glyph, name)) in [
+            (NumberStyle::Decimal, "1", "阿拉伯数字"),
+            (NumberStyle::Roman, "Ⅰ", "罗马数字"),
+            (NumberStyle::Letter, "A", "字母"),
+            (NumberStyle::Chinese, "一", "中文数字"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pressed = e.style.number_style == value;
+            let b = sample_button(("annotation-number-style", index), (props.text)(name), pressed, div().text_xs().text_color(rgb(sample(pressed))).child(glyph));
+            group = group.child(on(b, Action::Style(StylePatch::NumberStyle(value)), enabled, host));
+        }
+        group = group.child(divider());
+        for (index, (value, name)) in [(Badge::Circle, "实心圆"), (Badge::Square, "实心方块"), (Badge::Ring, "圆环"), (Badge::Bare, "无底板")].into_iter().enumerate() {
+            let pressed = e.style.badge == value;
+            let b = sample_button(("annotation-badge", index), (props.text)(name), pressed, badge_sample(value, sample(pressed)));
+            group = group.child(on(b, Action::Style(StylePatch::Badge(value)), enabled, host));
+        }
+        row = row.child(group);
+    }
     if !filter {
+        let current = e.style.opacity;
+        let preset = OPACITIES.iter().any(|v| (current - v).abs() < 0.001);
         let mut opacity = div().flex().flex_none().items_center().gap(px(2.0)).child(label((props.text)("不透明度")));
+        // 滚轮调到预设之外的值时显示当前百分比，不让人以为没有生效。
+        if !preset {
+            opacity = opacity.child(div().text_xs().text_color(rgb(active_fg())).child(format!("{}%", (current * 100.0).round())));
+        }
         for (index, value) in OPACITIES.into_iter().enumerate() {
-            let b = text_button(("annotation-opacity", index), format!("{}%", (value * 100.0).round()), (e.style.opacity - value).abs() < 0.001);
+            let b = text_button(("annotation-opacity", index), format!("{}%", (value * 100.0).round()), (current - value).abs() < 0.001);
             opacity = opacity.child(on(b, Action::Style(StylePatch::Opacity(value)), enabled, host));
         }
+        let opacity = on_opacity_wheel(opacity, enabled, host);
         row = row.child(opacity);
     }
     if text_mode {
@@ -2122,13 +2834,15 @@ pub fn options_row<T: 'static>(props: &ToolbarProps, host: &Host<T>) -> Option<D
     } else if number {
         "点击连续放置序号；选择 / 编辑可移动和缩放"
     } else if e.tool == Tool::Polyline {
-        "逐点点击，Enter 完成"
+        "逐点点击，Enter 完成；按住 Shift 点击按 45° 吸附"
+    } else if matches!(e.tool, Tool::Pen | Tool::Highlighter) {
+        "松开时自动平滑；按住 Shift 拖出 45° 吸附的直线段；Ctrl/⌘ 拖动已有标注复制"
     } else if kind.is_some_and(edit::curved) {
-        "拖动方块手柄弯曲，Shift 拖动线身调整弧度，双击曲线恢复直线；Alt 拖动叠加绘制"
+        "拖动方块手柄弯曲，Shift 拖动线身调整弧度，双击曲线恢复直线；画线时按住 Shift 按 45° 吸附；Ctrl/⌘ 拖动复制，Alt 拖动叠加绘制"
     } else if kind.is_some_and(|k| k.rotatable()) {
-        "单击标注拖动；拖动上方圆点旋转，扇形与圆环拖动方块调整；Alt 拖动叠加绘制"
+        "单击标注拖动；拖动上方圆点旋转，扇形与圆环拖动方块调整；Shift 拖出正方形 / 正圆；Ctrl/⌘ 拖动复制，Alt 拖动叠加绘制"
     } else {
-        "单击标注拖动；Alt 拖动叠加绘制"
+        "单击标注拖动；Ctrl/⌘ 拖动复制；Alt 拖动叠加绘制"
     };
     // 操作提示收进 info 图标（AGENTS.md：次要说明用 info 图标与悬停提示，不常驻），给样式控件让出宽度。
     let hint = (props.text)(hint);
@@ -2157,8 +2871,32 @@ pub fn options_width(editor: &Editor) -> f32 {
     // 提示图标总在。
     let mut groups = vec![26.0_f32];
     if !matches!(kind, Some(Kind::Mosaic | Kind::Blur | Kind::Erase)) {
-        // 色块与不透明度。
-        groups.extend([230.0, 200.0]);
+        // 色板（标签、每色 22、吸管与色板菜单）与不透明度（滚轮调出非预设值时多一个百分比）。
+        groups.extend([40.0 + 22.0 * prefs().colors.len() as f32 + 56.0, 240.0]);
+    }
+    let selected = editor.selected.and_then(|i| editor.shapes().get(i));
+    if let Some(kind) = kind {
+        if matches!(kind, Kind::Rectangle | Kind::Ellipse | Kind::Line | Kind::Arrow | Kind::Polyline | Kind::Pen | Kind::Highlighter | Kind::Erase) {
+            groups.push(130.0);
+        }
+        if !kind.regions().is_empty() && selected.is_none() {
+            groups.push(80.0);
+        }
+        let brushed = match selected {
+            Some(s) => s.brush > 0.0,
+            None => matches!(kind, Kind::Mosaic | Kind::Blur) && editor.style.region(kind) == Region::Brush,
+        };
+        if brushed {
+            groups.push(100.0);
+        }
+        match kind {
+            Kind::Highlighter => groups.push(110.0),
+            // 波浪线一格，折线另有平滑与四种端点。
+            Kind::Line | Kind::Arrow => groups.push(26.0),
+            Kind::Polyline => groups.push(26.0 + 70.0 + 120.0),
+            Kind::Number => groups.push(230.0),
+            _ => {}
+        }
     }
     match kind {
         Some(Kind::Text) => {
@@ -2331,9 +3069,10 @@ pub fn user_font() -> Option<Vec<u8>> {
 mod tests {
     // 不能 `use super::*`：gpui 的 `test` 宏会遮蔽标准库 #[test]。
     use super::{
-        ArrowHeads, ArrowTip, Bounds, EllipseForm, Editor, Fill, Handle, Kind, Layers, LineStyle, Point, RING_RATIO, ROUNDED_RADIUS,
-        RgbaImage, SECTOR_START, SECTOR_SWEEP, StylePatch, Tool, UiAction, annotations, edit, options_width, raster, text_input_colors,
+        ArrowHeads, ArrowTip, Bounds, EllipseForm, Editor, Fill, Handle, Kind, Layers, LineStyle, Mods, Point, RING_RATIO, ROUNDED_RADIUS,
+        RgbaImage, SECTOR_START, SECTOR_SWEEP, StylePatch, Tool, UiAction, annotations, edit, options_width, prefs, raster, text_input_colors,
     };
+    use snap_core::annotations::{Blend, Caps, NumberStyle, Region};
 
     const CROP: Bounds = Bounds { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
     fn p(x: f64, y: f64) -> Point {
@@ -2344,16 +3083,16 @@ mod tests {
     fn drawing_a_rectangle_commits_one_history_step() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Rectangle);
-        e.begin(p(10.0, 10.0), 6.0, None, false);
-        e.drag(p(30.0, 40.0));
-        e.drag(p(50.0, 60.0));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(30.0, 40.0), false);
+        e.drag(p(50.0, 60.0), false);
         assert!(e.finish(false).is_none());
         assert_eq!(e.shapes().len(), 1);
         assert_eq!((e.shapes()[0].end.x, e.shapes()[0].end.y), (50.0, 60.0));
         assert!(e.can_undo() && !e.interacting());
         // 单击（无拖动）不产生图形。
         e.set_tool(Tool::Ellipse);
-        e.begin(p(150.0, 80.0), 6.0, None, false);
+        e.begin(p(150.0, 80.0), 6.0, None, Mods::default());
         e.finish(false);
         assert_eq!(e.shapes().len(), 1);
         e.undo();
@@ -2366,27 +3105,27 @@ mod tests {
     fn geometry_tools_select_existing_shapes_and_move_them_within_crop() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Rectangle);
-        e.begin(p(10.0, 10.0), 6.0, None, false);
-        e.drag(p(50.0, 50.0));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(50.0, 50.0), false);
         e.finish(false);
         // 矩形工具点在已有矩形上 → 选中并移动，而不是新画一个。
-        e.begin(p(30.0, 30.0), 6.0, None, false);
+        e.begin(p(30.0, 30.0), 6.0, None, Mods::default());
         assert_eq!(e.selected, Some(0));
-        e.drag(p(500.0, 30.0));
+        e.drag(p(500.0, 30.0), false);
         e.finish(false);
         assert_eq!(e.shapes().len(), 1);
         assert_eq!(e.shapes()[0].end.x, 200.0);
         // Alt 叠加绘制。
-        e.begin(p(170.0, 20.0), 6.0, None, true);
-        e.drag(p(190.0, 40.0));
+        e.begin(p(170.0, 20.0), 6.0, None, Mods { draw: true, ..Mods::default() });
+        e.drag(p(190.0, 40.0), false);
         e.finish(false);
         assert_eq!(e.shapes().len(), 2);
         // 手柄缩放与删除。
         e.select(Some(1));
         let handle = e.handle_at(p(190.0, 40.0), 4.0);
         assert_eq!(handle, Some(Handle::SE));
-        e.begin(p(190.0, 40.0), 6.0, handle, false);
-        e.drag(p(195.0, 90.0));
+        e.begin(p(190.0, 40.0), 6.0, handle, Mods::default());
+        e.drag(p(195.0, 90.0), false);
         e.finish(false);
         assert_eq!(e.shapes()[1].end.y, 90.0);
         e.select(Some(1));
@@ -2398,22 +3137,25 @@ mod tests {
     fn pen_polyline_and_eraser_semantics() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Pen);
-        e.begin(p(10.0, 10.0), 6.0, None, false);
-        e.drag(p(10.2, 10.2));
-        e.drag(p(20.0, 20.0));
-        e.drag(p(30.0, 10.0));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(10.2, 10.2), false);
+        e.drag(p(20.0, 20.0), false);
+        e.drag(p(30.0, 10.0), false);
+        assert_eq!(e.draft.as_ref().unwrap().points.len(), 3, "不足 1 像素的移动不记点");
         e.finish(false);
-        assert_eq!(e.shapes()[0].points.len(), 3);
+        // 松开时平滑：拐角变圆，两端不动。
+        let pen = &e.shapes()[0];
+        assert_eq!((pen.points[0].x, pen.end.x, pen.end.y), (10.0, 30.0, 10.0));
         e.set_tool(Tool::Polyline);
-        e.begin(p(50.0, 50.0), 6.0, None, false);
+        e.begin(p(50.0, 50.0), 6.0, None, Mods::default());
         assert!(e.finish(false).is_none());
         assert!(e.interacting(), "折线松开后继续添加点");
-        e.begin(p(80.0, 60.0), 6.0, None, false);
-        e.begin(p(90.0, 90.0), 6.0, None, false);
+        e.begin(p(80.0, 60.0), 6.0, None, Mods::default());
+        e.begin(p(90.0, 90.0), 6.0, None, Mods::default());
         e.finish(true);
         assert_eq!(e.shapes()[1].points.len(), 3);
         e.set_tool(Tool::Eraser);
-        e.begin(p(20.0, 20.0), 6.0, None, false);
+        e.begin(p(20.0, 20.0), 6.0, None, Mods::default());
         assert_eq!(e.shapes().len(), 1);
         assert!(matches!(e.shapes()[0].kind, Kind::Polyline));
     }
@@ -2423,12 +3165,12 @@ mod tests {
         let source = RgbaImage::from_pixel(200, 100, image::Rgba([10, 200, 30, 255]));
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Mosaic);
-        e.begin(p(10.0, 10.0), 6.0, None, false);
-        e.drag(p(60.0, 50.0));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(60.0, 50.0), false);
         let job = e.finish(false).expect("mosaic needs raster");
         assert!(e.pending && job.fonts().is_none());
         // 栅格化期间锁定，不响应新的绘制。
-        e.begin(p(100.0, 10.0), 6.0, None, false);
+        e.begin(p(100.0, 10.0), 6.0, None, Mods::default());
         assert!(e.draft.as_ref().is_some_and(|d| matches!(d.kind, Kind::Mosaic)));
         let result = job.run(&source, None);
         e.complete(job, result);
@@ -2437,7 +3179,7 @@ mod tests {
         annotations::validate(e.shapes(), 200, 100).unwrap();
         // 序号从 1 起连续编号。
         e.set_tool(Tool::Number);
-        e.begin(p(150.0, 50.0), 6.0, None, false);
+        e.begin(p(150.0, 50.0), 6.0, None, Mods::default());
         let job = e.finish(false).expect("number needs raster");
         assert_eq!(job.shape.text.as_deref(), Some("1"));
         assert_eq!(job.fonts(), Some((None, true)));
@@ -2452,23 +3194,23 @@ mod tests {
     fn arrow_text_commits_arrow_alone_when_text_is_empty() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::ArrowText);
-        e.begin(p(10.0, 50.0), 6.0, None, false);
-        e.drag(p(120.0, 50.0));
+        e.begin(p(10.0, 50.0), 6.0, None, Mods::default());
+        e.drag(p(120.0, 50.0), false);
         assert!(e.finish(false).is_none());
         assert!(e.text.as_ref().is_some_and(|t| t.arrow.is_some()));
         assert!(e.finish_text("  ").is_none());
         assert_eq!(e.shapes().len(), 1);
         assert!(matches!(e.shapes()[0].kind, Kind::Arrow));
         // 有文字时返回栅格化任务，提交后两层一起追加。
-        e.begin(p(10.0, 80.0), 6.0, None, true);
-        e.drag(p(120.0, 80.0));
+        e.begin(p(10.0, 80.0), 6.0, None, Mods { draw: true, ..Mods::default() });
+        e.drag(p(120.0, 80.0), false);
         e.finish(false);
         let job = e.finish_text("说明").expect("text needs raster");
         assert_eq!(job.fonts(), Some((Some("sans".into()), false)));
         let mut text = job.shape.clone();
         text.end = Point { x: text.start.x + 40.0, y: text.start.y + 20.0 };
         text.raster = Some("x".into());
-        e.complete(job, Ok(text));
+        e.complete(job, Ok((text).into()));
         assert_eq!(e.shapes().len(), 3);
         let t = &e.shapes()[2];
         assert!(((t.start.x + t.end.x) / 2.0 - 65.0).abs() < 1e-9, "文字按箭头中点居中");
@@ -2479,16 +3221,16 @@ mod tests {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Spotlight);
         for x in [10.0, 100.0] {
-            e.begin(p(x, 10.0), 6.0, None, false);
-            e.drag(p(x + 40.0, 50.0));
+            e.begin(p(x, 10.0), 6.0, None, Mods::default());
+            e.drag(p(x + 40.0, 50.0), false);
             e.finish(false);
         }
         assert_eq!(e.style.color, "#000000");
         assert!(e.style(StylePatch::Opacity(0.35)).is_none());
         assert!(e.shapes().iter().all(|s| s.opacity == 0.35));
         e.set_tool(Tool::Line);
-        e.begin(p(10.0, 90.0), 6.0, None, false);
-        e.drag(p(100.0, 90.0));
+        e.begin(p(10.0, 90.0), 6.0, None, Mods::default());
+        e.drag(p(100.0, 90.0), false);
         e.finish(false);
         e.select(Some(2));
         assert!(e.style(StylePatch::Width(8.0)).is_none());
@@ -2504,8 +3246,8 @@ mod tests {
         layers.update(&e);
         assert!(layers.base().is_none() && layers.draft().is_none());
         e.set_tool(Tool::Line);
-        e.begin(p(120.0, 60.0), 6.0, None, false);
-        e.drag(p(180.0, 90.0));
+        e.begin(p(120.0, 60.0), 6.0, None, Mods::default());
+        e.drag(p(180.0, 90.0), false);
         layers.update(&e);
         let draft = layers.draft().expect("draft layer");
         assert!(draft.x >= 100 && draft.width <= 200);
@@ -2533,7 +3275,7 @@ mod tests {
         assert_eq!(e.open_group, None);
         assert_eq!(e.group_tools[5], Tool::Blur);
         e.ui(UiAction::OpenGroup(1));
-        e.begin(p(5.0, 5.0), 6.0, None, false);
+        e.begin(p(5.0, 5.0), 6.0, None, Mods::default());
         assert_eq!(e.open_group, None, "在画布上按下关闭下拉");
     }
 
@@ -2542,14 +3284,14 @@ mod tests {
         let mut e = Editor::new(Bounds { x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, vec![]);
         let mut layers = Layers::default();
         e.set_tool(Tool::Spotlight);
-        e.begin(p(20.0, 20.0), 6.0, None, false);
-        e.drag(p(80.0, 60.0));
+        e.begin(p(20.0, 20.0), 6.0, None, Mods::default());
+        e.drag(p(80.0, 60.0), false);
         layers.update(&e);
         let base = layers.base().expect("拖动中应有聚光灯预览");
         assert_eq!((base.width, base.height), (200, 100));
         // 继续拖动时预览跟着更新。
         let before = std::sync::Arc::as_ptr(&base.image);
-        e.drag(p(120.0, 80.0));
+        e.drag(p(120.0, 80.0), false);
         layers.update(&e);
         assert_ne!(std::sync::Arc::as_ptr(&layers.base().expect("预览").image), before);
     }
@@ -2558,14 +3300,14 @@ mod tests {
     fn each_text_draft_gets_a_new_id_even_before_the_previous_one_is_rasterized() {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Text);
-        e.begin(p(10.0, 10.0), 6.0, None, false);
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
         let first = e.text.as_ref().expect("text draft").id;
         // 提交后栅格化尚未完成，草稿仍在；完成后结束草稿。
         let job = e.finish_text("123").expect("raster job");
         assert_eq!(e.text.as_ref().map(|t| t.id), Some(first));
         let shape = job.shape.clone();
-        e.complete(job, Ok(shape));
-        assert!(e.text.is_none());        e.begin(p(40.0, 40.0), 6.0, None, false);
+        e.complete(job, Ok((shape).into()));
+        assert!(e.text.is_none());        e.begin(p(40.0, 40.0), 6.0, None, Mods::default());
         let second = e.text.as_ref().expect("second text draft");
         assert_ne!(second.id, first, "新文字草稿必须换新输入框");
         assert_eq!(second.shape.text.as_deref(), Some(""));
@@ -2577,8 +3319,8 @@ mod tests {
         e.set_tool(Tool::Rectangle);
         assert!(e.style(StylePatch::LineStyle(LineStyle::Dashed)).is_none());
         assert!(e.style(StylePatch::Fill(Fill::Translucent)).is_none());
-        e.begin(p(10.0, 10.0), 6.0, None, false);
-        e.drag(p(60.0, 50.0));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(60.0, 50.0), false);
         e.finish(false);
         let rect = &e.shapes()[0];
         assert_eq!((rect.line_style, rect.fill, rect.corner_radius), (LineStyle::Dashed, Fill::Translucent, 0.0));
@@ -2594,8 +3336,8 @@ mod tests {
         // 箭头沿用线型，填充与圆角不写入不支持的类型。
         e.set_tool(Tool::Arrow);
         e.style(StylePatch::ArrowHeads(ArrowHeads::Both));
-        e.begin(p(100.0, 80.0), 6.0, None, false);
-        e.drag(p(180.0, 80.0));
+        e.begin(p(100.0, 80.0), 6.0, None, Mods::default());
+        e.drag(p(180.0, 80.0), false);
         e.finish(false);
         let arrow = &e.shapes()[1];
         assert_eq!((arrow.line_style, arrow.arrow_heads, arrow.fill, arrow.corner_radius), (LineStyle::Dashed, ArrowHeads::Both, Fill::None, 0.0));
@@ -2624,8 +3366,8 @@ mod tests {
         e.set_tool(Tool::Ellipse);
         assert!(e.style(StylePatch::EllipseForm(EllipseForm::Sector)).is_none());
         assert_eq!(e.style.ellipse_form(), EllipseForm::Sector);
-        e.begin(p(20.0, 20.0), 6.0, None, false);
-        e.drag(p(80.0, 80.0));
+        e.begin(p(20.0, 20.0), 6.0, None, Mods::default());
+        e.drag(p(80.0, 80.0), false);
         e.finish(false);
         let pie = &e.shapes()[0];
         assert_eq!((pie.arc_start, pie.arc_sweep, pie.inner_ratio), (SECTOR_START, SECTOR_SWEEP, 0.0));
@@ -2634,8 +3376,8 @@ mod tests {
         e.select(Some(0));
         let end = edit::handles(&e.shapes()[0], 24.0).into_iter().find(|(h, _)| *h == Handle::ArcEnd).unwrap().1;
         assert_eq!(e.handle_at(end, 6.0), Some(Handle::ArcEnd));
-        e.begin(end, 6.0, Some(Handle::ArcEnd), false);
-        e.drag(p(80.0, 51.0));
+        e.begin(end, 6.0, Some(Handle::ArcEnd), Mods::default());
+        e.drag(p(80.0, 51.0), false);
         e.finish(false);
         assert_eq!(e.shapes()[0].arc_sweep, 90.0);
         e.style(StylePatch::EllipseForm(EllipseForm::Sector));
@@ -2646,9 +3388,9 @@ mod tests {
         // 旋转手柄在上边中点上方 4 倍容差处；拖动一次是一步历史，归零也是一步。
         let knob = p(50.0, 20.0 - 24.0);
         assert_eq!(e.handle_at(knob, 6.0), Some(Handle::Rotate));
-        e.begin(knob, 6.0, Some(Handle::Rotate), false);
-        e.drag(p(80.0, 50.0));
-        e.drag(p(90.0, 50.0));
+        e.begin(knob, 6.0, Some(Handle::Rotate), Mods::default());
+        e.drag(p(80.0, 50.0), false);
+        e.drag(p(90.0, 50.0), false);
         e.finish(false);
         assert_eq!(e.shapes()[0].rotation, 90.0);
         annotations::validate(e.shapes(), 200, 100).unwrap();
@@ -2661,8 +3403,8 @@ mod tests {
         assert_eq!(e.shapes()[0].rotation, 90.0);
         // 其他图形不接受形态与归零。
         e.set_tool(Tool::Rectangle);
-        e.begin(p(120.0, 10.0), 6.0, None, false);
-        e.drag(p(150.0, 40.0));
+        e.begin(p(120.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(150.0, 40.0), false);
         e.finish(false);
         assert_eq!((e.shapes()[1].arc_sweep, e.shapes()[1].inner_ratio), (0.0, 0.0));
         annotations::validate(e.shapes(), 200, 100).unwrap();
@@ -2673,8 +3415,8 @@ mod tests {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Arrow);
         e.style(StylePatch::ArrowTip(ArrowTip::Solid));
-        e.begin(p(20.0, 60.0), 6.0, None, false);
-        e.drag(p(110.0, 60.0));
+        e.begin(p(20.0, 60.0), 6.0, None, Mods::default());
+        e.drag(p(110.0, 60.0), false);
         e.finish(false);
         assert_eq!(e.shapes()[0].arrow_tip, ArrowTip::Solid);
         // 两个弯曲手柄在三等分点；拖第一个弯曲，一步历史。
@@ -2683,8 +3425,8 @@ mod tests {
         assert_eq!(e.handle_at(p(50.0, 60.0), 6.0), Some(Handle::Bend1));
         assert_eq!(e.handle_at(p(80.0, 60.0), 6.0), Some(Handle::Bend2));
         assert_eq!(e.handle_at(p(110.0, 60.0), 6.0), Some(Handle::End));
-        e.begin(p(50.0, 60.0), 6.0, Some(Handle::Bend1), false);
-        e.drag(p(50.0, 30.0));
+        e.begin(p(50.0, 60.0), 6.0, Some(Handle::Bend1), Mods::default());
+        e.drag(p(50.0, 30.0), false);
         e.finish(false);
         let [m1, _] = edit::curve_handles(&e.shapes()[0]);
         assert!((m1.x - 50.0).abs() < 1e-9 && (m1.y - 30.0).abs() < 1e-9);
@@ -2695,7 +3437,7 @@ mod tests {
         assert!(!e.begin_bend(p(150.0, 20.0), 6.0));
         assert!(e.begin_bend(p(65.0, 60.0), 6.0));
         assert_eq!(e.selected, Some(0));
-        e.drag(p(65.0, 90.0));
+        e.drag(p(65.0, 90.0), false);
         e.finish(false);
         let bent = &e.shapes()[0];
         assert!(bent.control.is_some() && bent.control2.is_some());
@@ -2716,7 +3458,7 @@ mod tests {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Text);
         e.style(StylePatch::TextBackground(true));
-        e.begin(p(40.0, 30.0), 6.0, None, false);
+        e.begin(p(40.0, 30.0), 6.0, None, Mods::default());
         let draft = e.text.as_ref().expect("text draft").shape.clone();
         // 颜色板上的颜色填充背景，字色取对比色；输入框用背景色垫底。
         assert_eq!((draft.background.as_deref(), draft.color.as_str()), (Some("#ef4444"), "#ffffff"));
@@ -2729,7 +3471,7 @@ mod tests {
         let mut done = job.shape.clone();
         done.end = Point { x: done.start.x + 60.0, y: done.start.y + 40.0 };
         done.raster = Some("x".into());
-        e.complete(job, Ok(done));
+        e.complete(job, Ok((done).into()));
         let before = e.shapes()[0].start;
         e.set_tool(Tool::Edit);
         e.select(Some(0));
@@ -2760,13 +3502,13 @@ mod tests {
         let mut e = Editor::new(CROP, vec![]);
         e.set_tool(Tool::Text);
         e.style(StylePatch::Bold(true));
-        e.begin(p(40.0, 30.0), 6.0, None, false);
+        e.begin(p(40.0, 30.0), 6.0, None, Mods::default());
         assert!(e.text.as_ref().expect("text draft").shape.bold);
         let job = e.finish_text("Hi").expect("raster job");
         let mut done = job.shape.clone();
         done.end = Point { x: done.start.x + 60.0, y: done.start.y + 40.0 };
         done.raster = Some("x".into());
-        e.complete(job, Ok(done));
+        e.complete(job, Ok((done).into()));
         e.set_tool(Tool::Edit);
         e.select(Some(0));
         assert!(e.style.bold && !e.style.italic);
@@ -2790,4 +3532,166 @@ mod tests {
         assert!(e.style(StylePatch::ResetRotation).is_none());
         assert_eq!(e.shapes()[0].rotation, 0.0);
     }
-}
+
+    #[test]
+    fn shift_snaps_lines_squares_and_pen_segments() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Line);
+        e.begin(p(10.0, 10.0), 6.0, None, Mods { shift: true, ..Mods::default() });
+        e.drag(p(60.0, 14.0), true);
+        e.finish(false);
+        assert_eq!(e.shapes()[0].end.y, 10.0, "接近水平时吸附成水平线");
+        e.set_tool(Tool::Rectangle);
+        e.begin(p(100.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(130.0, 50.0), true);
+        e.finish(false);
+        let r = &e.shapes()[1];
+        assert_eq!((r.end.x - r.start.x, r.end.y - r.start.y), (40.0, 40.0), "Shift 拖出正方形");
+        // 画笔：手绘几笔后按住 Shift，拉出一段水平直线；松开时平滑但端点不变。
+        e.set_tool(Tool::Pen);
+        e.begin(p(10.0, 60.0), 6.0, None, Mods::default());
+        e.drag(p(14.0, 62.0), false);
+        e.drag(p(18.0, 60.0), false);
+        e.drag(p(60.0, 63.0), true);
+        e.drag(p(90.0, 61.0), true);
+        let draft = e.draft.clone().unwrap();
+        assert_eq!(draft.points.len(), 4, "直线段只保留起点与随鼠标替换的终点");
+        assert_eq!(*draft.points.last().map(|q| (q.x, q.y)).as_ref().unwrap(), (90.0, 60.0));
+        e.finish(false);
+        let pen = &e.shapes()[2];
+        assert_eq!((pen.points[0].x, pen.points[0].y), (10.0, 60.0));
+        assert_eq!((pen.end.x, pen.end.y), (90.0, 60.0));
+        annotations::validate(e.shapes(), 200, 100).unwrap();
+    }
+
+    #[test]
+    fn copy_drag_appends_a_moved_copy_and_keeps_the_original() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Rectangle);
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(40.0, 40.0), false);
+        e.finish(false);
+        let copy = Mods { copy: true, ..Mods::default() };
+        // 单击不复制。
+        e.begin(p(25.0, 25.0), 6.0, None, copy);
+        e.finish(false);
+        assert_eq!(e.shapes().len(), 1);
+        e.begin(p(25.0, 25.0), 6.0, None, copy);
+        assert_eq!(e.editing_index(), None, "拖动副本时原标注仍画在底层");
+        e.drag(p(85.0, 35.0), false);
+        e.finish(false);
+        assert_eq!(e.shapes().len(), 2);
+        assert_eq!(e.shapes()[0].start.x, 10.0);
+        assert_eq!(e.shapes()[1].start.x, 70.0);
+        assert_eq!(e.selected, Some(1));
+        e.undo();
+        assert_eq!(e.shapes().len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_number_renumbers_the_rest_in_one_step() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Number);
+        e.style(StylePatch::NumberStyle(NumberStyle::Roman));
+        for x in [20.0, 60.0, 100.0] {
+            let job = e.begin(p(x, 50.0), 6.0, None, Mods::default());
+            assert!(job.is_none());
+            let job = e.finish(false).expect("number raster");
+            assert_eq!(job.shape.number_style, NumberStyle::Roman);
+            let done = annotations::Annotation { raster: Some("x".into()), ..job.shape.clone() };
+            e.complete(job, Ok(done.into()));
+        }
+        e.select(Some(0));
+        let job = e.remove().expect("renumber job");
+        assert_eq!(job.shape.text.as_deref(), Some("1"));
+        assert_eq!(job.extra.len(), 1);
+        assert_eq!(job.extra[0].text.as_deref(), Some("2"));
+        let version = e.version;
+        let done = annotations::Annotation { raster: Some("y".into()), ..job.shape.clone() };
+        let extra = annotations::Annotation { raster: Some("z".into()), ..job.extra[0].clone() };
+        e.complete(job, Ok(super::Done { shape: done, extra: vec![extra] }));
+        let values: Vec<_> = e.shapes().iter().map(|s| s.text.clone().unwrap()).collect();
+        assert_eq!(values, vec!["1", "2"]);
+        assert_eq!(e.version, version + 1, "删除与补号是一步历史");
+        e.undo();
+        assert_eq!(e.shapes().len(), 3);
+    }
+
+    #[test]
+    fn regions_brushes_blend_and_polyline_ends_apply_to_new_shapes() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Highlighter);
+        e.style(StylePatch::Region(Region::Ellipse));
+        e.style(StylePatch::Blend(Blend::Multiply));
+        e.begin(p(10.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(60.0, 40.0), false);
+        e.finish(false);
+        let h = &e.shapes()[0];
+        assert!(h.points.is_empty() && h.region == Region::Ellipse && h.blend == Blend::Multiply);
+        // 画笔马赛克：单击就落一笔，范围按笔刷外扩并裁在选区内，交给栅格化。
+        e.set_tool(Tool::Mosaic);
+        e.style(StylePatch::Region(Region::Brush));
+        e.style(StylePatch::Brush(20.0));
+        e.begin(p(5.0, 50.0), 6.0, None, Mods::default());
+        let job = e.finish(false).expect("filter raster");
+        assert_eq!((job.shape.brush, job.shape.start.x, job.shape.end.x), (20.0, 0.0, 15.0));
+        e.complete(job, Err("stop".into()));
+        // 范围形状按工具分别记住：马赛克换成画笔不影响荧光笔。
+        assert_eq!(e.style.region(Kind::Highlighter), Region::Ellipse);
+        assert_eq!(e.style.region(Kind::Blur), Region::Brush);
+        e.set_tool(Tool::Polyline);
+        e.style(StylePatch::Smooth(true));
+        e.style(StylePatch::Caps(Caps::Both));
+        e.style(StylePatch::LineStyle(LineStyle::Wavy));
+        e.begin(p(10.0, 80.0), 6.0, None, Mods::default());
+        e.begin(p(50.0, 60.0), 6.0, None, Mods::default());
+        e.begin(p(90.0, 66.0), 6.0, None, Mods { shift: true, ..Mods::default() });
+        e.finish(true);
+        let line = e.shapes().last().unwrap();
+        assert!(line.smooth && line.caps == Caps::Both && line.line_style == LineStyle::Wavy);
+        assert_eq!(line.points[2].y, 60.0, "Shift 点击按 45° 吸附成水平");
+        // 波浪线不套用到矩形。
+        e.set_tool(Tool::Rectangle);
+        e.begin(p(120.0, 10.0), 6.0, None, Mods::default());
+        e.drag(p(150.0, 30.0), false);
+        e.finish(false);
+        assert_eq!(e.shapes().last().unwrap().line_style, LineStyle::Solid);
+        annotations::validate(&e.shapes()[..1], 200, 100).unwrap();
+        annotations::validate(&e.shapes()[1..], 200, 100).unwrap();
+    }
+
+    #[test]
+    fn picker_tips_palette_and_color_memory() {
+        let mut e = Editor::new(CROP, vec![]);
+        e.set_tool(Tool::Arrow);
+        e.ui(UiAction::Pick);
+        assert!(e.picking);
+        assert!(e.pick([0x12, 0x34, 0x56]).is_none());
+        assert!(!e.picking && e.style.color == "#123456");
+        // 箭头记住了这个颜色：换到画笔再回来仍是它。
+        e.set_tool(Tool::Pen);
+        e.style(StylePatch::Color("#22c55e".into()));
+        e.set_tool(Tool::Arrow);
+        assert_eq!(e.style.color, "#123456");
+        e.set_tool(Tool::Pen);
+        assert_eq!(e.style.color, "#22c55e");
+        // 笔尖：单击使用，右键保存当前粗细。
+        e.ui(UiAction::UseTip(3));
+        assert_eq!(e.style.width, super::prefs().tips[3]);
+        e.style(StylePatch::Width(7.0));
+        e.ui(UiAction::SaveTip(0));
+        assert_eq!(super::prefs().tips[0], 7.0);
+        // 色板：导入分享文本、拖动排序、加入当前颜色。
+        e.ui(UiAction::ImportPalette("#111111, #222222, #333333".into()));
+        e.ui(UiAction::MoveColor(2, 0));
+        assert_eq!(super::prefs().colors, vec!["#333333", "#111111", "#222222"]);
+        e.ui(UiAction::AddColor);
+        assert_eq!(super::prefs().colors.last().map(String::as_str), Some("#22c55e"));
+        e.ui(UiAction::ImportPalette("no colors".into()));
+        assert!(e.error.is_some());
+        e.ui(UiAction::ResetPalette);
+        assert_eq!(super::prefs().colors, prefs::Prefs::default().colors);
+        // 滚轮按 5% 调不透明度。
+        e.ui(UiAction::OpacityStep(-0.05));
+        assert!((e.style.opacity - 0.95).abs() < 1e-9);
+    }}

@@ -47,8 +47,10 @@ const ITEM_HEIGHT: f32 = 28.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const OPACITIES: [f32; 4] = [1.0, 0.8, 0.6, 0.4];
 /// 工具栏完整显示所需宽度（逻辑像素）：移动 + 7 个工具分组 + 撤销/重做 + 缩放、选择文字、识别、处理、
-/// 置顶、保存、关闭、复制。选择文字模式下多一个“高亮”按钮，另加 [`TEXT_BUTTON_WIDTH`]。
-const TOOLBAR_WIDTH: f32 = 712.0;
+/// 置顶、保存、关闭、复制，以及展开 / 折叠工具的按钮。选择文字模式下多一个“高亮”按钮，另加 [`TEXT_BUTTON_WIDTH`]。
+const TOOLBAR_WIDTH: f32 = 744.0;
+/// 展开全部工具比按分组显示多出的宽度：17 个工具（30 + 间距 2）共 542，7 个分组（6 组带 14 宽的下拉箭头）共 306。
+const EXPANDED_EXTRA: f32 = 236.0;
 /// 工具栏一个图标按钮占的宽度（30 + 间距）。
 const TEXT_BUTTON_WIDTH: f32 = 32.0;
 /// 选中文字的底色：主题强调色 #3b5bdb，约 35% 不透明，下面的文字仍清晰可读。
@@ -137,7 +139,8 @@ struct Mirror {
 
 /// 镜像换帧的结果：换下的旧画面（交给贴图窗口释放纹理）与窗口尺寸是否变化。
 struct MirrorTick {
-    retired: Option<Arc<RenderImage>>,
+    /// 被替换的画面与（正片叠底重绘时）旧标注图层，由窗口释放纹理。
+    retired: Vec<Arc<RenderImage>>,
     own: Option<AnyWindowHandle>,
     resized: bool,
 }
@@ -272,7 +275,7 @@ fn create_with(
             let crop = image_bounds(&image);
             let editor = Editor::new(crop, annotations.clone());
             // 截图时画的标注随贴图带过来：创建时就画出图层，否则要等下一次编辑才显示。
-            let mut layers = Layers::default();
+            let mut layers = Layers::with_backdrop(image.clone());
             layers.update(&editor);
             let pin = cx.new(|cx| {
                 // 关闭（非退出）时存入“已关闭”历史，供“恢复关闭的贴图”使用。
@@ -328,6 +331,7 @@ fn create_with(
             pin.update(cx, |pin, cx| {
                 pin.schedule_frame(cx);
                 pin.schedule_mirror(cx);
+                pin.auto_text_select(cx);
                 pin.remember_place(window);
                 pin._bounds = Some(cx.observe_window_bounds(window, |pin: &mut Pin, window, cx| {
                     pin.remember_place(window);
@@ -1062,6 +1066,9 @@ struct TextSelect {
     selection: Option<Selection>,
     /// 按下落在文字上、正在拖选；双击取词、三击取行后拖动不再改成逐字选择。
     dragging: bool,
+    /// 贴图打开时自动进入（见 [`Pin::auto_text_select`]），不是用户点的：识别完成或失败都不提示，
+    /// 双击文字以外仍关闭贴图，Esc 没有选区时直接关闭贴图，用起来和普通贴图一样。
+    auto: bool,
 }
 
 pub struct Pin {
@@ -1231,7 +1238,7 @@ impl Pin {
                     let pin = this.clone();
                     let _ = cx.update(|cx| {
                         own.update(cx, |_, window, cx| {
-                            if let Some(old) = tick.retired {
+                            for old in tick.retired {
                                 cx.drop_image(old, Some(window));
                             }
                             // 窗口尺寸变了：贴图窗口按新画面重新计算大小。
@@ -1252,7 +1259,7 @@ impl Pin {
     /// 换上镜像抓到的一帧。返回 None 表示镜像已停止。最小化或选择文字时保留当前画面；
     /// 连续失败时停止并提示。窗口尺寸变化时，没有标注就跟着换成新尺寸，有标注则停止（标注坐标与尺寸绑定）。
     fn mirror_frame(&mut self, grabbed: Result<Option<RgbaImage>, String>, cx: &mut Context<Self>) -> Option<MirrorTick> {
-        let idle = MirrorTick { retired: None, own: self.own, resized: false };
+        let idle = MirrorTick { retired: Vec::new(), own: self.own, resized: false };
         let mirror = self.mirror.as_mut().filter(|m| m.running)?;
         let image = match grabbed {
             Ok(image) => {
@@ -1286,12 +1293,17 @@ impl Pin {
         if resized {
             self.editor.crop = image_bounds(&self.image);
         }
+        // 镜像时底图逐帧变化：只有含正片叠底荧光笔的底层依赖底图，update 只在那时重绘。
+        self.layers.set_backdrop(Some(self.image.clone()));
+        self.layers.update(&self.editor);
         // 画面变了：识别过的文字层作废（选择文字时不会走到这里）。
         self.image_serial = self.image_serial.wrapping_add(1);
         self.text_cache = None;
         let old = std::mem::replace(&mut self.frame, frame);
         cx.notify();
-        Some(MirrorTick { retired: Some(old), own: self.own, resized })
+        let mut retired = vec![old];
+        retired.extend(self.layers.take_retired());
+        Some(MirrorTick { retired, own: self.own, resized })
     }
 
     fn stop_mirror(&mut self, message: &'static str, cx: &mut Context<Self>) {
@@ -1675,6 +1687,7 @@ impl Pin {
                     pin.mirror = None;
                     pin.editor.crop = image_bounds(&pin.image);
                     pin.editor.reset(shapes);
+                    pin.layers.set_backdrop(Some(pin.image.clone()));
                     pin.layers.update(&pin.editor);
                     pin.image_changed(cx);
                     cx.notify();
@@ -1805,18 +1818,20 @@ impl Pin {
         let margin = px(shadow_size(&self.appearance.shadow).1);
         let outer = window.bounds();
         let pin = Bounds::new(outer.origin + point(margin, margin), size(outer.size.width - margin * 2.0, outer.size.height - margin * 2.0));
-        // 分组下拉展开时窗口向下加高，容纳下拉列表。
-        let extra = if self.editor.open_group.is_some() { TOOLBAR_POPOVER } else { 0.0 };
+        // 分组下拉或色板菜单展开时窗口向下加高，容纳下拉列表。
+        let extra = if self.editor.open_group.is_some() || self.editor.palette_open { TOOLBAR_POPOVER } else { 0.0 };
         // 窗口贴合工具栏：工具行 40 + 上下边距；选了标注工具时多一行样式条（行距 6）。
         let options = self.annotating && !(self.editor.tool == Tool::Edit && self.editor.selected.is_none());
         // 文字、矩形、箭头的样式条比工具行宽，按样式条估算宽度加宽；工具栏随贴图状态变化重新定位时一并更新。
         // 选择文字模式时工具行多一个按钮。
         let text_button = if self.text_select.is_some() { TEXT_BUTTON_WIDTH } else { 0.0 };
+        // 展开全部工具时工具行更宽（展开状态与截图工具栏共用，见 annotate::expanded）。
+        let row = TOOLBAR_WIDTH + if annotate::expanded() { EXPANDED_EXTRA } else { 0.0 };
         let width = text_button
             + if options {
-                (TOOLBAR_WIDTH + 72.0).max(annotate::options_width(&self.editor) + 32.0)
+                (row + 72.0).max(annotate::options_width(&self.editor) + 32.0)
             } else {
-                TOOLBAR_WIDTH + 32.0
+                row + 32.0
             };
         let height = 40.0 + if options { 46.0 } else { 0.0 } + extra;
         // 窗口比工具条大一圈透明边距放阴影；定位按工具条本身计算。
@@ -1928,10 +1943,7 @@ impl Pin {
                 e.set_tool(tool);
                 None
             }
-            Action::Ui(ui) => {
-                e.ui(ui);
-                None
-            }
+            Action::Ui(ui) => e.ui(ui),
             Action::Undo => {
                 e.undo();
                 None
@@ -1940,10 +1952,7 @@ impl Pin {
                 e.redo();
                 None
             }
-            Action::Delete => {
-                e.remove();
-                None
-            }
+            Action::Delete => e.remove(),
             Action::Clear => {
                 e.clear();
                 None
@@ -1967,22 +1976,33 @@ impl Pin {
             return;
         }
         // Windows/Linux 按住 Ctrl，macOS 按住 ⌥ 拖动即拖出内容。
+        // 标注模式下 Ctrl/⌘ 按在已有标注上是拖动复制标注，不拖出贴图内容。
+        let scale = window.scale_factor();
+        let p = self.to_point(event.position, scale);
+        let (w, _) = PinLayout::load().displayed(self.image.width(), self.image.height(), self.zoom);
+        let tolerance = 6.0 * f64::from(scale) * f64::from(self.image.width()) / f64::from(w.max(1));
+        let copy_modifier = if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control };
+        let copying = copy_modifier && self.annotating && !self.locked && self.editor.hit(p, tolerance).is_some();
         let drag_modifier = if cfg!(target_os = "macos") { event.modifiers.alt } else { event.modifiers.control };
-        if drag_modifier && !self.locked && !self.click_through {
+        if drag_modifier && !copying && !self.locked && !self.click_through {
             // macOS / Linux 由根元素的元素拖拽接管（render 里按修饰键挂上），这里不拖动窗口。
             if cfg!(windows) {
                 self.drag_out(cx);
             }
             return;
         }
-        let scale = window.scale_factor();
-        let p = self.to_point(event.position, scale);
+        // 容差按屏幕 6 逻辑像素换算到图像像素（见上方）。
         let crop = image_bounds(&self.image);
         let inside = crop.contains(p);
-        // 容差按屏幕 6 逻辑像素换算到图像像素。
-        let (w, _) = PinLayout::load().displayed(self.image.width(), self.image.height(), self.zoom);
-        let tolerance = 6.0 * f64::from(scale) * f64::from(self.image.width()) / f64::from(w.max(1));
         if self.press_text(p, tolerance, event.click_count, event.modifiers.shift, cx) {
+            return;
+        }
+        // 吸管：单击贴图取该处颜色，不绘制。
+        if self.annotating && !self.locked && inside && self.editor.picking {
+            let (x, y) = (p.x.floor().max(0.0) as u32, p.y.floor().max(0.0) as u32);
+            let job = self.image.get_pixel_checked(x, y).and_then(|pixel| self.editor.pick([pixel[0], pixel[1], pixel[2]]));
+            self.run(job, cx);
+            self.after_edit(window, cx);
             return;
         }
         if self.annotating && !self.locked {
@@ -2007,14 +2027,18 @@ impl Pin {
                     self.after_edit(window, cx);
                     return;
                 }
-                self.editor.begin(p, tolerance, handle, event.modifiers.alt);
+                let mods = annotate::Mods { draw: event.modifiers.alt, copy: copying, shift: event.modifiers.shift };
+                let job = self.editor.begin(p, tolerance, handle, mods);
+                self.run(job, cx);
                 self.after_edit(window, cx);
                 return;
             }
         }
         // 双击图片关闭贴图。锁定、标注和选择文字时双击另有用途或需要防误触，不关闭；
         // 只认图片区域，连点工具栏按钮不会关掉贴图。
-        if event.click_count >= 2 && inside && !self.locked && !self.annotating && self.text_select.is_none() {
+        // 自动进入的选择文字模式不算用户主动操作，双击文字以外仍关闭（按在文字上已由 press_text 处理）。
+        let selecting = self.text_select.as_ref().is_some_and(|mode| !mode.auto);
+        if event.click_count >= 2 && inside && !self.locked && !self.annotating && !selecting {
             window.remove_window();
             return;
         }
@@ -2042,7 +2066,7 @@ impl Pin {
             return;
         }
         let p = self.to_point(event.position, window.scale_factor());
-        self.editor.drag(p);
+        self.editor.drag(p, event.modifiers.shift);
         self.layers.update(&self.editor);
         for image in self.layers.take_retired() {
             cx.drop_image(image, Some(window));
@@ -2108,12 +2132,24 @@ impl Pin {
         let editable = !self.locked && !self.busy;
         match key {
             "escape" if self.menu.is_some() => self.close_menu(window, cx),
+            "escape" if self.editor.picking => {
+                self.editor.picking = false;
+                cx.notify();
+            }
             "escape" if self.editor.interacting() => {
                 self.editor.abort();
                 self.after_edit(window, cx);
             }
             // 选择文字模式中先退出模式，再按一次才关闭贴图。
-            "escape" if self.text_select.is_some() => self.leave_text_select(cx),
+            // 自动进入时 Esc 先清掉选区，没有选区就直接关闭贴图；主动进入的先退出模式。
+            "escape" if self.text_select.as_ref().is_some_and(|mode| mode.auto && mode.selection.is_some()) => {
+                if let Some(mode) = self.text_select.as_mut() {
+                    mode.selection = None;
+                    mode.dragging = false;
+                }
+                cx.notify();
+            }
+            "escape" if self.text_select.as_ref().is_some_and(|mode| !mode.auto) => self.leave_text_select(cx),
             "escape" => window.remove_window(),
             "t" if !command && !keystroke.modifiers.alt => self.toggle_text_select(window, cx),
             "a" if command && self.text_select.is_some() => self.select_all_text(cx),
@@ -2132,7 +2168,8 @@ impl Pin {
                 self.after_edit(window, cx);
             }
             "delete" | "backspace" if editable => {
-                self.editor.remove();
+                let job = self.editor.remove();
+                self.run(job, cx);
                 self.after_edit(window, cx);
             }
             "enter" if self.editor.tool == Tool::Polyline && self.editor.draft.is_some() => {
@@ -2239,12 +2276,31 @@ impl Pin {
         self.annotating = false;
         self.editor.select(None);
         let ready = cached.is_some();
-        self.text_select = Some(TextSelect { layer: cached, selection: None, dragging: false });
+        self.text_select = Some(TextSelect { layer: cached, selection: None, dragging: false, auto: false });
         if !ready {
             self.recognize_text(cx);
         }
         log::info!("event=gpui.pin_text_select_entered cached={ready}");
         self.after_edit(window, cx);
+    }
+
+    /// 贴图打开后默认就能选择文字（issue #158，与 PixPin 一致）：在后台识别，识别完成后按在文字上即可拖选、
+    /// Ctrl+C 复制，按在别处照常拖动贴图。只在所选引擎离线返回文字位置时开启（在线 OCR 不返回位置，
+    /// 也不应在用户没要求时上传图片）；实时镜像与动图逐帧换画面，不自动识别。
+    fn auto_text_select(&mut self, cx: &mut Context<Self>) {
+        if self.text_select.is_some() || self.mirror.is_some() || self.animation.is_some() || self.click_through {
+            return;
+        }
+        if !matches!(snap_core::recognition::locates_text(&crate::shell::settings(cx)), Ok(true)) {
+            return;
+        }
+        let cached = self.text_cache.as_ref().filter(|(serial, _)| *serial == self.image_serial).map(|(_, layer)| layer.clone());
+        let ready = cached.is_some();
+        self.text_select = Some(TextSelect { layer: cached, selection: None, dragging: false, auto: true });
+        if !ready {
+            self.recognize_text(cx);
+        }
+        log::info!("event=gpui.pin_text_select_auto cached={ready}");
     }
 
     fn leave_text_select(&mut self, cx: &mut Context<Self>) {
@@ -2303,14 +2359,18 @@ impl Pin {
                 self.text_cache = Some((serial, layer.clone()));
                 if let Some(mode) = self.text_select.as_mut().filter(|mode| mode.layer.is_none()) {
                     mode.layer = Some(layer);
-                    let message = self.text("已识别 {0} 行文字").replace("{0}", &count.to_string());
-                    self.flash(message, cx);
+                    if !mode.auto {
+                        let message = self.text("已识别 {0} 行文字").replace("{0}", &count.to_string());
+                        self.flash(message, cx);
+                    }
                 }
             }
-            // 失败只在仍等待结果时提示并退出模式；用户已退出模式就不再打扰。
+            // 失败只在仍等待结果时提示并退出模式；用户已退出模式、或是自动进入的就不打扰。
             Err(message) if waiting => {
-                self.text_select = None;
-                self.flash_for(message, 3000, cx);
+                let auto = self.text_select.take().is_some_and(|mode| mode.auto);
+                if !auto {
+                    self.flash_for(message, 3000, cx);
+                }
             }
             Err(_) => {}
         }
@@ -2634,7 +2694,7 @@ impl Pin {
         let view = cx.entity();
         let text = |key: &'static str| self.text(key);
         let disabled = self.locked || self.busy;
-        let props = ToolbarProps { editor: &self.editor, active: self.annotating, disabled, compact: true, grouped: true, collapsible: false, popover_up: false, text: &text };
+        let props = ToolbarProps { editor: &self.editor, active: self.annotating, disabled, compact: true, grouped: !annotate::expanded(), collapsible: true, popover_up: false, can_pick: true, text: &text };
         let host = annotate::Host { view: &view, window, dispatch: Self::remote_action };
         let selecting = self.text_select.is_some();
         let leading = vec![
@@ -2644,9 +2704,14 @@ impl Pin {
                         if pin.editor.interacting() || pin.editor.pending {
                             return;
                         }
+                        let was_annotating = pin.annotating;
                         pin.leave_text_select(cx);
                         pin.annotating = false;
                         pin.editor.select(None);
+                        // 标注完回到移动模式时恢复默认的选择文字；主动退出选择文字时不再自动打开。
+                        if was_annotating {
+                            pin.auto_text_select(cx);
+                        }
                         pin.after_edit(window, cx);
                     })
                 }))

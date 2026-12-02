@@ -336,35 +336,61 @@ fn encode(image: &RgbaImage) -> Result<String, String> {
     Ok(raster)
 }
 
-/// 序号：144×144 实心圆 + 居中数字；浅色底配深色字，深色底配白字。
+/// 序号：144×144 的底板 + 居中文字。实心圆与方块配黑白中对比更强的字色；圆环与无底板时字用标注颜色。
+/// 罗马数字、字母与中文较长，按宽度缩小字号，始终放进底板内。
 fn number_image(shape: &Annotation, fonts: &Fonts) -> Result<RgbaImage, String> {
-    let text = shape.text.as_deref().unwrap_or_default();
-    if !text
+    use super::{Badge, NumberStyle};
+    let digits = shape.text.as_deref().unwrap_or_default();
+    let Some(value) = digits
         .parse::<u16>()
-        .is_ok_and(|value| (1..=999).contains(&value) && value.to_string() == text)
-    {
+        .ok()
+        .filter(|value| (1..=999).contains(value) && value.to_string() == digits)
+    else {
         return Err("序号须为 1～999。".into());
-    }
+    };
+    let label = super::number_label(value, shape.number_style);
+    let text = label.as_str();
     let rgb = parse_color(&shape.color)?;
     let mut image = RgbaImage::new(144, 144);
     for (x, y, pixel) in image.enumerate_pixels_mut() {
-        let distance = (f64::from(x) + 0.5 - 72.0).hypot(f64::from(y) + 0.5 - 72.0);
-        let coverage = (70.0 + 0.5 - distance).clamp(0.0, 1.0);
+        let (px, py) = (f64::from(x) + 0.5 - 72.0, f64::from(y) + 0.5 - 72.0);
+        let distance = px.hypot(py);
+        let coverage = match shape.badge {
+            Badge::Circle => (70.5 - distance).clamp(0.0, 1.0),
+            // 圆环 12 像素粗：外缘与实心圆相同，内缘向内收。
+            Badge::Ring => (70.5 - distance).clamp(0.0, 1.0).min((distance - 57.5).clamp(0.0, 1.0)),
+            // 圆角方块：半边长 66、圆角 26，按有符号距离抗锯齿。
+            Badge::Square => {
+                let (qx, qy) = (px.abs() - 40.0, py.abs() - 40.0);
+                let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 26.0;
+                (0.5 - outside).clamp(0.0, 1.0)
+            }
+            Badge::Bare => 0.0,
+        };
         if coverage > 0.0 {
             *pixel = Rgba([rgb[0], rgb[1], rgb[2], (coverage * 255.0).round() as u8]);
         }
     }
-    let ink = super::contrast_ink(rgb);
-    let size = if text.len() == 3 { 60.0 } else { 76.0 };
+    let ink = match shape.badge {
+        Badge::Circle | Badge::Square => super::contrast_ink(rgb),
+        Badge::Ring | Badge::Bare => rgb,
+    };
     let stack = fonts.stack("bold")?;
-    let width: f64 = text
-        .chars()
-        .map(|c| advance(&stack, c, size))
-        .sum::<Result<f64, _>>()?;
+    let measure = |size: f64| -> Result<f64, String> { text.chars().map(|c| advance(&stack, c, size)).sum() };
+    // 两位以内的阿拉伯数字沿用旧字号；其余按可用宽度（圆环内缘约 104，无底板可到 132）缩小，最小 24。
+    let room = if shape.badge == Badge::Bare { 132.0 } else { 104.0 };
+    let mut size = if digits.len() == 3 && shape.number_style == NumberStyle::Decimal { 60.0 } else { 76.0 };
+    let measured = measure(size)?;
+    if measured > room {
+        size = (size * room / measured).max(24.0);
+    }
+    let width = measure(size)?;
     let font = glyph_font(&stack, text.chars().next().unwrap_or('1'))?;
     let scaled = font.as_scaled(em_scale(font, size));
-    // 数字没有下伸部：数字高度约 0.7 em，让其中线落在 y=76，与前端 middle 基线视觉一致。
-    let glyph_top = 76.0 + size * 0.35 - f64::from(scaled.ascent());
+    // 数字与大写字母没有下伸部，字高约 0.7 em；中文字面更高，约 0.84 em。让字面中线落在 y=76，
+    // 与前端 middle 基线视觉一致。
+    let face = if shape.number_style == NumberStyle::Chinese { 0.42 } else { 0.35 };
+    let glyph_top = 76.0 + size * face - f64::from(scaled.ascent());
     let mut layer = RgbaImage::new(144, 144);
     draw_text(
         &mut layer,
@@ -374,12 +400,18 @@ fn number_image(shape: &Annotation, fonts: &Fonts) -> Result<RgbaImage, String> 
         (72.0 - width / 2.0, glyph_top),
         ink,
     )?;
-    // 数字压在圆上：按覆盖率混入字色，圆的透明边缘保持不变。
+    // 文字压在底板上：实心底板按覆盖率混入字色，底板的透明边缘保持不变；
+    // 圆环与无底板时字落在透明处，按普通叠加写入不透明度。
+    let solid = matches!(shape.badge, super::Badge::Circle | super::Badge::Square);
     for (base, glyph) in image.pixels_mut().zip(layer.pixels()) {
         let a = f64::from(glyph[3]) / 255.0;
-        for channel in 0..3 {
-            base[channel] = (f64::from(glyph[channel]) * a + f64::from(base[channel]) * (1.0 - a))
-                .round() as u8;
+        if solid {
+            for channel in 0..3 {
+                base[channel] = (f64::from(glyph[channel]) * a + f64::from(base[channel]) * (1.0 - a))
+                    .round() as u8;
+            }
+        } else {
+            super::blend(base, [glyph[0], glyph[1], glyph[2]], a);
         }
     }
     Ok(image)
@@ -656,7 +688,11 @@ pub fn rasterize(
         }
         Kind::Text => text_image(shape, crop, fonts)?,
         _ => {
+            // 画笔形态的范围按笔刷外扩，靠近边缘时会伸出原图，先裁回原图内。
             let b = bounds(shape);
+            let (right, bottom) = (b.right().min(f64::from(source.width())), b.bottom().min(f64::from(source.height())));
+            let (x, y) = (b.x.max(0.0), b.y.max(0.0));
+            let b = Bounds { x, y, width: (right - x).max(0.0), height: (bottom - y).max(0.0) };
             if b.width < 1.0 || b.height < 1.0 || source.width() == 0 || source.height() == 0 {
                 return Err("文字或滤镜范围为空。".into());
             }
@@ -733,6 +769,13 @@ mod tests {
             outline: None,
             bold: false,
             italic: false,
+            region: Default::default(),
+            brush: 0.0,
+            blend: Default::default(),
+            smooth: false,
+            caps: Default::default(),
+            number_style: Default::default(),
+            badge: Default::default(),
         }
     }
     const CROP: Bounds = Bounds {
@@ -909,6 +952,31 @@ mod tests {
     }
 
     #[test]
+    fn number_styles_fit_their_badges() {
+        use crate::annotations::{Badge, NumberStyle};
+        let mut s = shape(Kind::Number, (0.0, 0.0), (36.0, 36.0));
+        (s.text, s.color) = (Some("999".into()), "#2563eb".into());
+        let image = |s: &Annotation| number_image(s, &fonts()).unwrap();
+        // 实心圆角上透明；圆角方块的 (20, 20) 在方块内、在圆外；圆环中间留空。
+        let circle = image(&s);
+        assert_eq!(circle.get_pixel(20, 20)[3], 0);
+        s.badge = Badge::Square;
+        assert_eq!(image(&s).get_pixel(20, 20)[3], 255);
+        s.badge = Badge::Ring;
+        let ring = image(&s);
+        assert_eq!(ring.get_pixel(8, 72)[3], 255, "圆环的环身");
+        assert_eq!(ring.get_pixel(72, 20)[3], 0, "圆环内部、文字上方留空");
+        // 罗马数字最长（CMXCIX）也缩小放进底板，不会画出 144 像素的边界。
+        (s.badge, s.number_style) = (Badge::Bare, NumberStyle::Roman);
+        let bare = image(&s);
+        assert!(bare.pixels().any(|p| p[3] > 0 && p.0[..3] == [0x25, 0x63, 0xeb]), "无底板时字用标注颜色");
+        assert!((0..144).all(|y| bare.get_pixel(0, y)[3] == 0 && bare.get_pixel(143, y)[3] == 0));
+        s.number_style = NumberStyle::Letter;
+        let out = rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts(), false).unwrap();
+        validate(&[out], 100, 100).unwrap();
+    }
+
+    #[test]
     fn numbers_keep_geometry_and_validate() {
         let mut s = shape(Kind::Number, (10.0, 10.0), (46.0, 46.0));
         s.text = Some("12".into());
@@ -1004,6 +1072,13 @@ mod system_tests {
                 outline: None,
                 bold: false,
                 italic: false,
+                region: Default::default(),
+                brush: 0.0,
+                blend: Default::default(),
+                smooth: false,
+                caps: Default::default(),
+                number_style: Default::default(),
+                badge: Default::default(),
             };
             let crop = Bounds {
                 x: 0.0,

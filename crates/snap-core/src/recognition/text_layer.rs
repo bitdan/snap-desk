@@ -381,6 +381,13 @@ pub fn highlighter_marks(rects: &[Rect], color: &str, opacity: f64, width: u32, 
                 outline: None,
                 bold: false,
                 italic: false,
+                region: Default::default(),
+                brush: 0.0,
+                blend: Default::default(),
+                smooth: false,
+                caps: Default::default(),
+                number_style: Default::default(),
+                badge: Default::default(),
             }
         })
         .collect()
