@@ -45,8 +45,8 @@ auto-launch = "=0.6.0"
 semver = "1"
 # 应用更新包签名校验（minisign）。
 minisign-verify = "0.3"
-# 资源下载与更新检查的单线程运行时与超时。
-tokio = { version = "1", features = ["rt", "time"] }
+# 资源下载、更新检查与翻译共享网络线程的单线程运行时与超时（net：运行时需要 IO 驱动）。
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 [dev-dependencies]
 # 测试用编码器生成码图；只在编译测试时启用，不进入应用。

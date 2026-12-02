@@ -27,6 +27,8 @@ struct ShelfState {
     window: Option<WindowHandle<ShelfView>>,
     /// Some 表示截图期间临时隐藏，值为截图前是否展开。
     suspended: Option<bool>,
+    /// 顶部悬停采样任务：只在开启暂存架与顶部悬停时存在，关闭时丢弃即停止，空闲时不再唤醒主线程。
+    hover: Option<Task<()>>,
 }
 impl Global for ShelfState {}
 
@@ -34,7 +36,7 @@ fn path() -> Option<PathBuf> {
     crate::shell::settings_dir().map(|dir| dir.join("shelf.json"))
 }
 
-/// 读取 `shelf.json` 并启动顶部悬停采样（只在开启时检查光标，主线程每 100 毫秒一次）。
+/// 读取 `shelf.json`；开启顶部悬停时启动悬停采样。
 pub fn init(cx: &mut App) {
     let path = path();
     let prefs = path
@@ -49,38 +51,77 @@ pub fn init(cx: &mut App) {
         path,
         window: None,
         suspended: None,
+        hover: None,
     });
-    cx.spawn(async move |cx| {
-        let mut since: Option<std::time::Instant> = None;
-        let mut armed = true;
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let hovering = cx.update(|cx| {
-                let enabled = cx
-                    .try_global::<ShelfState>()
-                    .and_then(|s| s.prefs.as_ref().ok())
-                    .is_some_and(|p| p.settings.enabled && p.settings.top_hover);
-                (enabled && !crate::capture::active(cx)).then(|| at_top_center(cx))
-            });
-            match hovering {
-                Some(true) => {
-                    let started = since.get_or_insert_with(std::time::Instant::now);
-                    if armed && started.elapsed() >= Duration::from_millis(350) {
-                        armed = false;
-                        cx.update(|cx| show(cx, 0));
-                    }
+    sync_hover(cx);
+}
+
+/// 光标离各显示器顶边超过这个距离时放慢采样；靠近或正在计时时按 100 毫秒采样。
+const NEAR_TOP: f32 = 160.0;
+const FAST_POLL: Duration = Duration::from_millis(100);
+const SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// 按当前设置启动或停止顶部悬停采样（主线程）。
+fn sync_hover(cx: &mut App) {
+    let wanted = cx
+        .try_global::<ShelfState>()
+        .and_then(|s| s.prefs.as_ref().ok())
+        .is_some_and(|p| p.settings.enabled && p.settings.top_hover);
+    let Some(state) = cx.try_global::<ShelfState>() else {
+        return;
+    };
+    if wanted == state.hover.is_some() {
+        return;
+    }
+    let task = wanted.then(|| cx.spawn(async move |cx| hover_loop(cx).await));
+    cx.global_mut::<ShelfState>().hover = task;
+}
+
+/// 光标在顶边中央停留 0.35 秒后展开；离开顶边中央后才再次触发，避免停着不动时反复展开。
+async fn hover_loop(cx: &mut AsyncApp) {
+    let mut since: Option<std::time::Instant> = None;
+    let mut armed = true;
+    let mut wait = FAST_POLL;
+    loop {
+        cx.background_executor().timer(wait).await;
+        let sample = cx.update(|cx| (!crate::capture::active(cx)).then(|| sample(cx)));
+        wait = FAST_POLL;
+        match sample {
+            Some(Sample { hovering: true, .. }) => {
+                let started = since.get_or_insert_with(std::time::Instant::now);
+                if armed && started.elapsed() >= Duration::from_millis(350) {
+                    armed = false;
+                    cx.update(|cx| show(cx, 0));
                 }
-                Some(false) => {
-                    since = None;
-                    armed = true;
-                }
-                None => since = None,
             }
+            Some(Sample { hovering: false, near }) => {
+                since = None;
+                armed = true;
+                if !near {
+                    wait = SLOW_POLL;
+                }
+            }
+            None => since = None,
         }
-    })
-    .detach();
+    }
+}
+
+struct Sample {
+    /// 停在顶边中央。
+    hovering: bool,
+    /// 离所在显示器顶边不远，下一次需要快速采样。
+    near: bool,
+}
+
+fn sample(cx: &App) -> Sample {
+    let Some(cursor) = crate::native::cursor_point() else {
+        return Sample { hovering: false, near: false };
+    };
+    let near = cx.displays().iter().any(|display| {
+        let bounds = display.bounds();
+        bounds.contains(&cursor) && cursor.y - bounds.origin.y <= px(NEAR_TOP)
+    });
+    Sample { hovering: near && at_top_center(cx), near }
 }
 
 /// 光标是否停在所在显示器顶边（2 像素内）的中央 160 像素范围。
@@ -317,6 +358,7 @@ fn update(
     change(&mut next)?;
     next.save(&path)?;
     cx.global_mut::<ShelfState>().prefs = Ok(next);
+    sync_hover(cx);
     Ok(())
 }
 

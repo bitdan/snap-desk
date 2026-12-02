@@ -407,17 +407,8 @@ impl Translator {
         self.fill_output(String::new(), cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // 每次翻译用临时运行时发请求。
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|_| "无法初始化翻译网络客户端。".to_string())?
-                        .block_on(recognition::providers::translate(&ai, &request, &keys))
-                })
-                .await;
+            // 请求在 core 的共享网络线程上执行，连接跨次复用。
+            let result = recognition::providers::spawn_translate(ai, request, keys).await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != generation {
                     return;

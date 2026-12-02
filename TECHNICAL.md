@@ -123,12 +123,12 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 Cargo.toml             # workspace 根；Cargo.lock 与 target/ 在仓库根目录
 apps/desktop-gpui/     # 桌面应用（主程序 snap-desk-gpui，打包时复制为 snap-desk）
   src/shell.rs         # 启动组装、托盘、全局快捷键与单实例转发
-  src/capture.rs · selection.rs · magnifier.rs · scroll.rs · recording.rs  # 截图浮层、滚动截图与录屏
-  src/annotate.rs · live_annotate.rs  # 标注
+  src/capture*.rs · selection.rs · magnifier.rs · scroll.rs · recording.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出）、滚动截图与录屏
+  src/annotate*.rs · live_annotate.rs  # 标注（annotate_layers 预览图层、annotate_toolbar 工具栏）
   src/pins.rs · native.rs              # 桌面贴图与平台窗口能力
   src/clipboard*.rs · shelf.rs         # 剪贴板历史与顶部暂存架
   src/recognition*.rs · translation_window.rs  # OCR、二维码 / 条形码与翻译
-  src/settings_*.rs    # 设置窗口各分类页
+  src/settings_*.rs    # 设置窗口（settings_window.rs 外壳与共用控件，其余为各分类页）
   src/updater.rs       # 在线更新（portable.ps1 为独立 EXE 的替换脚本）
   assets/              # 界面图标与服务商品牌图
 crates/snap-core/      # 与界面无关的业务核心
