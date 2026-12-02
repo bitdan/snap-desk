@@ -5,7 +5,11 @@ mod terminology;
 
 use super::translation::AiSettings;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{
+    future::Future,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 /// 数组顺序就是 OCR 单元顺序；目标语言必须与用户确认的配置相同。
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,12 +77,7 @@ pub async fn translate(
         }
         secrets.push(String::new());
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(settings.timeout_seconds))
-        .build()
-        .map_err(|_| "无法初始化翻译网络客户端。")?;
+    let client = client(settings.timeout_seconds)?;
     let count = secrets.len();
     let mut result = Err("不支持此翻译引擎。".to_string());
     for (index, secret) in secrets.iter().enumerate() {
@@ -95,6 +94,60 @@ pub async fn translate(
         }
     }
     result
+}
+
+/// 在共享网络线程上翻译，可在任何执行器中等待（GPUI 执行器不是 tokio）。
+/// 连接池随客户端跨请求保留，连续翻译不必每次重新建立 TLS 连接。
+pub fn spawn_translate(
+    settings: AiSettings,
+    request: TranslationRequest,
+    keys: Vec<String>,
+) -> impl Future<Output = Result<Vec<String>, String>> + Send + 'static {
+    let task = runtime().map(|handle| handle.spawn(async move { translate(&settings, &request, &keys).await }));
+    async move {
+        task?
+            .await
+            .map_err(|_| "翻译请求意外中断。".to_string())?
+    }
+}
+
+/// 翻译请求共用的单线程 tokio 运行时：首次翻译时在专用线程上启动，空闲时线程挂起，不占 CPU。
+fn runtime() -> Result<&'static tokio::runtime::Handle, String> {
+    static HANDLE: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "无法初始化翻译网络客户端。".to_string())?;
+            let handle = runtime.handle().clone();
+            std::thread::Builder::new()
+                .name("translation-net".into())
+                .spawn(move || runtime.block_on(std::future::pending::<()>()))
+                .map_err(|_| "无法初始化翻译网络客户端。".to_string())?;
+            Ok(handle)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// 按超时设置复用的翻译客户端；超时改变时重建（旧连接池随旧客户端释放）。
+fn client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
+    static CLIENT: Mutex<Option<(u64, reqwest::Client)>> = Mutex::new(None);
+    let mut cached = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((timeout, client)) = cached.as_ref() {
+        if *timeout == timeout_seconds {
+            return Ok(client.clone());
+        }
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_seconds))
+        .build()
+        .map_err(|_| "无法初始化翻译网络客户端。")?;
+    *cached = Some((timeout_seconds, client.clone()));
+    Ok(client)
 }
 
 /// 错误只保留状态码，不回传可能含原文或凭证的服务正文；禁止重试和重定向。
