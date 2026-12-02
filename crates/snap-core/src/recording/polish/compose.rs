@@ -1,0 +1,345 @@
+//! 美化画面合成：背景 → 阴影 → 圆角画面 → 光标与点击波纹，全部在 CPU 上用 BGRA 完成。
+//!
+//! 背景与阴影整段只生成一次（[`Composer::new`]），每帧复制底图后按镜头视野双线性采样录制画面，
+//! 画面层按行分块多线程处理。光标图像按缩放与倾斜做逆映射采样，热点对准光标位置。
+use super::{camera::View, Background, Params};
+use crate::recording::{cursor_track::CursorShape, frame::BgraImage};
+
+/// 内置渐变：左上 → 右下两色（RGB）。
+pub const GRADIENTS: [([u8; 3], [u8; 3]); 4] = [
+    ([0x4f, 0x46, 0xe5], [0x06, 0xb6, 0xd4]),
+    ([0xf9, 0x73, 0x16], [0xec, 0x48, 0x99]),
+    ([0x0f, 0x17, 0x2a], [0x33, 0x41, 0x55]),
+    ([0x22, 0xc5, 0x5e], [0x14, 0xb8, 0xa6]),
+];
+const SHADOW_ALPHA: f64 = 0.45;
+const RIPPLE_COLOR: [u8; 3] = [0x3b, 0x82, 0xf6];
+
+/// 画面在画布中的位置与圆角（输出像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub canvas: (u32, u32),
+    /// 内框左上角与宽高；与录制画面同宽高比。
+    pub inner: (f64, f64, f64, f64),
+    pub radius: f64,
+}
+
+impl Layout {
+    pub fn new(size: (u32, u32), params: &Params) -> Self {
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        let pad = params.padding.clamp(0.0, 0.25) * w.min(h);
+        // 两边留白后按原宽高比缩放，居中放置。
+        let scale = ((w - 2.0 * pad) / w).min((h - 2.0 * pad) / h).max(0.1);
+        let (iw, ih) = (w * scale, h * scale);
+        let radius = params.radius.clamp(0.0, 0.1) * w.min(h);
+        Self { canvas: size, inner: ((w - iw) / 2.0, (h - ih) / 2.0, iw, ih), radius: radius.min(iw.min(ih) / 2.0) }
+    }
+
+    /// 录制画面坐标 → 输出坐标。
+    pub fn to_output(&self, view: &View, source: (f64, f64), point: (f64, f64)) -> (f64, f64) {
+        let (vx, vy, vw, vh) = view.rect(source);
+        let (ix, iy, iw, ih) = self.inner;
+        (ix + (point.0 - vx) * iw / vw, iy + (point.1 - vy) * ih / vh)
+    }
+
+    /// 圆角矩形在 (x, y) 像素中心的覆盖率（0–1），边缘抗锯齿。
+    fn coverage(&self, x: f64, y: f64) -> f64 {
+        let (ix, iy, iw, ih) = self.inner;
+        let r = self.radius;
+        let edge = |v: f64, lo: f64, hi: f64| (v - lo + 0.5).min(hi - v + 0.5).clamp(0.0, 1.0);
+        let inside = edge(x, ix, ix + iw).min(edge(y, iy, iy + ih));
+        if r <= 0.0 || inside <= 0.0 {
+            return inside;
+        }
+        let cx = x.clamp(ix + r, ix + iw - r);
+        let cy = y.clamp(iy + r, iy + ih - r);
+        let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+        inside.min((r - d + 0.5).clamp(0.0, 1.0))
+    }
+}
+
+pub struct Composer {
+    pub layout: Layout,
+    /// 背景与阴影（BGRA）。
+    base: Vec<u8>,
+    threads: usize,
+}
+
+impl Composer {
+    pub fn new(size: (u32, u32), params: &Params) -> Self {
+        let layout = Layout::new(size, params);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let mut base = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let color = match params.background {
+                    Background::Solid(color) => color,
+                    Background::Gradient(index) => {
+                        let (a, b) = GRADIENTS[index % GRADIENTS.len()];
+                        let u = (x as f64 / w.max(1) as f64 + y as f64 / h.max(1) as f64) / 2.0;
+                        let mix = |i: usize| (f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * u).round() as u8;
+                        [mix(0), mix(1), mix(2)]
+                    }
+                };
+                base[(y * w + x) * 4..][..4].copy_from_slice(&[color[2], color[1], color[0], 255]);
+            }
+        }
+        if params.shadow {
+            let shadow = shadow_mask(&layout, w, h);
+            for (pixel, alpha) in base.chunks_exact_mut(4).zip(shadow) {
+                let keep = 1.0 - f64::from(alpha) * SHADOW_ALPHA;
+                for channel in &mut pixel[..3] {
+                    *channel = (f64::from(*channel) * keep).round() as u8;
+                }
+            }
+        }
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
+        Self { layout, base, threads }
+    }
+
+    /// 合成一帧：底图 + 按视野采样的录制画面（圆角外透出底图）。
+    pub fn render(&self, source: &BgraImage, view: &View, out: &mut BgraImage) {
+        let (w, h) = self.layout.canvas;
+        if out.width != w || out.height != h {
+            *out = BgraImage::new(w, h);
+        }
+        out.data.copy_from_slice(&self.base);
+        let size = (f64::from(source.width), f64::from(source.height));
+        let (vx, vy, vw, vh) = view.rect(size);
+        let (ix, iy, iw, ih) = self.layout.inner;
+        let (kx, ky) = (vw / iw, vh / ih);
+        let row_bytes = w as usize * 4;
+        let first = iy.floor().max(0.0) as usize;
+        let last = ((iy + ih).ceil() as usize).min(h as usize);
+        let (x0, x1) = (ix.floor().max(0.0) as usize, ((ix + iw).ceil() as usize).min(w as usize));
+        // 每列的采样位置与权重整帧相同，只算一次：(左像素, 右像素, 右侧权重 0–256)。
+        let (sw, sh) = (source.width as i64, source.height as i64);
+        let axis = |p: f64, origin: f64, k: f64, start: f64, limit: i64| {
+            let s = start + (p + 0.5 - origin) * k - 0.5;
+            let lo = s.floor();
+            let weight = ((s - lo) * 256.0).round() as u32;
+            let lo = lo as i64;
+            (lo.clamp(0, limit - 1) as usize, (lo + 1).clamp(0, limit - 1) as usize, weight)
+        };
+        let columns: Vec<(usize, usize, u32)> = (x0..x1).map(|x| axis(x as f64, ix, kx, vx, sw)).collect();
+        // 只有距内框边缘不足圆角半径（加 1 像素抗锯齿）的位置需要算覆盖率。
+        let r = self.layout.radius + 1.0;
+        let rows = &mut out.data[first * row_bytes..last * row_bytes];
+        let per_thread = (last - first).div_ceil(self.threads).max(1);
+        let stride = source.width as usize * 4;
+        std::thread::scope(|scope| {
+            for (chunk_index, chunk) in rows.chunks_mut(per_thread * row_bytes).enumerate() {
+                let (layout, columns) = (&self.layout, &columns);
+                scope.spawn(move || {
+                    for (offset, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                        let y = first + chunk_index * per_thread + offset;
+                        let py = y as f64 + 0.5;
+                        let (top, bottom, fy) = axis(y as f64, iy, ky, vy, sh);
+                        let (top, bottom) = (&source.data[top * stride..][..stride], &source.data[bottom * stride..][..stride]);
+                        let edge_row = py < iy + r || py > iy + ih - r;
+                        for (column, &(left, right, fx)) in columns.iter().enumerate() {
+                            let x = x0 + column;
+                            let px = x as f64 + 0.5;
+                            let cover = if edge_row || px < ix + r || px > ix + iw - r { layout.coverage(px, py) } else { 1.0 };
+                            if cover <= 0.0 {
+                                continue;
+                            }
+                            let pixel = &mut row[x * 4..x * 4 + 4];
+                            for c in 0..3 {
+                                let mix = |line: &[u8]| u32::from(line[left * 4 + c]) * (256 - fx) + u32::from(line[right * 4 + c]) * fx;
+                                let value = ((mix(top) * (256 - fy) + mix(bottom) * fy + 32_768) >> 16) as u8;
+                                pixel[c] = if cover >= 1.0 { value } else { (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8 };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// 画光标：`at` 为热点的输出位置，`scale` 为相对原始光标的倍率，`tilt` 为倾斜角度（度）。
+    pub fn draw_cursor(&self, out: &mut BgraImage, shape: &CursorShape, at: (f64, f64), scale: f64, tilt: f64) {
+        if scale <= 0.0 {
+            return;
+        }
+        let (sin, cos) = tilt.to_radians().sin_cos();
+        let (hx, hy) = (f64::from(shape.hotspot.0), f64::from(shape.hotspot.1));
+        // 光标四角经缩放、绕热点旋转后的外接框。
+        let corners = [(0.0, 0.0), (f64::from(shape.width), 0.0), (0.0, f64::from(shape.height)), (f64::from(shape.width), f64::from(shape.height))];
+        let mapped = corners.map(|(cx, cy)| {
+            let (dx, dy) = ((cx - hx) * scale, (cy - hy) * scale);
+            (at.0 + dx * cos - dy * sin, at.1 + dx * sin + dy * cos)
+        });
+        let min_x = mapped.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
+        let max_x = mapped.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil().min(f64::from(out.width)) as i64;
+        let min_y = mapped.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
+        let max_y = mapped.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil().min(f64::from(out.height)) as i64;
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                // 逆映射：输出像素中心 → 光标图像坐标。
+                let (dx, dy) = (x as f64 + 0.5 - at.0, y as f64 + 0.5 - at.1);
+                let (ux, uy) = ((dx * cos + dy * sin) / scale + hx - 0.5, (-dx * sin + dy * cos) / scale + hy - 0.5);
+                let [r, g, b, a] = sprite_sample(shape, ux, uy);
+                if a <= 0.0 {
+                    continue;
+                }
+                let index = (y as usize * out.width as usize + x as usize) * 4;
+                let pixel = &mut out.data[index..index + 4];
+                for (c, value) in [(0, b), (1, g), (2, r)] {
+                    pixel[c] = (value + f64::from(pixel[c]) * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// 点击波纹：从按下位置扩散的圆环，`progress` 0–1，`size` 为最大半径（输出像素）。
+    pub fn draw_ripple(&self, out: &mut BgraImage, center: (f64, f64), progress: f64, size: f64) {
+        if !(0.0..1.0).contains(&progress) {
+            return;
+        }
+        let radius = size * (0.25 + 0.75 * progress);
+        let thickness = (size * 0.12).max(1.5);
+        let alpha = 0.7 * (1.0 - progress);
+        let reach = radius + thickness;
+        let (x0, x1) = ((center.0 - reach).floor().max(0.0) as i64, ((center.0 + reach).ceil()).min(f64::from(out.width)) as i64);
+        let (y0, y1) = ((center.1 - reach).floor().max(0.0) as i64, ((center.1 + reach).ceil()).min(f64::from(out.height)) as i64);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = ((x as f64 + 0.5 - center.0).powi(2) + (y as f64 + 0.5 - center.1).powi(2)).sqrt();
+                let cover = (1.0 - (d - radius).abs() / (thickness / 2.0)).clamp(0.0, 1.0) * alpha;
+                if cover <= 0.0 {
+                    continue;
+                }
+                let index = (y as usize * out.width as usize + x as usize) * 4;
+                let pixel = &mut out.data[index..index + 4];
+                for (c, value) in [(0, RIPPLE_COLOR[2]), (1, RIPPLE_COLOR[1]), (2, RIPPLE_COLOR[0])] {
+                    pixel[c] = (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 光标图像双线性采样，返回预乘后的 [r, g, b]（0–255）与透明度（0–1）；图像外为透明。
+fn sprite_sample(shape: &CursorShape, x: f64, y: f64) -> [f64; 4] {
+    let (fx, fy) = (x.floor(), y.floor());
+    let (tx, ty) = (x - fx, y - fy);
+    let at = |px: i64, py: i64| -> [f64; 4] {
+        if px < 0 || py < 0 || px >= i64::from(shape.width) || py >= i64::from(shape.height) {
+            return [0.0; 4];
+        }
+        let i = (py as usize * shape.width as usize + px as usize) * 4;
+        let a = f64::from(shape.rgba[i + 3]) / 255.0;
+        [f64::from(shape.rgba[i]) * a, f64::from(shape.rgba[i + 1]) * a, f64::from(shape.rgba[i + 2]) * a, a]
+    };
+    let (x0, y0) = (fx as i64, fy as i64);
+    let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+    let mut out = [0.0; 4];
+    for i in 0..4 {
+        out[i] = (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty;
+    }
+    out
+}
+
+/// 阴影遮罩：内框下移少许后做三次盒式模糊（近似高斯），值 0–1。
+fn shadow_mask(layout: &Layout, w: usize, h: usize) -> Vec<f32> {
+    let offset = f64::from(layout.canvas.1) * 0.012;
+    let shifted = Layout { inner: (layout.inner.0, layout.inner.1 + offset, layout.inner.2, layout.inner.3), ..*layout };
+    let mut mask: Vec<f32> = (0..w * h)
+        .map(|i| shifted.coverage((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) as f32)
+        .collect();
+    let radius = ((w.min(h) as f64) * 0.012).round().max(1.0) as usize;
+    let mut scratch = vec![0f32; mask.len()];
+    for _ in 0..3 {
+        box_blur(&mask, &mut scratch, w, h, radius, true);
+        box_blur(&scratch, &mut mask, w, h, radius, false);
+    }
+    mask
+}
+
+/// 一维盒式模糊（滑动窗口求和）；`horizontal` 选择方向，边缘按零延伸。
+fn box_blur(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: usize, horizontal: bool) {
+    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
+    let index = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
+    let norm = 1.0 / (2 * radius + 1) as f32;
+    for line in 0..lines {
+        let mut sum = 0f32;
+        for i in 0..=radius.min(len - 1) {
+            sum += src[index(line, i)];
+        }
+        for i in 0..len {
+            dst[index(line, i)] = sum * norm;
+            if i + radius + 1 < len {
+                sum += src[index(line, i + radius + 1)];
+            }
+            if i >= radius {
+                sum -= src[index(line, i - radius)];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> Params {
+        Params { background: Background::Solid([10, 20, 30]), shadow: false, ..Params::default() }
+    }
+
+    #[test]
+    fn layout_keeps_aspect_and_padding() {
+        let layout = Layout::new((1000, 500), &Params { padding: 0.1, ..params() });
+        let (x, y, w, h) = layout.inner;
+        assert!((w / h - 2.0).abs() < 1e-9, "宽高比不变");
+        assert!((y - 50.0).abs() < 1e-9 && x > 0.0);
+        let full = View { center: (500.0, 250.0), scale: 1.0 };
+        assert_eq!(layout.to_output(&full, (1000.0, 500.0), (0.0, 0.0)), (x, y));
+    }
+
+    #[test]
+    fn renders_source_inside_and_background_outside_rounded_corners() {
+        let p = Params { padding: 0.1, radius: 0.05, ..params() };
+        let composer = Composer::new((200, 100), &p);
+        let mut source = BgraImage::new(200, 100);
+        for pixel in source.data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let mut out = BgraImage::new(1, 1);
+        composer.render(&source, &View { center: (100.0, 50.0), scale: 1.0 }, &mut out);
+        let at = |x: usize, y: usize| out.data[(y * 200 + x) * 4..][..3].to_vec();
+        assert_eq!(at(100, 50), [255, 255, 255], "中心是录制画面");
+        assert_eq!(at(1, 1), [30, 20, 10], "留白处是背景（BGRA）");
+        let (ix, iy, _, _) = composer.layout.inner;
+        assert_eq!(at(ix as usize, iy as usize), [30, 20, 10], "圆角外透出背景");
+    }
+
+    #[test]
+    fn zoomed_view_samples_the_focused_area() {
+        let composer = Composer::new((100, 100), &Params { padding: 0.0, radius: 0.0, ..params() });
+        let mut source = BgraImage::new(100, 100);
+        // 左半黑、右半白；放大 2× 看右半部分应全白。
+        for (i, pixel) in source.data.chunks_exact_mut(4).enumerate() {
+            let v = if i % 100 >= 50 { 255 } else { 0 };
+            pixel.copy_from_slice(&[v, v, v, 255]);
+        }
+        let mut out = BgraImage::new(100, 100);
+        composer.render(&source, &View { center: (75.0, 50.0), scale: 2.0 }, &mut out);
+        // 第 0 列采样到 x=49.75，正好跨黑白分界，双线性混合；其余列全白。
+        assert!(out.data.chunks_exact(4).enumerate().filter(|(i, _)| i % 100 != 0).all(|(_, p)| p[0] == 255));
+    }
+
+    #[test]
+    fn cursor_hotspot_lands_on_position_and_ripple_fades() {
+        let composer = Composer::new((50, 50), &params());
+        let mut out = BgraImage::new(50, 50);
+        let shape = CursorShape { width: 2, height: 2, hotspot: (0, 0), rgba: [255, 0, 0, 255].repeat(4) };
+        composer.draw_cursor(&mut out, &shape, (10.0, 10.0), 2.0, 0.0);
+        let at = |x: usize, y: usize| out.data[(y * 50 + x) * 4..][..3].to_vec();
+        assert_eq!(at(11, 11), [0, 0, 255], "热点右下方是光标（红，BGRA）；(10,10) 为抗锯齿边缘");
+        assert_eq!(at(9, 9), [0, 0, 0], "热点左上方不画");
+        let mut ripple = BgraImage::new(50, 50);
+        composer.draw_ripple(&mut ripple, (25.0, 25.0), 1.0, 10.0);
+        assert!(ripple.data.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "结束时不画");
+    }
+}

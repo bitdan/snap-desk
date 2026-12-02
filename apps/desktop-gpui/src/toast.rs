@@ -58,9 +58,14 @@ impl Render for Toast {
 
 /// 提示“已保存”，单击定位文件；同时只保留一个提示窗。
 pub fn saved(cx: &mut App, path: PathBuf) {
+    show(cx, "已保存，单击在文件夹中显示", path);
+}
+
+/// 显示一条提示（标题为界面词典键），单击在文件管理器中定位 `path`。
+pub fn show(cx: &mut App, title: &'static str, path: PathBuf) {
     dismiss(cx);
     let language = crate::shell::settings(cx).appearance.language;
-    let title = snap_core::i18n::for_language(&language, "已保存，单击在文件夹中显示").to_owned();
+    let title = snap_core::i18n::for_language(&language, title).to_owned();
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let display = cx.primary_display();
     let Some(area) = display.as_ref().map(|d| d.visible_bounds()) else {

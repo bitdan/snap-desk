@@ -26,6 +26,7 @@ mod selection;
 mod shell;
 mod shelf;
 mod theme;
+mod polish_export;
 mod toast;
 mod translation_window;
 mod single_instance;
