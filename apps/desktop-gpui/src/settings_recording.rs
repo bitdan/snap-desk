@@ -64,6 +64,15 @@ impl SettingsView {
             ),
             row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)),
         ];
+        let mut behavior = behavior;
+        // 美化录制：只在支持的平台显示；说明它会接管光标与点击效果。
+        if snap_core::recording::cursor_sampler::supported() {
+            behavior.push(row(
+                t("美化录制"),
+                Some(t("画面不带光标，另存光标轨道，录完可美化导出（仅 MP4，不含窗口录制）")),
+                self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v),
+            ));
+        }
         // 键鼠特效。
         let fx = &p.effects;
         let mut effects = Vec::new();

@@ -1,6 +1,6 @@
 //! 录屏流水线：帧采集、有界编码队列、音频提交和最终发布。
 use super::{
-    audio, capture, compositor, config::RecorderConfig, encoder, err, frame, frame::QueuedFrame,
+    audio, capture, compositor, config::RecorderConfig, cursor_sampler, cursor_track, encoder, err, frame, frame::QueuedFrame,
     input, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
 };
 use std::{
@@ -61,6 +61,8 @@ pub fn collect(
                 writer_pool,
             )
         });
+    // 美化录制的光标采样结果；成品发布后才写成轨道文件。
+    let mut cursor: Option<cursor_sampler::Collected> = None;
     let result = match writer {
         Err(e) => {
             log_step_failure(id, "encoder_thread_start");
@@ -74,6 +76,18 @@ pub fn collect(
             let mut check_screen = Instant::now();
             let mut waiting_since = None;
             let mut listener: Option<input::Listener> = None;
+            // 采样线程自己按时钟取样；暂停与倒计时期间的样本在写轨道时按时间轴丢弃。
+            let mut sampler = if config.polish {
+                match cursor_sampler::Sampler::start() {
+                    Ok(sampler) => Some(sampler),
+                    Err(_) => {
+                        log::warn!("event=recording.cursor_sampler_failed module=recording op=rec-{id}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut effects_generation = None;
             let mut compositor = compositor::Compositor::new(config.input_effects, config.region);
             compositor.set_origin(origin);
@@ -424,6 +438,7 @@ pub fn collect(
             }
             // 无论停止、取消或异常，封装前都释放设备；队列保留冻结前的有效代次。
             drop(listener);
+            cursor = sampler.take().map(cursor_sampler::Sampler::finish);
             compositor.clear();
             clear_base(&mut base, &pool);
             drop(backend);
@@ -440,6 +455,8 @@ pub fn collect(
     };
     host.release_annotations(id);
     let mut message = String::new();
+    // 成品路径与冻结后的时间轴，用于把光标样本投影到媒体时间。
+    let mut published: Option<(String, timeline::Timeline)> = None;
     if let Ok(mut guard) = state.0.lock() {
         if let Some(s) = guard.as_mut().filter(|s| s.view.id == id) {
             s.freeze();
@@ -478,15 +495,56 @@ pub fn collect(
                 s.view.stats.queued_frames, s.view.stats.queue_dropped_frames, s.view.stats.queue_peak, s.view.stats.queue_backpressure_skips, s.view.stats.throttled_samples,
                 s.view.stats.rejected_capture_frames, s.view.stats.stale_queued_frames);
             message = text.clone();
+            if let (Phase::Completed, Some(path)) = (phase, path.as_ref()) {
+                published = Some((path.clone(), s.timeline.clone()));
+            }
             s.view.phase = phase;
             s.view.message = text;
             s.view.path = path;
             s.view.revision += 1;
         }
     }
+    if let (Some(collected), Some((path, clock))) = (cursor, published) {
+        write_cursor_track(id, &config, origin, collected, &path, &clock);
+    }
     host.changed();
     // 成功后直接保留已经发布的成品；外壳收起录制交互窗口并发布结果消息。
     host.finished(id, &message);
+}
+
+/// 把光标样本写成视频旁的轨道文件。失败只记日志：视频已经发布，美化导出时再提示缺少轨道。
+fn write_cursor_track(
+    id: u64,
+    config: &RecorderConfig,
+    origin: (i32, i32),
+    collected: cursor_sampler::Collected,
+    video: &str,
+    clock: &timeline::Timeline,
+) {
+    let region = config.region;
+    // 区域坐标不超过来源尺寸（validate 已校验），换算不会溢出 i32。
+    let offset = (
+        origin.0.saturating_add(region.x as i32),
+        origin.1.saturating_add(region.y as i32),
+    );
+    let track = cursor_track::Track::build(
+        &collected.samples,
+        collected.shapes,
+        (region.width, region.height),
+        offset,
+        |source| clock.project_audio(source),
+    );
+    let path = cursor_track::sidecar_path(std::path::Path::new(video));
+    match track.write(&path) {
+        Ok(()) => log::info!(
+            "event=recording.cursor_track_saved module=recording op=rec-{id} samples={} records={} shapes={} breaks={}",
+            collected.samples.len(),
+            track.records.len(),
+            track.shapes.len(),
+            track.breaks.len()
+        ),
+        Err(_) => log::warn!("event=recording.cursor_track_failed module=recording op=rec-{id}"),
+    }
 }
 
 /// 编码故障优先展示原生错误；采集异常始终失败，不把片段路径作为成功结果返回。

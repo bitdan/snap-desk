@@ -25,6 +25,8 @@ pub struct Preferences {
     pub effects: InputEffects,
     pub system_audio: bool,
     pub microphone: bool,
+    /// 美化录制（见 [`RecorderConfig::polish`]）；只对显示器 / 区域的 MP4 录制生效。
+    pub polish: bool,
 }
 
 impl Default for Preferences {
@@ -41,6 +43,7 @@ impl Default for Preferences {
             effects: InputEffects::default(),
             system_audio: false,
             microphone: false,
+            polish: false,
         }
     }
 }
@@ -121,6 +124,9 @@ impl Preferences {
         }
         if let Some(value) = flag("microphone") {
             result.microphone = value;
+        }
+        if let Some(value) = flag("polish") {
+            result.polish = value;
         }
         if let Some(effects) = source.get("effects").and_then(Value::as_object) {
             let e = &mut result.effects;
@@ -209,6 +215,15 @@ impl Preferences {
         let audio = self.audio_supported();
         config.system_audio = audio && self.system_audio;
         config.microphone = audio && self.microphone;
+        // 美化录制：光标与点击效果由渲染导出阶段重画，画面里不能再带一份。窗口录制的坐标随窗口移动，暂不支持。
+        config.polish = self.polish
+            && self.format == OutputFormat::Mp4
+            && !matches!(config.source, super::config::CaptureSource::SelectedWindow)
+            && super::cursor_sampler::supported();
+        if config.polish {
+            config.capture_cursor = false;
+            config.input_effects = InputEffects { keyboard: false, clicks: false, movement: false, drag: false, wheel: false, ..self.effects };
+        }
         if super::wayland_session() {
             let effects = &mut config.input_effects;
             effects.keyboard = false;
@@ -249,6 +264,31 @@ mod tests {
             Preferences::normalize(&json!("broken")),
             Preferences::default()
         );
+    }
+
+    #[test]
+    fn polish_replaces_cursor_and_effects_only_where_supported() {
+        let region = Rect { x: 0, y: 0, width: 640, height: 480 };
+        let mut effects = InputEffects::default();
+        effects.clicks = true;
+        effects.keyboard = true;
+        let preferences = Preferences { polish: true, capture_cursor: true, effects, ..Default::default() };
+        assert!(Preferences::normalize(&json!({ "polish": true })).polish);
+        let mut config = RecorderConfig::for_region(region);
+        config.source = crate::recording::config::CaptureSource::SelectedMonitor;
+        preferences.apply(&mut config);
+        let supported = crate::recording::cursor_sampler::supported();
+        assert_eq!(config.polish, supported);
+        assert_eq!(config.capture_cursor, !supported, "美化录制时画面不带光标");
+        assert_eq!(config.input_effects.clicks, !supported, "点击效果改由导出阶段绘制");
+        // 窗口录制与 GIF 不启用美化，光标与特效保持用户设置。
+        let mut window = RecorderConfig::for_region(region);
+        window.source = crate::recording::config::CaptureSource::SelectedWindow;
+        preferences.apply(&mut window);
+        assert!(!window.polish && window.capture_cursor && window.input_effects.clicks);
+        let mut gif = RecorderConfig::for_region(region);
+        Preferences { format: OutputFormat::Gif, ..preferences }.apply(&mut gif);
+        assert!(!gif.polish && gif.capture_cursor);
     }
 
     #[test]

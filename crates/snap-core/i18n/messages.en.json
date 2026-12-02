@@ -1522,5 +1522,7 @@
   "松开时自动平滑；按住 Shift 拖出 45° 吸附的直线段；Ctrl/⌘ 拖动已有标注复制": "Strokes are smoothed on release; hold Shift for straight segments snapped to 45°; Ctrl/⌘-drag an annotation to copy it",
   "拖动方块手柄弯曲，Shift 拖动线身调整弧度，双击曲线恢复直线；画线时按住 Shift 按 45° 吸附；Ctrl/⌘ 拖动复制，Alt 拖动叠加绘制": "Drag the square handles to curve; Shift-drag the line to adjust the bend; double-click a curve to straighten it; hold Shift while drawing to snap to 45°; Ctrl/⌘-drag to copy, Alt-drag to draw over annotations",
   "单击标注拖动；拖动上方圆点旋转，扇形与圆环拖动方块调整；Shift 拖出正方形 / 正圆；Ctrl/⌘ 拖动复制，Alt 拖动叠加绘制": "Click annotations to drag; drag the dot above to rotate and the squares to adjust sectors and rings; Shift-drag for squares and circles; Ctrl/⌘-drag to copy, Alt-drag to draw over them",
-  "单击标注拖动；Ctrl/⌘ 拖动复制；Alt 拖动叠加绘制": "Click annotations to drag; Ctrl/⌘-drag to copy; Alt-drag to draw over them"
+  "单击标注拖动；Ctrl/⌘ 拖动复制；Alt 拖动叠加绘制": "Click annotations to drag; Ctrl/⌘-drag to copy; Alt-drag to draw over them",
+  "美化录制": "Polished recording",
+  "画面不带光标，另存光标轨道，录完可美化导出（仅 MP4，不含窗口录制）": "Records without the cursor and saves a cursor track so the video can be polished after recording (MP4 only, not window recording)"
 }

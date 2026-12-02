@@ -9,6 +9,8 @@ pub mod audio;
 pub mod capture;
 pub mod compositor;
 pub mod config;
+pub mod cursor_sampler;
+pub mod cursor_track;
 pub mod encoder;
 pub mod exit;
 pub mod frame;

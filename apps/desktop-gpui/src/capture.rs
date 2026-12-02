@@ -2620,13 +2620,22 @@ fn record_options(
     }
     let cursor = p.capture_cursor;
     let effects = p.effects.keyboard || p.effects.clicks;
-    row = row
-        .child(annotate::divider())
-        .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)))
-        .child(chip("rec-effects", text("按键与点击"), effects, Box::new(move |p| {
-            p.effects.keyboard = !effects;
-            p.effects.clicks = !effects;
-        })));
+    // 美化录制只支持显示器 / 区域的 MP4；开启后光标与点击效果在导出时重画，录制本身不带。
+    let polish_available =
+        snap_core::recording::cursor_sampler::supported() && !gif && window != Some(true);
+    let polish = polish_available && p.polish;
+    row = row.child(annotate::divider());
+    if !polish {
+        row = row
+            .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)))
+            .child(chip("rec-effects", text("按键与点击"), effects, Box::new(move |p| {
+                p.effects.keyboard = !effects;
+                p.effects.clicks = !effects;
+            })));
+    }
+    if polish_available {
+        row = row.child(chip("rec-polish", text("美化录制"), polish, Box::new(move |p| p.polish = !polish)));
+    }
     if p.audio_supported() {
         let (system, mic) = (p.system_audio, p.microphone);
         row = row
