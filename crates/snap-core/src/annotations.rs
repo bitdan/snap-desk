@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
 pub mod edit;
+pub mod prefs;
 pub mod raster;
 
 pub use raster::{rasterize, Fonts};
@@ -57,6 +58,132 @@ impl Kind {
     pub fn rotatable(self) -> bool {
         matches!(self, Self::Rectangle | Self::Ellipse | Self::Text)
     }
+
+    /// 可换作用范围形状的笔刷与遮挡工具，以及各自可选的形状（第一个是旧数据的唯一形态）。
+    pub fn regions(self) -> &'static [Region] {
+        match self {
+            Self::Highlighter | Self::Erase => &[Region::Brush, Region::Rectangle, Region::Ellipse],
+            Self::Mosaic | Self::Blur => &[Region::Rectangle, Region::Ellipse, Region::Brush],
+            _ => &[],
+        }
+    }
+
+    /// 可选波浪线的线条：直线、折线与箭头主线。
+    pub fn wavy(self) -> bool {
+        matches!(self, Self::Line | Self::Polyline | Self::Arrow)
+    }
+}
+
+/// 荧光笔、局部擦除、马赛克与模糊的作用范围。`Natural` 是该工具原有的形态（荧光笔与擦除为画笔，
+/// 马赛克与模糊为矩形），旧数据都按它读取；其余取值只在与原有形态不同时写出。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Region {
+    #[default]
+    Natural,
+    /// 沿路径点按笔刷直径涂抹。
+    Brush,
+    Rectangle,
+    Ellipse,
+}
+
+/// 荧光笔与底图的混合方式。正片叠底让深色文字保持原样，只给浅色底面染色，像纸上的荧光笔。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+}
+
+/// 折线两端：不加、终点箭头、两端箭头或两端圆点。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Caps {
+    #[default]
+    Plain,
+    End,
+    Both,
+    Dots,
+}
+
+/// 序号的显示方式；数据里仍存十进制数（`text`），只在栅格化时换算，删除后补号按数值处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberStyle {
+    #[default]
+    Decimal,
+    /// 大写罗马数字（I～CMXCIX）。
+    Roman,
+    /// 大写字母，26 之后为 AA、AB……（Excel 列名的写法）。
+    Letter,
+    /// 中文小写数字（一～九百九十九）。
+    Chinese,
+}
+
+/// 序号外观：实心圆（旧数据的唯一形态）、实心圆角方块、空心圆环或只有字。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Badge {
+    #[default]
+    Circle,
+    Square,
+    Ring,
+    Bare,
+}
+
+/// 序号按样式换算成显示文字；`value` 须为 1～999。
+pub fn number_label(value: u16, style: NumberStyle) -> String {
+    match style {
+        NumberStyle::Decimal => value.to_string(),
+        NumberStyle::Roman => {
+            let mut rest = value;
+            let mut out = String::new();
+            for (unit, text) in [
+                (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+                (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+            ] {
+                while rest >= unit {
+                    out.push_str(text);
+                    rest -= unit;
+                }
+            }
+            out
+        }
+        NumberStyle::Letter => {
+            // 双射 26 进制：没有“零”这一位，所以 26 是 Z、27 是 AA。
+            let mut rest = u32::from(value);
+            let mut letters = Vec::new();
+            while rest > 0 {
+                rest -= 1;
+                letters.push(char::from(b'A' + (rest % 26) as u8));
+                rest /= 26;
+            }
+            letters.iter().rev().collect()
+        }
+        NumberStyle::Chinese => {
+            const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+            let (h, t, o) = (usize::from(value / 100), usize::from(value / 10 % 10), usize::from(value % 10));
+            let mut out = String::new();
+            if h > 0 {
+                out.push_str(DIGITS[h]);
+                out.push('百');
+            }
+            if t > 0 {
+                // 十几单独写“十”，前面有百位时写“一十”。
+                if !(h == 0 && t == 1) {
+                    out.push_str(DIGITS[t]);
+                }
+                out.push('十');
+            } else if h > 0 && o > 0 {
+                out.push('零');
+            }
+            if o > 0 {
+                out.push_str(DIGITS[o]);
+            }
+            out
+        }
+    }
 }
 
 /// 描边线型。划与点的长度按线宽换算；端点为圆头，封闭图形按周长微调间距，使首尾衔接。
@@ -70,6 +197,8 @@ pub enum LineStyle {
     /// 点划线：长划与圆点交替。
     #[serde(rename = "dashdot")]
     DashDot,
+    /// 波浪线：沿路径法线方向按正弦摆动，振幅与波长随线宽变化；只用于 [`Kind::wavy`] 的线条。
+    Wavy,
 }
 
 /// 箭头头部：只画在终点（旧数据的唯一形态）、起点终点都画、只画在起点（反向），
@@ -202,6 +331,44 @@ pub struct Annotation {
     /// 只用于文字：合成斜体（每行字形以行底为轴向右倾斜）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub italic: bool,
+    /// 只用于 [`Kind::regions`] 的工具：作用范围形状。画笔形态用 `points`，矩形与椭圆用起止点。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub region: Region,
+    /// 只用于马赛克与模糊的画笔形态：笔刷直径（原图像素）；`width` 仍是块大小或模糊半径。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub brush: f64,
+    /// 只用于荧光笔。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blend: Blend,
+    /// 只用于折线：按 Catmull-Rom 样条把各点连成经过它们的平滑曲线。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub smooth: bool,
+    /// 只用于折线。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub caps: Caps,
+    /// 只用于序号。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub number_style: NumberStyle,
+    /// 只用于序号。
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub badge: Badge,
+}
+
+/// 笔刷直径范围（马赛克、模糊的画笔形态）。
+pub const MIN_BRUSH: f64 = 4.0;
+pub const MAX_BRUSH: f64 = 256.0;
+
+/// 标注实际的作用范围形状：`Natural` 换成该工具原有的形态；不支持换形状的标注返回 `Natural`。
+pub fn region(s: &Annotation) -> Region {
+    match (s.region, s.kind.regions().first()) {
+        (Region::Natural, Some(natural)) => *natural,
+        (region, _) => region,
+    }
+}
+
+/// 标注是否由路径点描述：画笔、折线，以及画笔形态的荧光笔、擦除、马赛克与模糊。
+pub fn uses_points(s: &Annotation) -> bool {
+    matches!(s.kind, Kind::Pen | Kind::Polyline) || region(s) == Region::Brush
 }
 fn opaque() -> f64 {
     1.0
@@ -286,19 +453,20 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
         {
             return Err("标注坐标超出截图边界。".into());
         }
-        if matches!(
-            s.kind,
-            Kind::Pen | Kind::Highlighter | Kind::Polyline | Kind::Erase
-        ) && s.points.len() < if matches!(s.kind, Kind::Erase) { 1 } else { 2 }
-        {
+        if s.region != Region::Natural && !s.kind.regions().contains(&s.region) {
+            return Err("此标注类型不支持所选范围形状。".into());
+        }
+        // 擦除与画笔形态的遮挡单击即可落一个点；其余路径至少两点。
+        let dot = matches!(s.kind, Kind::Erase | Kind::Mosaic | Kind::Blur);
+        if uses_points(s) && s.points.len() < if dot { 1 } else { 2 } {
             return Err("路径至少需要两个点。".into());
         }
-        if !matches!(
-            s.kind,
-            Kind::Pen | Kind::Highlighter | Kind::Polyline | Kind::Erase
-        ) && !s.points.is_empty()
-        {
+        if !uses_points(s) && !s.points.is_empty() {
             return Err("此标注类型不接受路径点。".into());
+        }
+        let brushed = matches!(s.kind, Kind::Mosaic | Kind::Blur) && region(s) == Region::Brush;
+        if (brushed && !(MIN_BRUSH..=MAX_BRUSH).contains(&s.brush)) || (!brushed && s.brush != 0.0) {
+            return Err("笔刷直径无效。".into());
         }
         if matches!(
             s.kind,
@@ -329,6 +497,13 @@ fn validate_impl(shapes: &[Annotation], width: u32, height: u32, live: bool) -> 
             }
         } else if s.magnification.is_some() {
             return Err("此标注类型不接受放大倍数。".into());
+        }
+        if (s.blend != Blend::Normal && s.kind != Kind::Highlighter)
+            || ((s.smooth || s.caps != Caps::Plain) && s.kind != Kind::Polyline)
+            || ((s.number_style != NumberStyle::Decimal || s.badge != Badge::Circle) && s.kind != Kind::Number)
+            || (s.line_style == LineStyle::Wavy && !s.kind.wavy())
+        {
+            return Err("此标注类型不支持所选样式。".into());
         }
         // 序号沿用 text 字段传递数字，但只接受 1～999 的规范十进制表示。
         if matches!(s.kind, Kind::Number)
@@ -406,9 +581,14 @@ fn color(text: &str) -> Result<[u8; 3], String> {
 fn segments(s: &Annotation) -> Vec<(Point, Point)> {
     let (path, closed) = stroke_path(s);
     let mut out = match dash_pattern(s.line_style, s.width) {
+        _ if s.line_style == LineStyle::Wavy && s.kind.wavy() => wave(&path, s.width),
         Some((marks, period)) if s.kind.has_line_style() => dash(&path, &marks, period, closed),
         _ => path,
     };
+    // 折线端点的箭头为开口两翼，与线条箭头一致。
+    for (tip, wings) in edit::polyline_heads(s) {
+        out.extend(wings.map(|wing| (wing, tip)));
+    }
     if matches!(s.kind, Kind::Arrow) {
         for (tip, wings) in edit::arrow_heads(s) {
             out.extend(wings.map(|wing| (wing, tip)));
@@ -469,7 +649,43 @@ fn dash_pattern(style: LineStyle, width: f64) -> Option<(Vec<(f64, f64)>, f64)> 
         LineStyle::Dashed => Some((vec![(0.0, unit * 2.0)], unit * 5.0)),
         LineStyle::Dotted => Some((vec![(0.0, 0.0)], unit * 2.0)),
         LineStyle::DashDot => Some((vec![(0.0, unit * 3.0), (unit * 5.5, 0.0)], unit * 8.0)),
+        LineStyle::Wavy => None,
     }
+}
+
+/// 波浪线：沿路径每 2 像素取一点，按累计长度在法线方向偏移正弦振幅。振幅约 1.2 倍线宽、
+/// 波长约 5 倍线宽（细线按下限计，仍看得出波形）；起点相位为 0，波形从线头平滑展开。
+/// 拐角处换用下一段的法线，偏移方向随之转过去，相邻采样点仍首尾相连，线不会断开。
+fn wave(path: &[(Point, Point)], width: f64) -> Vec<(Point, Point)> {
+    let amplitude = (width * 1.2).max(2.5);
+    let length = (width * 5.0).max(10.0);
+    let mut points = Vec::new();
+    let mut walked = 0.0_f64;
+    for (a, b) in path {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let segment = dx.hypot(dy);
+        // 采样点上限防止超长路径占用过多时间（2048 个路径点、每段最长一屏时也够用）。
+        if points.len() >= 16_384 {
+            break;
+        }
+        if segment == 0.0 {
+            continue;
+        }
+        let (nx, ny) = (-dy / segment, dx / segment);
+        let steps = ((segment / 2.0).ceil() as usize).max(1);
+        // 每段从 0 开始取点，与上一段末点重合的点只取一次，拐角两侧都按本段法线偏移。
+        let first = usize::from(!points.is_empty());
+        for i in first..=steps {
+            let t = i as f64 / steps as f64;
+            let offset = amplitude * (std::f64::consts::TAU * (walked + segment * t) / length).sin();
+            points.push(Point { x: a.x + dx * t + nx * offset, y: a.y + dy * t + ny * offset });
+            if points.len() >= 16_384 {
+                break;
+            }
+        }
+        walked += segment;
+    }
+    points.windows(2).map(|p| (p[0], p[1])).collect()
 }
 
 /// 沿路径累计长度切出划段（划长为 0 的画成圆点）；一段划可以跨过拐角，连续经过多条线段。
@@ -543,7 +759,12 @@ fn stroke_path(s: &Annotation) -> (Vec<(Point, Point)>, bool) {
     let a = s.start;
     let closed = matches!(s.kind, Kind::Rectangle | Kind::Ellipse);
     let path = match s.kind {
+        // 矩形、椭圆形态的荧光笔与擦除没有笔画，作用范围由 region_mask 写入覆盖率。
+        Kind::Highlighter | Kind::Erase if !uses_points(s) => vec![],
         Kind::Erase if s.points.len() == 1 => vec![(a, a)],
+        Kind::Polyline if s.smooth => {
+            edit::spline(&s.points).windows(2).map(|p| (p[0], p[1])).collect()
+        }
         Kind::Pen | Kind::Highlighter | Kind::Polyline | Kind::Erase => {
             s.points.windows(2).map(|p| (p[0], p[1])).collect()
         }
@@ -702,8 +923,8 @@ fn ellipse_coverage(px: f64, py: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> f64
 /// 按有符号距离做的抗锯齿在任意角度下一致。
 pub(crate) fn region_coverage(s: &Annotation, frame: &Frame, p: Point) -> f64 {
     let (hx, hy) = frame.half;
-    // 文字按它的外接矩形（直角）算。
-    if s.kind != Kind::Ellipse {
+    // 文字与矩形形态的荧光笔、擦除、马赛克按外接矩形（直角）算，椭圆形态的按椭圆算。
+    if s.kind != Kind::Ellipse && region(s) != Region::Ellipse {
         let radius = corner(-hx, -hy, hx, hy, s.corner_radius);
         return rounded_rect_coverage(p.x, p.y, -hx, -hy, hx, hy, radius);
     }
@@ -753,12 +974,15 @@ fn fill_mask(
     origin: Point,
     mask: &mut [u8],
 ) -> Option<(u32, u32, u32, u32)> {
+    // 矩形、椭圆形态的荧光笔与擦除整块作用，等同实心填充。
+    let area = matches!(s.kind, Kind::Highlighter | Kind::Erase) && !uses_points(s);
     let strength = match s.fill {
+        _ if area => 1.0,
         Fill::None => return None,
         Fill::Translucent => FILL_TRANSLUCENT,
         Fill::Solid => 1.0,
     };
-    if !s.kind.has_fill() {
+    if !s.kind.has_fill() && !area {
         return None;
     }
     let frame = Frame::of(s);
@@ -787,16 +1011,40 @@ fn fill_mask(
     Some((left, top, right, bottom))
 }
 
+/// 标注层下面的底图。正片叠底的结果取决于底色，标注画在单独的透明层上时（擦除、录屏、编辑预览）
+/// 由它提供底色：层上 `(x, y)` 对应底图 `(x + dx, y + dy)`，超出底图按透明处理。
+#[derive(Clone, Copy)]
+pub struct Backdrop<'a> {
+    pub image: &'a RgbaImage,
+    pub dx: i64,
+    pub dy: i64,
+}
+
+impl Backdrop<'_> {
+    fn at(&self, x: u32, y: u32) -> Option<image::Rgba<u8>> {
+        let (x, y) = (i64::from(x) + self.dx, i64::from(y) + self.dy);
+        (x >= 0 && y >= 0 && x < i64::from(self.image.width()) && y < i64::from(self.image.height()))
+            .then(|| *self.image.get_pixel(x as u32, y as u32))
+    }
+}
+
 /// 原图坐标减去裁剪原点后才是输出图片坐标；超出选区的笔画自然裁掉。
 pub fn render(image: &mut RgbaImage, shapes: &[Annotation], origin: Point) -> Result<(), String> {
     // 橡皮擦只修改透明标注层，最后叠回底图，保留透明文件贴图。
     if shapes.iter().any(|s| matches!(s.kind, Kind::Erase)) {
         let mut layer = RgbaImage::new(image.width(), image.height());
-        render_layer(&mut layer, shapes, origin, None)?;
+        let backdrop = Backdrop { image: &*image, dx: 0, dy: 0 };
+        render_layer(&mut layer, shapes, origin, None, Some(backdrop))?;
         image::imageops::overlay(image, &layer, 0, 0);
         return Ok(());
     }
-    render_layer(image, shapes, origin, None)
+    render_layer(image, shapes, origin, None, None)
+}
+
+/// 编辑预览：标注画在透明层 `layer` 上，再由界面叠到底图上显示。`backdrop` 是同一张底图，
+/// 正片叠底据此算出与导出一致的颜色（该处像素写成不透明的最终色）。
+pub fn render_over(layer: &mut RgbaImage, shapes: &[Annotation], origin: Point, backdrop: Backdrop) -> Result<(), String> {
+    render_layer(layer, shapes, origin, None, Some(backdrop))
 }
 
 pub fn dynamic_filter(shape: &Annotation) -> bool {
@@ -805,7 +1053,8 @@ pub fn dynamic_filter(shape: &Annotation) -> bool {
 /// 以当前干净视频帧为滤镜来源，保持图层顺序和橡皮擦语义，不把某一帧截图冻结进视频。
 pub fn render_live(image: &mut RgbaImage, shapes: &[Annotation]) -> Result<(), String> {
     let mut layer = RgbaImage::new(image.width(), image.height());
-    render_layer(&mut layer, shapes, Point { x: 0.0, y: 0.0 }, Some(image))?;
+    let backdrop = Backdrop { image: &*image, dx: 0, dy: 0 };
+    render_layer(&mut layer, shapes, Point { x: 0.0, y: 0.0 }, Some(image), Some(backdrop))?;
     image::imageops::overlay(image, &layer, 0, 0);
     Ok(())
 }
@@ -871,6 +1120,7 @@ fn render_layer(
     shapes: &[Annotation],
     origin: Point,
     live_source: Option<&RgbaImage>,
+    backdrop: Option<Backdrop>,
 ) -> Result<(), String> {
     let mut spotlight_drawn = false;
     // 笔画覆盖掩码整图大小（4K 约 8 MB）：全部笔画共用一份，首次用到时才分配，
@@ -949,12 +1199,43 @@ fn render_layer(
             let top = s.start.y - origin.y;
             let width = s.end.x - s.start.x;
             let height = s.end.y - s.start.y;
+            // 马赛克与模糊的椭圆、画笔形态：滤镜图仍是外接矩形，按范围覆盖率裁掉范围外的部分。
+            // 画笔范围先按笔刷直径画进共用掩码，用完归零。
+            let shaped = region(s);
+            let brushed = shaped == Region::Brush && matches!(s.kind, Kind::Mosaic | Kind::Blur);
+            if brushed {
+                if mask.is_empty() {
+                    mask = vec![0u8; image.width() as usize * image.height() as usize];
+                }
+                let shift = |p: Point| Point { x: p.x - origin.x, y: p.y - origin.y };
+                let path: Vec<_> = if s.points.len() == 1 {
+                    vec![(s.points[0], s.points[0])]
+                } else {
+                    s.points.windows(2).map(|p| (p[0], p[1])).collect()
+                };
+                for (a, b) in path {
+                    line(image, shift(a), shift(b), s.brush, &mut mask, &mut touched);
+                }
+            }
+            let frame = Frame::of(s);
             for y in top.floor().max(0.0) as u32
                 ..(top + height).ceil().min(f64::from(image.height())) as u32
             {
                 for x in left.floor().max(0.0) as u32
                     ..(left + width).ceil().min(f64::from(image.width())) as u32
                 {
+                    let index = y as usize * image.width() as usize + x as usize;
+                    let reach = match shaped {
+                        _ if brushed => f64::from(mask[index]) / 255.0,
+                        Region::Ellipse => {
+                            let p = Point { x: f64::from(x) + 0.5 + origin.x, y: f64::from(y) + 0.5 + origin.y };
+                            region_coverage(s, &frame, frame.local(p))
+                        }
+                        _ => 1.0,
+                    };
+                    if reach <= 0.0 {
+                        continue;
+                    }
                     let sx = (((f64::from(x) + 0.5 - left) / width).clamp(0.0, 1.0)
                         * f64::from(source.width())) as u32;
                     let sy = (((f64::from(y) + 0.5 - top) / height).clamp(0.0, 1.0)
@@ -964,9 +1245,12 @@ fn render_layer(
                     blend(
                         image.get_pixel_mut(x, y),
                         [pixel[0], pixel[1], pixel[2]],
-                        f64::from(pixel[3]) / 255.0 * s.opacity,
+                        f64::from(pixel[3]) / 255.0 * s.opacity * reach,
                     );
                 }
+            }
+            for index in touched.drain(..) {
+                mask[index] = 0;
             }
             continue;
         }
@@ -977,6 +1261,10 @@ fn render_layer(
         }
         let filled = fill_mask(image, s, origin, &mut mask);
         fill_arrow_tips(image, s, origin, &mut mask, &mut touched);
+        let shift = |p: Point| Point { x: p.x - origin.x, y: p.y - origin.y };
+        for (p, diameter) in edit::cap_dots(s) {
+            line(image, shift(p), shift(p), diameter, &mut mask, &mut touched);
+        }
         for (a, b) in segments(s) {
             line(
                 image,
@@ -993,30 +1281,36 @@ fn render_layer(
                 &mut touched,
             );
         }
+        // 每个像素按笔画类型合成：擦除降低本层不透明度，正片叠底按底色相乘，其余正常叠加。
+        let multiply = s.kind == Kind::Highlighter && s.blend == Blend::Multiply;
+        let apply = |image: &mut RgbaImage, x: u32, y: u32, coverage: f64| {
+            let pixel = image.get_pixel_mut(x, y);
+            if matches!(s.kind, Kind::Erase) {
+                pixel[3] = (f64::from(pixel[3]) * (1.0 - coverage)).round() as u8;
+            } else if multiply {
+                multiply_over(pixel, backdrop.and_then(|b| b.at(x, y)), rgb, coverage);
+            } else {
+                blend(pixel, rgb, coverage);
+            }
+        };
         // 有填充时按范围逐像素混色并归零；描边下标都在范围内，随后的 touched 只剩已归零的空操作。
         if let Some((left, top, right, bottom)) = filled {
             for y in top..bottom {
                 for x in left..right {
                     let index = y as usize * image.width() as usize + x as usize;
                     let coverage = f64::from(std::mem::take(&mut mask[index])) / 255.0 * s.opacity;
-                    blend(image.get_pixel_mut(x, y), rgb, coverage);
+                    if coverage > 0.0 {
+                        apply(image, x, y, coverage);
+                    }
                 }
             }
         }
         for index in touched.drain(..) {
             // 取值同时归零，下一个笔画拿到的仍是全零掩码。
             let coverage = f64::from(std::mem::take(&mut mask[index])) / 255.0 * s.opacity;
-            if matches!(s.kind, Kind::Erase) {
-                let pixel =
-                    image.get_pixel_mut(index as u32 % image.width(), index as u32 / image.width());
-                pixel[3] = (f64::from(pixel[3]) * (1.0 - coverage)).round() as u8;
-                continue;
+            if coverage > 0.0 {
+                apply(image, index as u32 % image.width(), index as u32 / image.width(), coverage);
             }
-            blend(
-                image.get_pixel_mut(index as u32 % image.width(), index as u32 / image.width()),
-                rgb,
-                coverage,
-            );
         }
     }
     Ok(())
@@ -1093,6 +1387,41 @@ fn blend(pixel: &mut image::Rgba<u8>, rgb: [u8; 3], coverage: f64) {
             .round() as u8;
     }
     pixel[3] = (alpha * 255.0).round() as u8;
+}
+
+/// 正片叠底：先把源色与实际底色相乘（W3C 可分离混合：底色越透明越接近源色本身），再按覆盖率正常叠加。
+/// `under` 为 None 时 `pixel` 就是底图；否则 `pixel` 在透明标注层上，底色是它叠在 `under` 上的结果，
+/// 再反解出新的层像素，使它叠回 `under` 后正好是混合结果（`under` 不透明时层像素直接写成最终色）。
+fn multiply_over(pixel: &mut image::Rgba<u8>, under: Option<image::Rgba<u8>>, rgb: [u8; 3], coverage: f64) {
+    let mut base = under.unwrap_or(image::Rgba([0, 0, 0, 0]));
+    blend(&mut base, [pixel[0], pixel[1], pixel[2]], f64::from(pixel[3]) / 255.0);
+    let backdrop_alpha = f64::from(base[3]) / 255.0;
+    let mixed: [u8; 3] = std::array::from_fn(|c| {
+        let (source, back) = (f64::from(rgb[c]), f64::from(base[c]));
+        ((1.0 - backdrop_alpha) * source + backdrop_alpha * back * source / 255.0).round().clamp(0.0, 255.0) as u8
+    });
+    let mut result = base;
+    blend(&mut result, mixed, coverage);
+    let Some(under) = under else {
+        *pixel = result;
+        return;
+    };
+    let below = f64::from(under[3]) / 255.0;
+    let total = f64::from(result[3]) / 255.0;
+    if below >= 1.0 {
+        *pixel = image::Rgba([result[0], result[1], result[2], 255]);
+        return;
+    }
+    let alpha = ((total - below) / (1.0 - below)).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        *pixel = image::Rgba([0, 0, 0, 0]);
+        return;
+    }
+    let color: [u8; 3] = std::array::from_fn(|c| {
+        let value = (f64::from(result[c]) * total - f64::from(under[c]) * below * (1.0 - alpha)) / alpha;
+        value.round().clamp(0.0, 255.0) as u8
+    });
+    *pixel = image::Rgba([color[0], color[1], color[2], (alpha * 255.0).round() as u8]);
 }
 
 fn line(
@@ -1400,6 +1729,13 @@ mod tests {
             outline: None,
             bold: false,
             italic: false,
+            region: Default::default(),
+            brush: 0.0,
+            blend: Default::default(),
+            smooth: false,
+            caps: Default::default(),
+            number_style: Default::default(),
+            badge: Default::default(),
         }
     }
     #[test]
@@ -1483,7 +1819,7 @@ mod tests {
         let arrow: Annotation = serde_json::from_str(r##"{"kind":"arrow","start":{"x":1,"y":1},"end":{"x":9,"y":9},"color":"#ff0000","width":2,"arrowHeads":"both","lineStyle":"dotted"}"##).unwrap();
         assert_eq!(arrow.arrow_heads, ArrowHeads::Both);
         assert_eq!(arrow.line_style, LineStyle::Dotted);
-        assert!(serde_json::from_str::<Annotation>(r##"{"kind":"line","start":{"x":1,"y":1},"end":{"x":9,"y":9},"color":"#ff0000","width":2,"lineStyle":"wavy"}"##).is_err());
+        assert!(serde_json::from_str::<Annotation>(r##"{"kind":"line","start":{"x":1,"y":1},"end":{"x":9,"y":9},"color":"#ff0000","width":2,"lineStyle":"zigzag"}"##).is_err());
     }
 
     #[test]
@@ -1919,5 +2255,165 @@ mod tests {
         assert_eq!(contrast("#000000"), "#ffffff");
         assert_eq!(contrast("#facc15"), "#111827");
         assert_eq!(contrast("#ffffff"), "#111827");
+    }
+
+    #[test]
+    fn number_labels_cover_roman_letters_and_chinese() {
+        let label = |value, style| number_label(value, style);
+        assert_eq!(label(12, NumberStyle::Decimal), "12");
+        for (value, roman) in [(4, "IV"), (9, "IX"), (14, "XIV"), (40, "XL"), (90, "XC"), (400, "CD"), (999, "CMXCIX")] {
+            assert_eq!(label(value, NumberStyle::Roman), roman);
+        }
+        for (value, letters) in [(1, "A"), (26, "Z"), (27, "AA"), (52, "AZ"), (702, "ZZ"), (703, "AAA"), (999, "ALK")] {
+            assert_eq!(label(value, NumberStyle::Letter), letters);
+        }
+        for (value, chinese) in [
+            (1, "一"), (10, "十"), (11, "十一"), (20, "二十"), (99, "九十九"), (100, "一百"),
+            (101, "一百零一"), (110, "一百一十"), (999, "九百九十九"),
+        ] {
+            assert_eq!(label(value, NumberStyle::Chinese), chinese);
+        }
+    }
+
+    #[test]
+    fn region_shapes_validate_per_kind_and_area_highlighter_fills_its_box() {
+        // 矩形形态的荧光笔没有路径点，按起止点整块着色；椭圆形态角上不着色。
+        let mut s = shape();
+        (s.kind, s.region, s.color, s.opacity) = (Kind::Highlighter, Region::Rectangle, "#00ff00".into(), 0.5);
+        validate(std::slice::from_ref(&s), 32, 32).unwrap();
+        let mut image = RgbaImage::new(32, 32);
+        render(&mut image, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(image.get_pixel(13, 13).0, [0, 255, 0, 128]);
+        assert_eq!(image.get_pixel(17, 17).0, [0, 255, 0, 128]);
+        assert_eq!(image.get_pixel(25, 25)[3], 0);
+        s.region = Region::Ellipse;
+        let mut image = RgbaImage::new(32, 32);
+        render(&mut image, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert!(image.get_pixel(17, 17)[3] > 0 && image.get_pixel(12, 12)[3] == 0);
+        // 不支持的组合与路径点、笔刷不匹配的数据都被拒绝。
+        let mut bad = s.clone();
+        bad.region = Region::Brush;
+        assert!(validate(&[bad], 32, 32).is_err(), "画笔形态的荧光笔需要路径点");
+        let mut bad = shape();
+        bad.region = Region::Ellipse;
+        assert!(validate(&[bad], 32, 32).is_err(), "矩形不能换范围形状");
+        let mut bad = s.clone();
+        bad.brush = 16.0;
+        assert!(validate(&[bad], 32, 32).is_err(), "只有画笔形态的遮挡有笔刷直径");
+        // 缺省形态不写出，旧版本能读；非缺省形态写成小写。
+        let mut plain = shape();
+        plain.kind = Kind::Highlighter;
+        plain.points = vec![Point { x: 1.0, y: 1.0 }, Point { x: 5.0, y: 5.0 }];
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("region") && !json.contains("blend") && !json.contains("caps"));
+        assert!(serde_json::to_string(&s).unwrap().contains("\"region\":\"ellipse\""));
+    }
+
+    #[test]
+    fn area_eraser_clears_a_box_and_mosaic_shapes_clip_their_pixels() {
+        let mut line = shape();
+        (line.kind, line.start, line.end, line.width) = (Kind::Line, Point { x: 0.0, y: 10.0 }, Point { x: 32.0, y: 10.0 }, 6.0);
+        let mut erase = shape();
+        (erase.kind, erase.region, erase.start, erase.end) = (Kind::Erase, Region::Rectangle, Point { x: 10.0, y: 0.0 }, Point { x: 20.0, y: 20.0 });
+        let mut image = RgbaImage::from_pixel(32, 32, image::Rgba([255, 255, 255, 255]));
+        render(&mut image, &[line, erase], Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(image.get_pixel(15, 10).0, [255, 255, 255, 255], "框内的线被擦掉，露出底图");
+        assert_eq!(image.get_pixel(5, 10).0, [255, 0, 0, 255], "框外的线保留");
+
+        // 椭圆马赛克：滤镜图整块是黑色，外接矩形的角上不画。
+        let source = RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 0, 255]));
+        let mut png = Cursor::new(Vec::new());
+        source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut mosaic = shape();
+        (mosaic.kind, mosaic.region, mosaic.start, mosaic.end) = (Kind::Mosaic, Region::Ellipse, Point { x: 0.0, y: 0.0 }, Point { x: 20.0, y: 20.0 });
+        mosaic.raster = Some(STANDARD.encode(png.get_ref()));
+        validate(std::slice::from_ref(&mosaic), 32, 32).unwrap();
+        let mut image = RgbaImage::from_pixel(20, 20, image::Rgba([255, 255, 255, 255]));
+        render(&mut image, std::slice::from_ref(&mosaic), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(image.get_pixel(10, 10).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 255]);
+
+        // 画笔马赛克：只在笔迹附近生效，起止点外扩半个笔刷。
+        let mut brushed = mosaic.clone();
+        (brushed.region, brushed.brush) = (Region::Brush, 6.0);
+        brushed.points = vec![Point { x: 3.0, y: 10.0 }, Point { x: 17.0, y: 10.0 }];
+        let b = edit::bounds(&brushed);
+        assert_eq!((b.x, b.y, b.width, b.height), (0.0, 7.0, 20.0, 6.0));
+        validate(std::slice::from_ref(&brushed), 32, 32).unwrap();
+        let mut image = RgbaImage::from_pixel(20, 20, image::Rgba([255, 255, 255, 255]));
+        render(&mut image, std::slice::from_ref(&brushed), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(image.get_pixel(10, 10).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(10, 2).0, [255, 255, 255, 255]);
+        assert_eq!(image.get_pixel(10, 16).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn multiply_highlighter_keeps_dark_pixels_and_preview_matches_export() {
+        let mut s = shape();
+        (s.kind, s.blend, s.color, s.width, s.opacity) = (Kind::Highlighter, Blend::Multiply, "#ffff00".into(), 8.0, 1.0);
+        s.points = vec![Point { x: 0.0, y: 8.0 }, Point { x: 16.0, y: 8.0 }];
+        (s.start, s.end) = (s.points[0], s.points[1]);
+        validate(std::slice::from_ref(&s), 16, 16).unwrap();
+        // 左半黑、右半白：黑色保持黑色，白色变成荧光黄。
+        let base = RgbaImage::from_fn(16, 16, |x, _| if x < 8 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
+        let mut export = base.clone();
+        render(&mut export, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert_eq!(export.get_pixel(3, 8).0, [0, 0, 0, 255]);
+        assert_eq!(export.get_pixel(12, 8).0, [255, 255, 0, 255]);
+        // 预览画在透明层上，叠回底图后与导出一致。
+        let mut layer = RgbaImage::new(16, 16);
+        render_over(&mut layer, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }, Backdrop { image: &base, dx: 0, dy: 0 }).unwrap();
+        let mut shown = base.clone();
+        image::imageops::overlay(&mut shown, &layer, 0, 0);
+        assert_eq!(shown, export);
+        // 普通荧光笔在黑底上会变亮，正片叠底不会。
+        let mut normal = s.clone();
+        normal.blend = Blend::Normal;
+        normal.opacity = 0.5;
+        let mut lighter = base.clone();
+        render(&mut lighter, &[normal], Point { x: 0.0, y: 0.0 }).unwrap();
+        assert!(lighter.get_pixel(3, 8)[0] > 0);
+        let mut bad = shape();
+        bad.blend = Blend::Multiply;
+        assert!(validate(&[bad], 16, 16).is_err());
+    }
+
+    #[test]
+    fn wavy_lines_and_polyline_ends_smoothing_draw_and_validate() {
+        // 波浪线偏离直线：直线正上方若干像素处也有笔迹，而直线本身的一部分是空的。
+        let mut s = shape();
+        (s.kind, s.start, s.end, s.width, s.line_style) = (Kind::Line, Point { x: 2.0, y: 16.0 }, Point { x: 60.0, y: 16.0 }, 2.0, LineStyle::Wavy);
+        validate(std::slice::from_ref(&s), 64, 32).unwrap();
+        let mut image = RgbaImage::new(64, 32);
+        render(&mut image, std::slice::from_ref(&s), Point { x: 0.0, y: 0.0 }).unwrap();
+        let rows = |y: u32| (0..64).filter(|&x| image.get_pixel(x, y)[3] > 0).count();
+        assert!(rows(13) > 0 && rows(19) > 0, "波峰与波谷都有笔迹");
+        assert!(rows(16) < 60, "不是一条直线");
+        let mut bad = s.clone();
+        bad.kind = Kind::Rectangle;
+        assert!(validate(&[bad], 64, 32).is_err(), "矩形不能用波浪线");
+
+        // 平滑折线经过每个点；两端圆点比线宽更粗；终点箭头的两翼在终点后方。
+        let mut p = shape();
+        (p.kind, p.width, p.smooth, p.caps) = (Kind::Polyline, 2.0, true, Caps::Dots);
+        p.points = vec![Point { x: 4.0, y: 24.0 }, Point { x: 20.0, y: 6.0 }, Point { x: 40.0, y: 24.0 }, Point { x: 58.0, y: 8.0 }];
+        validate(std::slice::from_ref(&p), 64, 32).unwrap();
+        let path = edit::spline(&p.points);
+        for q in &p.points {
+            assert!(path.iter().any(|v| (v.x - q.x).hypot(v.y - q.y) < 1e-9));
+        }
+        let mut image = RgbaImage::new(64, 32);
+        render(&mut image, std::slice::from_ref(&p), Point { x: 0.0, y: 0.0 }).unwrap();
+        assert!(image.get_pixel(4, 21)[3] > 0, "起点圆点比 2 像素的线更粗");
+        p.caps = Caps::End;
+        let heads = edit::polyline_heads(&p);
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].1.iter().all(|w| w.x < 58.0), "终点箭头的两翼朝来向");
+        let mut bad = shape();
+        bad.smooth = true;
+        assert!(validate(&[bad], 64, 32).is_err(), "平滑只用于折线");
+        let mut bad = shape();
+        bad.number_style = NumberStyle::Roman;
+        assert!(validate(&[bad], 64, 32).is_err(), "序号样式只用于序号");
     }
 }
