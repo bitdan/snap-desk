@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 #[path = "annotate_toolbar.rs"]
 mod toolbar;
 pub use toolbar::*;
+// 显式导出：macOS 上 `gpui_kit::*` 也有 `surface`（IOSurface 元素），两个通配导入同名会产生歧义。
+pub use toolbar::surface;
 
 #[path = "annotate_layers.rs"]
 mod layers;
