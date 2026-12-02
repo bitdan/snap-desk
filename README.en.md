@@ -133,7 +133,6 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 | :---: | :---: |
 | ![Screenshot translation with the result placed over the original text](docs/assets/screenshots/translate.png) | ![Translation window: language detection, auto Chinese–English, and a DeepL result](docs/assets/screenshots/translation-window.png) |
 
-- ✅ Offline: CTranslate2 Chinese–English
 - ✅ Online: DeepL, Groq, DeepSeek, OpenAI, custom text services
 - ✅ Local: Ollama and other compatible services
 - ✅ Selected-text, screenshot, and pinned-image translation, plus a standalone window
@@ -147,7 +146,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 - ✅ Multiple account/model connections, several keys each tested individually
 - ✅ DeepSeek, Groq, OCR.space, PaddleOCR, DeepL presets, plus Chat Completions–compatible services
 - ✅ Keys stored in Windows Credential Manager / macOS Keychain / Linux Secret Service
-- ✅ Local models and language packs installed on demand, verified, unloaded when idle
+- ✅ Local OCR models installed on demand, verified, unloaded when idle
 
 ### Updates & Settings
 
@@ -212,7 +211,7 @@ WinGet is [under review](https://github.com/microsoft/winget-pkgs/pull/488147). 
 <summary><strong>macOS and Linux notes</strong></summary>
 <br />
 
-- **macOS**: tested on an Apple silicon Mac, with the same features as the Windows version. Not notarized by Apple: on first launch, allow it in System Settings → Privacy & Security, then allow Snap Desk under Privacy & Security → Screen & System Audio Recording (called Screen Recording on macOS 14 and earlier). The app is signed with a fixed certificate, so updates keep the permission. Offline text recognition uses the built-in Apple Vision; PaddleOCR, WeChat OCR, and the offline translation engine are Windows-only, so use an online service instead.
+- **macOS**: tested on an Apple silicon Mac, with the same features as the Windows version. Not notarized by Apple: on first launch, allow it in System Settings → Privacy & Security, then allow Snap Desk under Privacy & Security → Screen & System Audio Recording (called Screen Recording on macOS 14 and earlier). The app is signed with a fixed certificate, so updates keep the permission. Offline text recognition uses the built-in Apple Vision; PaddleOCR and WeChat OCR are Windows-only, so use an online service instead.
 - The Linux build has only passed CI builds and automated tests and has not been tested on real hardware; please open an issue if something does not work.
 - **Linux**: the AppImage (about 100 MB) bundles its dependencies and updates online; the deb (about 20 MB) is upgraded by installing the new package. On Wayland, capture is single-display, recording goes through the ScreenCast portal, pause/resume, input effects, and live annotation are X11-only, clipboard history and selected-text translation go through Xwayland, and direct paste falls back to copy only.
 
@@ -229,7 +228,7 @@ For development, builds, and service integrations, see the [technical guide (Chi
 
 ## FAQ
 
-**Do OCR and translation work offline?** Yes. PaddleOCR, Windows OCR, Apple Vision, and WeChat OCR recognize text locally; CTranslate2 translates Chinese–English offline.
+**Do OCR and translation work offline?** OCR does: PaddleOCR, Windows OCR, Apple Vision, and WeChat OCR recognize text locally. Translation uses online services, or a compatible service running on your machine such as Ollama.
 
 **Is it free?** Yes, free and open source (GPL-3.0-only). Third-party online services may charge.
 

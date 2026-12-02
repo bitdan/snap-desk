@@ -1,17 +1,12 @@
-//! 翻译配置模型与地址校验；网络请求、凭据和本地引擎调度仍在各前端外壳。
+//! 翻译配置模型与地址校验；网络请求与凭据在各前端外壳。
+//!
+//! 翻译只走服务管理里的在线服务（OpenAI 兼容接口或 DeepL）。旧版本的本地 CTranslate2 引擎已移除
+//! （最后一版见标签 `archive/offline-translation`）：旧配置里的 `local-ctranslate2` 读取时转为
+//! 未绑定服务的在线翻译，翻译时提示先添加服务；`localIdleSeconds` 只接受不再保存。
 use serde::{Deserialize, Serialize};
 
-/// 内置本地语言包方向；下标 0 为英译中，1 为中译英（与语言包清单一致）。
-pub const LOCAL_MODEL_IDS: [&str; 2] = ["opus-mt-en-zh-int8", "opus-mt-zh-en-int8"];
-
-/// 目标语言对应的本地语言包；本地引擎只支持中英互译。
-pub fn local_model_id(target: &str) -> Result<&'static str, String> {
-    match target {
-        "zh-CN" => Ok(LOCAL_MODEL_IDS[0]),
-        "en" => Ok(LOCAL_MODEL_IDS[1]),
-        _ => Err("本地翻译仅支持英译中和中译英。".into()),
-    }
-}
+/// 已移除的本地翻译引擎在旧配置里的取值。
+const RETIRED_LOCAL: &str = "local-ctranslate2";
 
 /// DeepL 只接受官方 Free / Pro 的 `/v2/translate` 地址，避免把密钥发往其他站点。
 pub fn deepl_endpoint(value: &str) -> Result<url::Url, String> {
@@ -29,7 +24,7 @@ pub fn deepl_endpoint(value: &str) -> Result<url::Url, String> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "AiSettingsWire")]
 pub struct AiSettings {
-    /// 新配置默认本地；旧在线配置保留服务选择，发送前仍需单次授权。
+    /// `online-llm` 或 `deepl`；由所选服务决定（见 `services::translation_config`）。
     pub provider: String,
     /// 服务管理连接；空字符串兼容旧的地址配置和凭据。
     pub service_id: String,
@@ -38,12 +33,10 @@ pub struct AiSettings {
     pub model: String,
     pub target_language: String,
     pub timeout_seconds: u64,
-    /// 本地进程空闲回收秒数；0 保持缓存，旧配置默认五分钟。
-    pub local_idle_seconds: u64,
     /// 翻译完成后自动复制译文；由翻译界面执行。
     pub auto_copy: bool,
 }
-/// 区分旧字段缺失与显式选择，避免旧日语目标因本地只支持中英而使整个设置失效。
+/// 读取时兼容旧字段，继续拒绝未知字段。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 struct AiSettingsWire {
@@ -53,7 +46,9 @@ struct AiSettingsWire {
     model: String,
     target_language: String,
     timeout_seconds: u64,
-    local_idle_seconds: u64,
+    /// 兼容旧配置：本地翻译进程的闲置回收秒数，本地翻译已移除。
+    #[serde(rename = "localIdleSeconds")]
+    _local_idle_seconds: u64,
     auto_copy: bool,
     /// 兼容旧配置：截图翻译已固定原地覆盖原文，不再保存此开关。
     #[serde(rename = "overlay")]
@@ -72,7 +67,7 @@ impl Default for AiSettingsWire {
             model: value.model,
             target_language: value.target_language,
             timeout_seconds: value.timeout_seconds,
-            local_idle_seconds: value.local_idle_seconds,
+            _local_idle_seconds: 0,
             auto_copy: value.auto_copy,
             _overlay: false,
             _selection_context_menu: false,
@@ -81,23 +76,19 @@ impl Default for AiSettingsWire {
 }
 impl From<AiSettingsWire> for AiSettings {
     fn from(wire: AiSettingsWire) -> Self {
-        let provider = wire.provider.unwrap_or_else(|| {
-            if !wire.endpoint.is_empty()
-                || !["zh-CN", "en"].contains(&wire.target_language.as_str())
-            {
-                "online-llm".into()
-            } else {
-                "local-ctranslate2".into()
-            }
-        });
+        // 缺省或旧的本地引擎都按在线翻译读取；本地引擎没有服务与地址，清空即为“未选服务”。
+        let retired = wire.provider.as_deref() == Some(RETIRED_LOCAL);
+        let provider = match wire.provider {
+            Some(provider) if !retired => provider,
+            _ => "online-llm".into(),
+        };
         Self {
             provider,
-            service_id: wire.service_id,
-            endpoint: wire.endpoint,
-            model: wire.model,
+            service_id: if retired { String::new() } else { wire.service_id },
+            endpoint: if retired { String::new() } else { wire.endpoint },
+            model: if retired { String::new() } else { wire.model },
             target_language: wire.target_language,
             timeout_seconds: wire.timeout_seconds,
-            local_idle_seconds: wire.local_idle_seconds,
             auto_copy: wire.auto_copy,
         }
     }
@@ -105,24 +96,20 @@ impl From<AiSettingsWire> for AiSettings {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            provider: "local-ctranslate2".into(),
+            provider: "online-llm".into(),
             service_id: String::new(),
             endpoint: String::new(),
             model: String::new(),
             target_language: "zh-CN".into(),
             timeout_seconds: 45,
-            local_idle_seconds: 300,
             auto_copy: false,
         }
     }
 }
 impl AiSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if !["local-ctranslate2", "online-llm", "deepl"].contains(&self.provider.as_str()) {
+        if !["online-llm", "deepl"].contains(&self.provider.as_str()) {
             return Err("不支持此翻译引擎。".into());
-        }
-        if self.provider == "local-ctranslate2" {
-            local_model_id(&self.target_language)?;
         }
         if !self.endpoint.is_empty() {
             if self.provider == "deepl" {
@@ -140,16 +127,10 @@ impl AiSettings {
         if !(5..=120).contains(&self.timeout_seconds) {
             return Err("超时必须为 5～120 秒。".into());
         }
-        if self.local_idle_seconds != 0 && !(30..=3600).contains(&self.local_idle_seconds) {
-            return Err("闲置回收必须为 0 或 30～3600 秒。".into());
-        }
         Ok(())
     }
     pub fn ready(&self) -> Result<(), String> {
         self.validate()?;
-        if self.provider == "local-ctranslate2" {
-            return Ok(());
-        }
         if self.endpoint.is_empty()
             || (self.provider == "online-llm" && self.model.trim().is_empty())
         {
@@ -199,3 +180,27 @@ pub fn chat_endpoint(value: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_local_engine_loads_as_an_unbound_online_translator() {
+        let old: AiSettings = serde_json::from_str(
+            r#"{"provider":"local-ctranslate2","targetLanguage":"en","localIdleSeconds":300,"autoCopy":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.provider, "online-llm");
+        assert!(old.service_id.is_empty() && old.endpoint.is_empty());
+        assert_eq!((old.target_language.as_str(), old.auto_copy), ("en", true));
+        assert!(old.validate().is_ok());
+        assert!(old.ready().is_err(), "没有服务时提示先添加");
+        assert!(!serde_json::to_string(&old).unwrap().contains("localIdleSeconds"));
+        // 新配置默认同样是未绑定服务的在线翻译。
+        assert_eq!(AiSettings::default().provider, "online-llm");
+        let mut bad = AiSettings::default();
+        bad.provider = RETIRED_LOCAL.into();
+        assert!(bad.validate().is_err());
+    }
+}

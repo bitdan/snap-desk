@@ -14,4 +14,4 @@
 | ollama.svg | 本机兼容服务 |
 | baidu-color.svg | PaddleOCR / Paddle API |
 
-没有对应图标的服务（OCR.space、WeChat OCR、CTranslate2、自定义接口）继续使用字母图标。
+没有对应图标的服务（OCR.space、WeChat OCR、自定义接口）继续使用字母图标。

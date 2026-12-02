@@ -45,7 +45,7 @@ mod icons {
 
 
 
-/// 目标语言；本地翻译只支持前两项。
+/// 目标语言。
 const LANGUAGES: [(&str, &str); 6] = [
     ("zh-CN", "简体中文"),
     ("en", "英语"),
@@ -276,18 +276,8 @@ impl Translator {
         snap_core::i18n::for_language(&self.settings.appearance.language, key).to_owned()
     }
 
-    fn local(&self) -> bool {
-        self.config
-            .as_ref()
-            .is_ok_and(|c| c.provider == "local-ctranslate2")
-    }
-
     fn languages(&self) -> &'static [(&'static str, &'static str)] {
-        if self.local() {
-            &LANGUAGES[..2]
-        } else {
-            &LANGUAGES
-        }
+        &LANGUAGES
     }
 
     fn source_text(&self, cx: &App) -> String {
@@ -316,7 +306,7 @@ impl Translator {
                 self.auto_direction = self.source_language.is_empty()
                     && ["zh-CN", "en"].contains(&config.target_language.as_str());
                 self.apply_direction(cx);
-                if config.provider != "local-ctranslate2" && config.ready().is_err() {
+                if config.ready().is_err() {
                     self.error = Some(self.t("请先在“翻译”中选择服务，或在“服务管理”中添加服务。"));
                 }
             }
@@ -366,9 +356,6 @@ impl Translator {
         let detected = self.detected(cx);
         if self.auto_direction && ["zh-CN", "en"].contains(&detected) {
             return Some(detected.into());
-        }
-        if self.local() {
-            return Some(if self.target == "en" { "zh-CN" } else { "en" }.into());
         }
         None
     }
@@ -423,14 +410,7 @@ impl Translator {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // 本地翻译在常驻运行时上复用 worker；在线翻译每次用临时运行时。
-                    if ai.provider == "local-ctranslate2" {
-                        return crate::local_translate::translate(
-                            &request.texts,
-                            &request.target_language,
-                            ai.timeout_seconds,
-                        );
-                    }
+                    // 每次翻译用临时运行时发请求。
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -685,7 +665,6 @@ impl Translator {
     fn provider_label(&self) -> String {
         match &self.config {
             Err(_) => self.t("翻译服务"),
-            Ok(c) if c.provider == "local-ctranslate2" => self.t("本地翻译"),
             Ok(c) if c.provider == "deepl" => "DeepL".into(),
             Ok(c) => PRESETS
                 .iter()
@@ -707,7 +686,7 @@ impl Render for Translator {
         let ready = self
             .config
             .as_ref()
-            .is_ok_and(|cfg| cfg.provider == "local-ctranslate2" || cfg.ready().is_ok());
+            .is_ok_and(|cfg| cfg.ready().is_ok());
         let idle = !self.busy;
         let swap = self.swap_source(cx).is_some();
         let detected = self.detected(cx);
@@ -1070,10 +1049,7 @@ impl Render for Translator {
         } else {
             None
         };
-        let online = self
-            .config
-            .as_ref()
-            .is_ok_and(|cfg| cfg.provider != "local-ctranslate2");
+        let online = self.config.is_ok();
         let heading = card_heading()
             .child(
                 Icon::default()

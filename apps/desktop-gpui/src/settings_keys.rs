@@ -269,7 +269,6 @@ impl SettingsView {
             }
         }
         let saved = service.clone();
-        let local_supported = snap_core::recognition::local_runtime::supported();
         if let Err(error) = crate::shell::update_settings(cx, move |s| {
             match s.recognition_services.iter_mut().find(|x| x.id == saved.id) {
                 Some(slot) => *slot = saved.clone(),
@@ -279,7 +278,7 @@ impl SettingsView {
             if s.ai.service_id == saved.id {
                 super::bind_translation(s, &saved);
             } else {
-                super::adopt_translation(s, &saved, local_supported);
+                super::adopt_translation(s, &saved);
             }
         }) {
             self.error = Some(error);

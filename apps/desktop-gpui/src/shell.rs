@@ -130,13 +130,23 @@ pub fn start(
     // 剪贴板历史记录服务（按设置启用）；历史窗口由托盘“剪贴板”或快捷键打开。
     crate::clipboard::init(cx, &clipboard);
     crate::shelf::init(cx);
-    crate::local_translate::init(cx);
     crate::pins::init(cx, restore_pins);
     crate::capture::history::init(cx, persist_captures, capture_history_limit);
     // 到期的自动保存截图在后台清理（保存时也会顺带清理）。
     if clean_days > 0 {
         cx.background_executor().spawn(async move { crate::capture::clean_expired(clean_days) }).detach();
     }
+    // 旧版离线翻译（已移除）留下的引擎与语言包在后台删除，释放磁盘空间。
+    cx.background_executor()
+        .spawn(async move {
+            if let Some(dir) = snap_core::resources::directory() {
+                let removed = snap_core::resources::remove_retired(&dir);
+                if !removed.is_empty() {
+                    log::info!("event=gpui.retired_resources_removed folders={}", removed.join(","));
+                }
+            }
+        })
+        .detach();
     if first_launch {
         // 先保存再开窗口：保存时从磁盘重新读取，全新安装要把按系统选出的语言一并写入。
         let saved = update_settings(cx, |s| {
@@ -749,11 +759,10 @@ fn tray_icon() -> Result<tray_icon::Icon, String> {
     tray_icon::Icon::from_rgba(image.into_raw(), width, height).map_err(|e| e.to_string())
 }
 
-/// 退出前的资源收尾（本地翻译进程、剪贴板监听）后结束事件循环。
+/// 退出前的资源收尾（贴图会话、截图历史、剪贴板监听）后结束事件循环。
 fn finish(cx: &mut App) {
     crate::pins::save_session(cx);
     crate::capture::history::shutdown(cx);
-    crate::local_translate::shutdown();
     crate::clipboard::shutdown(cx);
     cx.quit();
 }

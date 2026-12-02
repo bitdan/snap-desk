@@ -45,8 +45,8 @@ auto-launch = "=0.6.0"
 semver = "1"
 # 应用更新包签名校验（minisign）。
 minisign-verify = "0.3"
-# 本地翻译 worker 进程桥（异步管道与超时）。
-tokio = { version = "1", features = ["rt", "sync", "process", "io-util", "time"] }
+# 资源下载与更新检查的单线程运行时与超时。
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 # 测试用编码器生成码图；只在编译测试时启用，不进入应用。

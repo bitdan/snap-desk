@@ -9,7 +9,6 @@ on:
     branches: [master]
     paths:
       - 'scripts/*.mjs'
-      - 'scripts/ci/translation-engine.json'
       - 'tools/**'
       - 'package.json'
       - 'package-lock.json'
@@ -18,7 +17,6 @@ on:
   pull_request:
     paths:
       - 'scripts/*.mjs'
-      - 'scripts/ci/translation-engine.json'
       - 'tools/**'
       - 'package.json'
       - 'package-lock.json'

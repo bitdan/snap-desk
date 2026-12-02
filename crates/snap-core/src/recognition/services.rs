@@ -80,7 +80,7 @@ pub fn find<'a>(settings: &'a Settings, id: &str) -> Result<&'a RecognitionServi
 /// 服务和功能偏好分别保存；运行时合并为原有翻译契约，保留单次上传确认。
 pub fn translation_config(settings: &Settings) -> Result<super::translation::AiSettings, String> {
     let mut value = settings.ai.clone();
-    if value.provider != "local-ctranslate2" && !value.service_id.is_empty() {
+    if !value.service_id.is_empty() {
         let service = find(settings, &value.service_id)?;
         if !service.supports_translation() {
             return Err("所选服务不支持翻译。".into());

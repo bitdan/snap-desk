@@ -132,7 +132,6 @@ Rust 原生实现，不内置浏览器内核。以下为 release 构建的实测
 | :---: | :---: |
 | ![截图翻译：译文覆盖原文位置](docs/assets/screenshots/translate.png) | ![独立翻译窗口：检测语言、中英自动互译与 DeepL 译文](docs/assets/screenshots/translation-window.png) |
 
-- ✅ 离线：CTranslate2 中英互译
 - ✅ 在线：DeepL、Groq、DeepSeek、OpenAI、自定义文本服务
 - ✅ 本机：Ollama 等兼容服务
 - ✅ 划词翻译、截图翻译、贴图翻译、独立翻译窗口
@@ -146,7 +145,7 @@ Rust 原生实现，不内置浏览器内核。以下为 release 构建的实测
 - ✅ 多账号 / 多模型连接，多密钥逐个测试
 - ✅ 内置 DeepSeek、Groq、OCR.space、PaddleOCR、DeepL 预设，兼容 Chat Completions 接口
 - ✅ 密钥存入 Windows 凭据库 / macOS 钥匙串 / Linux Secret Service
-- ✅ 本地模型与语言包按需安装、校验、空闲回收
+- ✅ 本地 OCR 模型按需安装、校验、空闲回收
 
 ### 更新与设置
 
@@ -211,7 +210,7 @@ WinGet [正在审核](https://github.com/microsoft/winget-pkgs/pull/488147)，AU
 <summary><strong>macOS 与 Linux 说明</strong></summary>
 <br />
 
-- **macOS**：已在 Apple 芯片 Mac 上实机验证，功能与 Windows 版一致。未经 Apple 公证，首次打开需在“系统设置 → 隐私与安全性”中放行，并在“隐私与安全性 → 录屏与系统录音”中允许 Snap Desk（macOS 14 及更早叫“屏幕录制”）；应用使用固定签名，更新后无需重新授权。离线文字识别使用系统自带的 Apple Vision；PaddleOCR、WeChat OCR 与离线翻译引擎仅限 Windows，可改用在线服务。
+- **macOS**：已在 Apple 芯片 Mac 上实机验证，功能与 Windows 版一致。未经 Apple 公证，首次打开需在“系统设置 → 隐私与安全性”中放行，并在“隐私与安全性 → 录屏与系统录音”中允许 Snap Desk（macOS 14 及更早叫“屏幕录制”）；应用使用固定签名，更新后无需重新授权。离线文字识别使用系统自带的 Apple Vision；PaddleOCR 与 WeChat OCR 仅限 Windows，可改用在线服务。
 - Linux 版目前仅通过 CI 构建和自动化测试，尚未实机验证，遇到问题欢迎提交 Issue。
 - **Linux**：AppImage 约 100 MB，自带依赖并支持在线更新；deb 约 20 MB，升级需覆盖安装。Wayland 下仅支持单显示器截图，录屏经屏幕共享门户，暂停 / 恢复、键鼠特效与录制中标注仅 X11 可用，剪贴板历史与划词翻译经 Xwayland，直接粘贴退化为只复制。
 
@@ -228,7 +227,7 @@ WinGet [正在审核](https://github.com/microsoft/winget-pkgs/pull/488147)，AU
 
 ## 常见问题
 
-**OCR 和翻译能离线吗？** 可以。PaddleOCR、Windows OCR、Apple Vision、WeChat OCR 本机识别，CTranslate2 离线中英互译。
+**OCR 和翻译能离线吗？** OCR 可以：PaddleOCR、Windows OCR、Apple Vision、WeChat OCR 都在本机识别。翻译使用在线服务，也可以接入本机运行的 Ollama 等兼容服务。
 
 **免费吗？** 免费开源（GPL-3.0-only）。第三方在线服务可能收费。
 
