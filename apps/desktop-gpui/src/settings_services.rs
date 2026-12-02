@@ -1,6 +1,6 @@
 //! “识别与翻译 · 服务管理”页签。
 //!
-//! 本地引擎：PaddleOCR、系统 OCR、WeChat OCR、CTranslate2，显示品牌图标或字母块、说明与就绪状态；“管理”在条目下方
+//! 本地引擎：PaddleOCR、系统 OCR、WeChat OCR，显示品牌图标或字母块、说明与就绪状态；“管理”在条目下方
 //! 展开该引擎的操作（下载资源、重新检测、语言包）。在线服务：已添加的连接（图标、名称与模型、密钥与用途状态），
 //! “管理”打开编辑表单；“添加服务”按用途分组列出预设。服务商图标来自 lobe-icons（MIT，见 assets/brands/README.md）。
 use super::super::{col, heading, note, row, SettingsView};
@@ -155,7 +155,6 @@ pub(in super::super) fn provider_icon(
         ("windows-media", _) if cfg!(target_os = "macos") => (mono("AV", 0x1d1d1f), offline),
         ("windows-media", _) => (logo(Brand::Microsoft), offline),
         ("wechat-ocr", _) => (mono("WX", 0x07a35a), offline),
-        ("local-ctranslate2", _) => (mono("CT", 0x475569), offline),
         (_, Some(service)) => {
             let preset = preset_id(service);
             let local = url::Url::parse(&service.endpoint)
@@ -314,7 +313,7 @@ impl SettingsView {
         let macos = cfg!(target_os = "macos");
         // ---- 本地引擎 ----
         let unread = t("状态未读取");
-        let (ocr, translate) = (t("文字识别"), t("翻译"));
+        let ocr = t("文字识别");
         let paddle_ready = self.resources.as_ref().is_some_and(|r| r.ocr_ready());
         let paddle_status = match &self.resources {
             None => unread.clone(),
@@ -344,17 +343,7 @@ impl SettingsView {
             Some(w) if w.detected => t("已找到 WeChat OCR 组件"),
             Some(_) => t("未找到 WeChat OCR 组件"),
         };
-        let ct2_ready = self
-            .local
-            .as_ref()
-            .and_then(|l| l.as_ref().ok())
-            .is_some_and(|l| l.runtime_ready && l.models.iter().any(|m| m.ready));
-        let ct2_status = match &self.local {
-            None => unread.clone(),
-            Some(_) if ct2_ready => t("已安装"),
-            Some(_) => t("未安装"),
-        };
-        let engines: [(&str, &str, String, Div, bool, bool, String); 4] = [
+        let engines: [(&str, &str, String, Div, bool, bool, String); 3] = [
             (
                 "ppocr",
                 "PaddleOCR",
@@ -386,15 +375,6 @@ impl SettingsView {
                 self.recognition.wechat.as_ref().is_none_or(|w| w.supported),
                 format!("{wechat_status} · {ocr}"),
             ),
-            (
-                "ct2",
-                "CTranslate2",
-                t("本地中英互译 · 离线"),
-                tile(None, "CT", 0x475569),
-                ct2_ready,
-                true,
-                format!("{ct2_status} · {translate}"),
-            ),
         ];
         let mut local: Vec<AnyElement> = Vec::new();
         for (index, (_, name, description, icon, ready, enabled, status)) in
@@ -414,8 +394,7 @@ impl SettingsView {
                 };
                 match index {
                     0 => view.load_resources(cx),
-                    1 | 2 => view.load_recognition(cx),
-                    _ => view.load_local(cx),
+                    _ => view.load_recognition(cx),
                 }
                 cx.notify();
             }));
@@ -435,7 +414,7 @@ impl SettingsView {
                 // 展开的管理区：沿用各引擎已有的操作行。
                 let rows: Vec<Div> = match index {
                     0 => vec![self.ocr_resource_row(t, cx)],
-                    1 | 2 => {
+                    _ => {
                         let label = t(if index == 1 {
                             "系统 OCR 语言包"
                         } else {
@@ -468,7 +447,6 @@ impl SettingsView {
                         }
                         vec![row(label, Some(hint), recheck)]
                     }
-                    _ => self.local_rows(t, cx),
                 };
                 local.push(
                     div()
@@ -497,7 +475,7 @@ impl SettingsView {
                 None => t("凭据状态未读取"),
             };
             let active = (s.ocr.provider == "service" && s.ocr.service_id == service.id)
-                || (s.ai.provider != "local-ctranslate2" && s.ai.service_id == service.id);
+                || s.ai.service_id == service.id;
             let uses = [
                 service.supports_ocr().then(|| t("文字识别")),
                 service.supports_translation().then(|| t("翻译")),

@@ -5,7 +5,6 @@
 //! - OCR 严格使用设置中所选引擎（本地 PP-OCR、系统 OCR、WeChat OCR（实验性，仅 Windows x64）、在线服务），
 //!   设置“自动复制”“自动合并换行”；
 //! - 进入翻译视图（截图翻译或点击“翻译文字”）即视为确认，自动用所选服务翻译识别出的文字；
-//!   本地 CTranslate2 翻译在本机进程中执行（`local_translate.rs`）；
 //! - 截图翻译默认原地覆盖：原文未改动时按段落翻译，并把译文按原图配色画回原位置
 //!   （`snap_core::recognition::overlay`），窗口只显示原图；缺坐标、倾斜或出错时才显示文字面板；
 //! - 原图支持缩放：滚轮或 Ctrl +/- 以光标（或中心）为锚点缩放，放大后左键拖动平移，双击或 Ctrl+0 还原；
@@ -544,10 +543,7 @@ impl Panel {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // 本地翻译在常驻运行时上复用 worker；在线翻译每次用临时运行时。
-                    if ai.provider == "local-ctranslate2" {
-                        return crate::local_translate::translate(&request.texts, &request.target_language, ai.timeout_seconds);
-                    }
+                    // 每次翻译用临时运行时发请求。
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

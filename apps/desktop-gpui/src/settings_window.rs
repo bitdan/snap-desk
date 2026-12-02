@@ -182,8 +182,6 @@ pub fn open_permissions(cx: &mut App) {
 
 #[path = "settings_about.rs"]
 mod about_page;
-#[path = "settings_local.rs"]
-mod local_page;
 #[path = "settings_logs.rs"]
 mod logs_page;
 #[path = "settings_probe.rs"]
@@ -416,7 +414,7 @@ struct SettingsView {
     /// 识别与翻译页：后台读取的语言与密钥状态、正在编辑的服务。
     recognition: recognition_page::RecognitionState,
     service_editor: Option<recognition_page::ServiceEditor>,
-    /// 服务管理页：展开管理区的本地引擎（0 PaddleOCR、1 系统 OCR、2 WeChat OCR、3 CTranslate2）。
+    /// 服务管理页：展开管理区的本地引擎（0 PaddleOCR、1 系统 OCR、2 WeChat OCR）。
     managing_local: Option<usize>,
     /// 服务管理页：“添加服务”预设面板是否展开。
     service_picker: bool,
@@ -426,8 +424,6 @@ struct SettingsView {
     resources: Option<snap_core::resources::Status>,
     resource_busy: bool,
     resource_progress: resources_page::Progress,
-    /// 本地翻译引擎与语言包状态。
-    local: Option<Result<snap_core::recognition::local_models::LocalStatus, String>>,
     /// 快捷键兼容测试。
     probe: probe::Probe,
     /// 每次文本修改加一；防抖任务只保存最新一次。
@@ -556,7 +552,6 @@ impl SettingsView {
             resources: None,
             resource_busy: false,
             resource_progress: Default::default(),
-            local: None,
             probe: Default::default(),
             nav_search,
             open_select: None,
@@ -3085,7 +3080,6 @@ impl Render for SettingsView {
                         }
                         if page == Page::Recognition {
                             view.load_recognition(cx);
-                            view.load_local(cx);
                         }
                         if page == Page::Recognition {
                             view.load_resources(cx);

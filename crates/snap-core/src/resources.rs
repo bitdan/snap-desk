@@ -42,6 +42,21 @@ pub fn directory() -> Option<PathBuf> {
     Some(crate::paths::data_dir()?.join("resources"))
 }
 
+/// 已移除功能留在资源目录里的文件夹：本地翻译引擎（translator-runtime）与语言包（translation）。
+const RETIRED: [&str; 2] = ["translator-runtime", "translation"];
+
+/// 删除已移除功能留下的资源（旧版本的离线翻译引擎与语言包，合计可达数百 MB）。
+/// 尽力而为：不存在时跳过，删除失败只返回已删除的名单，下次启动再试。
+pub fn remove_retired(dir: &Path) -> Vec<&'static str> {
+    RETIRED
+        .into_iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            path.is_dir() && std::fs::remove_dir_all(&path).is_ok()
+        })
+        .collect()
+}
+
 /// 大小与 SHA-256 都一致才算可用；模型和 DLL 用流式摘要，不额外分配整份资源的内存。
 pub fn verified(path: &Path, asset: &Asset) -> bool {
     if fs::metadata(path).map(|m| m.len()).ok() != Some(asset.size) {
@@ -290,6 +305,18 @@ mod tests {
         header[12..16].copy_from_slice(b"fvar");
         assert!(validate_font(&header).unwrap_err().contains("可变字体"));
         validate_font(include_bytes!("../tests/fixtures/export-test.ttf")).unwrap();
+    }
+
+    #[test]
+    fn retired_translation_folders_are_removed_and_others_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["translator-runtime/bin", "translation/opus-mt-en-zh-int8", "models"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("translation/opus-mt-en-zh-int8/model.bin"), b"x").unwrap();
+        assert_eq!(remove_retired(dir.path()), vec!["translator-runtime", "translation"]);
+        assert!(!dir.path().join("translation").exists() && dir.path().join("models").exists());
+        assert!(remove_retired(dir.path()).is_empty(), "已清理过就跳过");
     }
 
     #[test]

@@ -536,7 +536,6 @@ impl Panel {
         let service = recognition::services::translation_config(&self.settings)
             .ok()
             .map(|ai| match ai.provider.as_str() {
-                "local-ctranslate2" => self.t("本地翻译"),
                 "deepl" => "DeepL".into(),
                 _ => url::Url::parse(&ai.endpoint)
                     .ok()

@@ -33,7 +33,6 @@ Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步
 
 | 状态 | 引擎 / 服务 | 类型 | 当前接入范围 |
 | --- | --- | --- | --- |
-| ✅ | CTranslate2 | 离线 | 本地中英互译；引擎与语言包按需安装 |
 | ✅ | DeepL API Free / Pro | 在线 API | 官方 `/v2/translate`；使用 API Key |
 | ✅ | Groq | 在线 API | 兼容 Chat Completions 的文本模型，内置地址预设 |
 | ✅ | [DeepSeek](https://api-docs.deepseek.com/zh-cn/) | 在线 API | 内置 `https://api.deepseek.com/chat/completions` 与 `deepseek-flash`，复用兼容协议的批量文本翻译 |
@@ -41,7 +40,7 @@ Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步
 | ✅ | Ollama 等本机兼容服务 | 本机 API | 通过 `/v1/chat/completions` 接入；不代表已适配各平台的原生专用协议 |
 | ✅ | 自定义兼容文本模型 | 在线 API / 本机 API | 配置完整接口地址、模型 ID 与所需凭据 |
 
-本地翻译目前仅支持中英双向；在线文本翻译只发送待翻译文字，不直接接收截图文件。截图与贴图先由所选 OCR 提取文字，再在识别工作区内就地翻译；从翻译窗口发起的截图仍把原文交回翻译窗口。
+翻译只走服务管理中添加的服务（离线的 CTranslate2 引擎已移除，最后一版见标签 `archive/offline-translation`）；在线文本翻译只发送待翻译文字，不直接接收截图文件。截图与贴图先由所选 OCR 提取文字，再在识别工作区内就地翻译；从翻译窗口发起的截图仍把原文交回翻译窗口。
 
 ## 服务配置与凭据
 
@@ -66,8 +65,6 @@ DeepSeek 可在 OCR、翻译或服务管理中选择预设；服务管理保存�
 | 在线 OCR 适配 | [online_ocr.rs](crates/snap-core/src/recognition/online_ocr.rs) |
 | Paddle 异步任务与结果解析 | [paddle_ocr.rs](crates/snap-core/src/recognition/paddle_ocr.rs) |
 | 在线文本翻译 | [providers/](crates/snap-core/src/recognition/providers/) |
-
-本地翻译资源的许可材料见 [翻译模型许可说明](legal/translation/README.md)。
 
 ## 本地开发
 
@@ -130,7 +127,7 @@ apps/desktop-gpui/     # 桌面应用（主程序 snap-desk-gpui，打包时复�
   src/annotate.rs · live_annotate.rs  # 标注
   src/pins.rs · native.rs              # 桌面贴图与平台窗口能力
   src/clipboard*.rs · shelf.rs         # 剪贴板历史与顶部暂存架
-  src/recognition*.rs · translation_window.rs · local_translate.rs  # OCR、二维码 / 条形码与翻译
+  src/recognition*.rs · translation_window.rs  # OCR、二维码 / 条形码与翻译
   src/settings_*.rs    # 设置窗口各分类页
   src/updater.rs       # 在线更新（portable.ps1 为独立 EXE 的替换脚本）
   assets/              # 界面图标与服务商品牌图
@@ -147,9 +144,8 @@ crates/snap-core/      # 与界面无关的业务核心
   i18n/                # 界面与原生文案的英文词典
   tests/fixtures/      # 测试字体
 resources/             # 图标、随附许可证、macOS Entitlements / Info.plist、下载与模型目录（assets/）
-native/translator/     # 本地翻译 worker（CTranslate2，C++）
 tools/release-sign/    # 发布工具：在线更新包的 minisign 签名
-scripts/               # 打包、发版、签名与版本同步脚本（scripts/ci/ 为翻译引擎与模型流水线）
+scripts/               # 打包、发版、签名与版本同步脚本（scripts/ci/ 为 Linux 构建辅助脚本）
 ```
 
 core 不依赖 GPUI（`check:architecture` 检查），需要外壳能力时由调用方以闭包或 trait 注入。设置文件沿用旧版的位置与格式；开发时可用环境变量 `SNAP_DESK_SETTINGS` 指向另一份设置，与已安装的版本同时运行。

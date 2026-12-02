@@ -14,10 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  PYTHONUTF8: '1'
-  PYTHONIOENCODING: utf-8
-
 jobs:
   # 各平台开始十几分钟的原生构建前，先确认标签、更新说明、签名配置和前端测试都没问题。
   verify:
@@ -33,15 +29,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Verify embedded model catalog and published files
-        run: |
-          python scripts/ci/generate-model-catalog.py --check --remote
-          if ($LASTEXITCODE -ne 0) { throw '内置模型目录或发布附件验证失败' }
 
       - name: Setup Node.js
         uses: actions/setup-node@v6

@@ -252,7 +252,6 @@ impl SettingsView {
                 }
                 if page == super::Page::Recognition {
                     view.load_recognition(cx);
-                    view.load_local(cx);
                     view.load_resources(cx);
                 }
                 cx.notify();

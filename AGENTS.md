@@ -6,7 +6,7 @@
 
 - 桌面应用是 `apps/desktop-gpui`（GPUI，主程序 `snap-desk-gpui`，打包时复制为 `snap-desk`）：窗口、托盘、快捷键与界面按功能分文件（`capture.rs`、`pins.rs`、`clipboard*.rs`、`settings_*.rs` 等），`shell.rs` 负责启动组装与托盘/快捷键入口。界面图标与品牌图在 `apps/desktop-gpui/assets/`。
 - 与界面无关的业务逻辑放 `crates/snap-core`，不得依赖 `gpui` 或任何窗口/事件循环；需要通知界面或调用外壳能力时由调用方以闭包或 trait 注入。界面词典在 `crates/snap-core/i18n/`。完整模块地图见 [TECHNICAL.md](TECHNICAL.md#代码组织)。
-- 应用与打包共用的资源在 `resources/`（`icons/`、`licenses/`、macOS `Entitlements.plist` / `Info.plist`、`assets/` 下的下载与模型目录）；本地翻译 worker 源码在 `native/translator/`；发布签名工具在 `tools/release-sign/`。
+- 应用与打包共用的资源在 `resources/`（`icons/`、`licenses/`、macOS `Entitlements.plist` / `Info.plist`、`assets/` 下的下载与模型目录）；发布签名工具在 `tools/release-sign/`。
 - 新文件先确定功能归属并复用已有实现；单功能代码不进入共享层，业务状态与交互不继续堆入应用入口。跨功能直接引用能力所属模块；不通过复制代码、扩大可见性或全局兼容转发掩盖循环依赖。
 - 移动文件时同步 Rust 模块声明、`include_str!` / `include_bytes!` 等内嵌资源路径及脚本、工作流中的路径，不保留旧路径占位文件。
 

@@ -174,12 +174,12 @@ fn remove_service(settings: &mut Settings, id: &str) {
         settings.ocr.provider = "local-ppocr".into();
         settings.ocr.service_id.clear();
     }
-    // 正在使用的翻译服务被删：换成下一个翻译服务，没有时回到本地翻译。只清空服务标识会留下旧版
-    // “按地址直接配置”的运行时字段，翻译时去找按地址保存的旧密钥，提示缺少 API Key。
+    // 正在使用的翻译服务被删：换成下一个翻译服务，没有时清空选择（翻译时提示添加服务）。只清空服务标识
+    // 会留下旧版“按地址直接配置”的运行时字段，翻译时去找按地址保存的旧密钥，提示缺少 API Key。
     if settings.ai.service_id == id {
         match settings.recognition_services.iter().find(|s| s.supports_translation()).cloned() {
             Some(next) => bind_translation(settings, &next),
-            None => use_local_translation(settings),
+            None => clear_translation(settings),
         }
     }
 }
@@ -192,22 +192,17 @@ pub(super) fn bind_translation(settings: &mut Settings, service: &RecognitionSer
     settings.ai.model = service.model.clone();
 }
 
-fn use_local_translation(settings: &mut Settings) {
-    settings.ai.provider = "local-ctranslate2".into();
+/// 没有可用的翻译服务：清空选择，翻译时提示先添加服务。
+fn clear_translation(settings: &mut Settings) {
+    settings.ai.provider = "online-llm".into();
     settings.ai.service_id.clear();
     settings.ai.endpoint.clear();
     settings.ai.model.clear();
-    // 本地语言包只支持中英互译。
-    if !["zh-CN", "en"].contains(&settings.ai.target_language.as_str()) {
-        settings.ai.target_language = "zh-CN".into();
-    }
 }
 
-/// 保存翻译服务时，翻译引擎还没有可用的选择（未绑定服务，且不是本机支持的本地翻译，例如 macOS 首次添加）
-/// 就直接用它，免得保存、测试都成功后翻译仍报缺少密钥。
-pub(super) fn adopt_translation(settings: &mut Settings, service: &RecognitionService, local_supported: bool) {
-    let local_usable = settings.ai.provider == "local-ctranslate2" && local_supported;
-    if service.supports_translation() && settings.ai.service_id.is_empty() && !local_usable {
+/// 保存翻译服务时，翻译还没有绑定服务（例如首次添加）就直接用它，免得保存、测试都成功后翻译仍报缺少密钥。
+pub(super) fn adopt_translation(settings: &mut Settings, service: &RecognitionService) {
+    if service.supports_translation() && settings.ai.service_id.is_empty() {
         bind_translation(settings, service);
     }
 }
@@ -485,36 +480,33 @@ impl SettingsView {
             }),
         ));
         // ---- 翻译：翻译引擎下拉 ----
-        let local_supported = snap_core::recognition::local_runtime::supported();
-        let local_selected = s.ai.provider == "local-ctranslate2";
-        // (服务标识；空为本地翻译, 名称, 说明, 服务)
-        let mut engines_tr: Vec<(String, String, String, Option<RecognitionService>)> = Vec::new();
-        if local_supported || local_selected {
-            engines_tr.push((
-                String::new(),
-                t("本地翻译"),
-                t(if local_supported { "离线翻译，文字不上传（仅中英互译）" } else { "翻译引擎下载和导入目前仅支持 Windows x64。" }),
-                None,
-            ));
-        }
-        for service in s.recognition_services.iter().filter(|x| x.supports_translation()) {
-            engines_tr.push((
-                service.id.clone(),
-                service.name.clone(),
-                format!("{} · {}", t(service_kind(service)), key_hint(service)),
-                Some(service.clone()),
-            ));
-        }
+        // (服务标识, 名称, 说明, 服务)；翻译只走服务管理里支持翻译的服务。
+        let engines_tr: Vec<(String, String, String, RecognitionService)> = s
+            .recognition_services
+            .iter()
+            .filter(|x| x.supports_translation())
+            .map(|service| {
+                (
+                    service.id.clone(),
+                    service.name.clone(),
+                    format!("{} · {}", t(service_kind(service)), key_hint(service)),
+                    service.clone(),
+                )
+            })
+            .collect();
         let current_tr = engines_tr
             .iter()
-            .position(|(id, _, _, service)| if local_selected { service.is_none() } else { service.is_some() && *id == s.ai.service_id })
+            .position(|(id, ..)| !s.ai.service_id.is_empty() && *id == s.ai.service_id)
             .unwrap_or(usize::MAX);
-        let translator_hint = engines_tr.get(current_tr).map(|e| e.2.clone());
+        // 未选服务时提示去服务管理添加。
+        let translator_hint = match engines_tr.get(current_tr) {
+            Some(engine) => Some(engine.2.clone()),
+            None => Some(t("请先在“服务管理”中添加翻译服务。")),
+        };
         let picked_tr = engines_tr.clone();
-        // 没有可用的翻译引擎时列表为空（macOS 无本地翻译且未添加翻译服务），下拉框仍按第 0 项取图标。
-        let decor_tr = |index: usize| match engines_tr.get(index).map(|e| &e.3) {
-            Some(Some(service)) => catalog::provider_icon("service", Some(service), t),
-            Some(None) => catalog::provider_icon("local-ctranslate2", None, t),
+        // 没有翻译服务时列表为空，下拉框仍按第 0 项取图标。
+        let decor_tr = |index: usize| match engines_tr.get(index) {
+            Some(engine) => catalog::provider_icon("service", Some(&engine.3), t),
             None => (div(), None),
         };
         let translator_select = self.select_decorated(
@@ -524,11 +516,9 @@ impl SettingsView {
             &decor_tr,
             cx,
             move |view, index, cx| {
-                let chosen = picked_tr.get(index).and_then(|e| e.3.clone());
-                view.change(cx, move |s| match chosen {
-                    Some(chosen) => bind_translation(s, &chosen),
-                    None => use_local_translation(s),
-                })
+                if let Some(chosen) = picked_tr.get(index).map(|e| e.3.clone()) {
+                    view.change(cx, move |s| bind_translation(s, &chosen))
+                }
             },
         );
         let translators = div().pl(px(12.0)).child(row(t("翻译引擎"), translator_hint, translator_select).border_b_0());
@@ -546,7 +536,7 @@ impl SettingsView {
             cx,
             |s, v| s.ai.target_language = TARGETS[v].0.into(),
         );
-        let mut translation_rows = vec![
+        let translation_rows = vec![
             row(t("默认目标语言"), None, targets),
             row(
                 t("超时"),
@@ -561,9 +551,6 @@ impl SettingsView {
                 }),
             ),
         ];
-        if local_selected {
-            translation_rows.extend(self.local_rows(t, cx));
-        }
         // 页签：文字识别 / 翻译 / 服务管理，居中的分段控件。
         let tab = self.recognition_tab;
         let mut tabs = div()
@@ -874,8 +861,9 @@ mod tests {
         remove_service(&mut settings, &s.id);
         assert!(settings.recognition_services.is_empty());
         assert_eq!(settings.ocr.provider, "local-ppocr");
-        assert_eq!(settings.ai.provider, "local-ctranslate2");
+        assert_eq!(settings.ai.provider, "online-llm");
         assert!(settings.ai.service_id.is_empty() && settings.ai.endpoint.is_empty());
+        assert!(settings.ai.ready().is_err(), "没有翻译服务时提示先添加");
         assert!(settings.validate().is_ok());
     }
 
@@ -898,25 +886,23 @@ mod tests {
         let deepl = service("deepl", "https://api-free.deepl.com/v2/translate", false);
         let mut ocr_only = service("ocr-space", "https://api.ocr.space/parse/image", true);
         ocr_only.model = "2".into();
-        // macOS：默认的本地翻译不可用，新存的翻译服务直接启用；仅 OCR 的服务不绑定。
-        let mut mac = Settings::default();
-        adopt_translation(&mut mac, &ocr_only, false);
-        assert!(mac.ai.service_id.is_empty());
-        adopt_translation(&mut mac, &deepl, false);
-        assert_eq!((mac.ai.service_id.as_str(), mac.ai.provider.as_str()), (deepl.id.as_str(), "deepl"));
+        // 还没有翻译服务时，新存的翻译服务直接启用；仅 OCR 的服务不绑定。
+        let mut fresh = Settings::default();
+        adopt_translation(&mut fresh, &ocr_only);
+        assert!(fresh.ai.service_id.is_empty());
+        adopt_translation(&mut fresh, &deepl);
+        assert_eq!((fresh.ai.service_id.as_str(), fresh.ai.provider.as_str()), (deepl.id.as_str(), "deepl"));
         // 旧版删除服务后留下的“按地址直接配置”同样视为未绑定。
         let mut stale = Settings::default();
         stale.ai.provider = "deepl".into();
         stale.ai.endpoint = deepl.endpoint.clone();
-        adopt_translation(&mut stale, &deepl, true);
+        adopt_translation(&mut stale, &deepl);
         assert_eq!(stale.ai.service_id, deepl.id);
-        // 本地翻译可用，或已选其他服务时不改动。
-        let mut windows = Settings::default();
-        adopt_translation(&mut windows, &deepl, true);
-        assert_eq!(windows.ai.provider, "local-ctranslate2");
+        // 已选其他服务时不改动。
+        let mut bound = Settings::default();
         let other = service("openai-compatible", "https://api.example.com/v1/chat/completions", false);
-        bind_translation(&mut windows, &other);
-        adopt_translation(&mut windows, &deepl, false);
-        assert_eq!(windows.ai.service_id, other.id);
+        bind_translation(&mut bound, &other);
+        adopt_translation(&mut bound, &deepl);
+        assert_eq!(bound.ai.service_id, other.id);
     }
 }
