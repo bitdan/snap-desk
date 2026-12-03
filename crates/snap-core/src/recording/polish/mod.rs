@@ -549,6 +549,12 @@ mod tests {
     #[ignore]
     fn polish_file_from_env() {
         let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        for region in summary(&video, &Params::default()).unwrap().regions {
+            println!("zoom {:>6.0}–{:>6.0} ms at ({:.0}, {:.0}) × {:.2}", region.start_ms, region.end_ms, region.focus.0, region.focus.1, region.scale);
+        }
+        if std::env::var_os("SNAP_DESK_POLISH_REGIONS_ONLY").is_some() {
+            return;
+        }
         let output = export(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
         println!("polished: {}", output.display());
     }

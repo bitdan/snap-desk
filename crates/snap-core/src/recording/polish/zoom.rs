@@ -1,6 +1,8 @@
 //! 自动缩放：只用明确的点击与拖动生成缩放区间，不靠停留时间猜测。
 //!
-//! 间隔不超过 [`GROUP_GAP_MS`] 的点击合并为一组；组前留 0.5 秒推近、组后留 1 秒停留。焦点为组内
+//! 间隔不超过 [`GROUP_GAP_MS`]、且合起来仍能放进同一个放大视野的点击合并为一组；组前留 0.5 秒推近、
+//! 组后留 1 秒停留。时间相近但相距太远的两组不合并成一个大范围（那样只能浅浅放大、镜头来回平移），
+//! 而是首尾相接：镜头保持放大，直接平移到下一处。焦点为组内
 //! 点击与拖动轨迹外接框的中心，倍率让外接框约占视野 60%。相邻区间相隔不足 1.5 秒时合并，避免镜头来回抽动。
 use crate::recording::cursor_track::{Track, BUTTON_LEFT, BUTTON_RIGHT};
 
@@ -14,6 +16,8 @@ const MERGE_GAP_MS: f64 = 1500.0;
 /// 外接框占视野的比例；越小推得越近。
 const FILL: f64 = 0.6;
 const MIN_SCALE: f64 = 1.5;
+/// 一组点击的外接框最多占最小倍率视野的这个比例，超出就另起一组。
+const SPREAD: f64 = 0.6;
 /// 录制结束前这段时间内的按下不生成缩放：来不及推近，而且多半是点“停止”。
 const TAIL_MS: f64 = 1000.0;
 
@@ -48,6 +52,11 @@ impl Bounds {
         self.min = (self.min.0.min(x), self.min.1.min(y));
         self.max = (self.max.0.max(x), self.max.1.max(y));
     }
+    /// 外接框能否放进最小倍率的视野（留一些边距）。
+    fn fits(&self, size: (f64, f64)) -> bool {
+        self.max.0 - self.min.0 <= size.0 / MIN_SCALE * SPREAD && self.max.1 - self.min.1 <= size.1 / MIN_SCALE * SPREAD
+    }
+
     fn union(self, other: Bounds) -> Self {
         let mut out = self;
         out.add(other.min.0, other.min.1);
@@ -103,30 +112,40 @@ pub fn suggest(track: &Track, max_scale: f64) -> Vec<Region> {
         let end = (end + HOLD_MS).max(start + MIN_DURATION_MS);
         (Region { start_ms: start, end_ms: end, focus, scale }, bounds)
     };
-    // 先按点击间隔分组，再把彼此太近的区间合并。
+    let size = (width, height);
+    // 先按点击间隔与距离分组。
     let mut groups: Vec<(f64, f64, Bounds)> = Vec::new();
     for item in interactions(track) {
         match groups.last_mut() {
-            Some((_, end, bounds)) if item.press - *end <= GROUP_GAP_MS => {
+            Some((_, end, bounds)) if item.press - *end <= GROUP_GAP_MS && bounds.union(item.bounds).fits(size) => {
                 *end = end.max(item.release);
                 *bounds = bounds.union(item.bounds);
             }
             _ => groups.push((item.press, item.release, item.bounds)),
         }
     }
-    let mut regions: Vec<(Region, Bounds, f64)> = Vec::new();
+    // 再处理相邻区间：离得近且合起来放得下就合并；放不下就首尾相接，镜头不拉远直接平移过去。
+    // 元素：（区间，外接框，组内首次按下，组内最后松开）。
+    let mut regions: Vec<(Region, Bounds, f64, f64)> = Vec::new();
     for (start, end, bounds) in groups {
-        let (region, bounds) = region_for(start, end, bounds);
-        if let Some((previous, previous_bounds, previous_start)) = regions.last_mut() {
+        let (mut region, bounds) = region_for(start, end, bounds);
+        if let Some((previous, previous_bounds, previous_start, previous_end)) = regions.last_mut() {
             if region.start_ms - previous.end_ms < MERGE_GAP_MS {
                 let merged = previous_bounds.union(bounds);
-                (*previous, *previous_bounds) = region_for(*previous_start, end, merged);
-                continue;
+                if merged.fits(size) {
+                    (*previous, *previous_bounds) = region_for(*previous_start, end, merged);
+                    *previous_end = end;
+                    continue;
+                }
+                // 交接点：两段原本重叠时取上一组松开与下一组按下的中点，否则取下一段的起点。
+                let handoff = if region.start_ms < previous.end_ms { (*previous_end + start) / 2.0 } else { region.start_ms };
+                previous.end_ms = handoff;
+                region.start_ms = handoff;
             }
         }
-        regions.push((region, bounds, start));
+        regions.push((region, bounds, start, end));
     }
-    regions.into_iter().map(|(region, _, _)| region).collect()
+    regions.into_iter().map(|(region, _, _, _)| region).collect()
 }
 
 #[cfg(test)]
@@ -186,6 +205,29 @@ mod tests {
         assert_eq!(single[0].start_ms, 0.0);
         assert!(single[0].end_ms - single[0].start_ms >= MIN_DURATION_MS);
         assert!(suggest(&track(&[(0, 1, 1, 0), (500, 2, 2, 0)]), 2.0).is_empty(), "没有点击就不缩放");
+    }
+
+    #[test]
+    fn far_apart_clicks_become_adjacent_regions_instead_of_one_wide_zoom() {
+        // 画面 1000×500：左侧与右侧来回点击，间隔都不到 2.5 秒。
+        let t = track(&[
+            (1000, 100, 100, 1),
+            (1050, 100, 100, 0),
+            (2000, 900, 400, 1),
+            (2050, 900, 400, 0),
+            (3000, 120, 110, 1),
+            (3050, 120, 110, 0),
+            (20_000, 0, 0, 0),
+        ]);
+        let regions = suggest(&t, 2.0);
+        assert_eq!(regions.len(), 3, "{regions:?}");
+        assert_eq!(regions[0].focus, (100.0, 100.0));
+        assert_eq!(regions[1].focus, (900.0, 400.0));
+        // 首尾相接：交接点在上一次松开与下一次按下之间，镜头一直保持放大。
+        assert_eq!(regions[0].end_ms, regions[1].start_ms);
+        assert_eq!(regions[1].end_ms, regions[2].start_ms);
+        assert!(regions[0].end_ms > 1050.0 && regions[0].end_ms < 2000.0);
+        assert!(regions.iter().all(|r| r.scale == 2.0), "每处都按局部范围放大");
     }
 
     #[test]
