@@ -2,7 +2,7 @@
 //!
 //! Windows 使用 Media Foundation Source Reader：视频输出 NV12（与录制编码同一格式，软硬件解码器都支持），
 //! 再按录制编码器的 BT.601 有限范围公式逆变换为 BGRA；解码帧可能按 16 对齐补高，按录制尺寸裁掉。
-//! 其他平台暂不支持（美化录制本身也只在 Windows 开启）。
+//! macOS 使用 AVAssetReader（32BGRA + PCM16），Linux 使用 GStreamer decodebin（BGRx + S16LE）。
 use super::frame::BgraImage;
 use std::path::Path;
 
@@ -302,7 +302,488 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// 按行复制交错的 BGRx / BGRA 画面并裁到 `width × height`，alpha 统一为不透明。
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn copy_bgra(data: &[u8], stride: usize, rows: usize, width: u32, height: u32) -> Result<BgraImage, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || stride < w * 4 || rows < h || data.len() < stride * (h - 1) + w * 4 {
+        return Err("解码画面数据不完整。".into());
+    }
+    let mut image = BgraImage::new(width, height);
+    for (y, out) in image.data.chunks_exact_mut(w * 4).enumerate() {
+        out.copy_from_slice(&data[y * stride..y * stride + w * 4]);
+        for pixel in out.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+    Ok(image)
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    //! AVAssetReader：视频输出 32BGRA，音频输出 48 kHz 双声道交错 PCM16。两路按时间先后交错返回。
+    //! 定位时重建读取器并设置时间范围（AVAssetReader 开始读取后不能再定位）。
+    use super::{copy_bgra, Packet};
+    use crate::macos::{ns_string, CMTime, Id};
+    use objc2::{
+        class,
+        encode::{Encode, Encoding},
+        msg_send,
+        rc::{Allocated, Retained},
+        runtime::{AnyObject, Bool},
+    };
+    use std::{ffi::c_void, path::Path};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTimeRange {
+        start: CMTime,
+        duration: CMTime,
+    }
+    unsafe impl Encode for CMTimeRange {
+        const ENCODING: Encoding = Encoding::Struct("?", &[CMTime::ENCODING, CMTime::ENCODING]);
+    }
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeVideo: Id;
+        static AVMediaTypeAudio: Id;
+        static AVFormatIDKey: Id;
+        static AVSampleRateKey: Id;
+        static AVNumberOfChannelsKey: Id;
+        static AVLinearPCMBitDepthKey: Id;
+        static AVLinearPCMIsFloatKey: Id;
+        static AVLinearPCMIsBigEndianKey: Id;
+        static AVLinearPCMIsNonInterleaved: Id;
+    }
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        static kCVPixelBufferPixelFormatTypeKey: Id;
+        fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferGetBytesPerRow(buffer: *mut c_void) -> usize;
+        fn CVPixelBufferGetHeight(buffer: *mut c_void) -> usize;
+    }
+    #[link(name = "CoreMedia", kind = "framework")]
+    extern "C" {
+        fn CMSampleBufferGetImageBuffer(buffer: *mut c_void) -> *mut c_void;
+        fn CMSampleBufferGetDataBuffer(buffer: *mut c_void) -> *mut c_void;
+        fn CMSampleBufferGetPresentationTimeStamp(buffer: *mut c_void) -> CMTime;
+        fn CMBlockBufferGetDataLength(buffer: *mut c_void) -> usize;
+        fn CMBlockBufferCopyDataBytes(buffer: *mut c_void, offset: usize, length: usize, destination: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(value: *const c_void);
+    }
+
+    /// kCVPixelFormatType_32BGRA = 'BGRA'；'lpcm'。
+    const BGRA: i64 = 0x4247_5241;
+    const LINEAR_PCM: i64 = 0x6C70_636D;
+
+    unsafe fn number(value: i64) -> Id {
+        msg_send![class!(NSNumber), numberWithLongLong: value]
+    }
+
+    unsafe fn dictionary(pairs: &[(Id, Id)]) -> Id {
+        let keys: Vec<Id> = pairs.iter().map(|p| p.0).collect();
+        let values: Vec<Id> = pairs.iter().map(|p| p.1).collect();
+        msg_send![class!(NSDictionary), dictionaryWithObjects: crate::macos::ns_array(&values), forKeys: crate::macos::ns_array(&keys)]
+    }
+
+    unsafe fn first_track(asset: Id, kind: Id) -> Id {
+        let tracks: Id = msg_send![asset, tracksWithMediaType: kind];
+        if tracks.is_null() {
+            return std::ptr::null_mut();
+        }
+        msg_send![tracks, firstObject]
+    }
+
+    pub struct Reader {
+        asset: Retained<AnyObject>,
+        reader: Retained<AnyObject>,
+        video: Retained<AnyObject>,
+        audio_output: Option<Retained<AnyObject>>,
+        size: (u32, u32),
+        /// 已取出但还没返回的一段（另一路时间更早时先返回那一路）。
+        pending_video: Option<(i64, *mut c_void)>,
+        pending_audio: Option<(i64, *mut c_void)>,
+        video_done: bool,
+        audio_done: bool,
+        pub duration: Option<i64>,
+        pub fps: Option<u32>,
+        pub audio: bool,
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            unsafe {
+                for buffer in [self.pending_video.take(), self.pending_audio.take()].into_iter().flatten() {
+                    CFRelease(buffer.1);
+                }
+                let _: () = msg_send![&*self.reader, cancelReading];
+            }
+        }
+    }
+
+    impl Reader {
+        pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
+            let path = path.to_str().ok_or("录屏路径包含无法识别的字符。")?;
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let url: Id = msg_send![class!(NSURL), fileURLWithPath: ns_string(path)];
+                let asset: Option<Retained<AnyObject>> = msg_send![class!(AVURLAsset), URLAssetWithURL: url, options: std::ptr::null_mut::<AnyObject>()];
+                let asset = asset.ok_or("无法打开录屏文件。")?;
+                let track = first_track(&*asset as *const AnyObject as Id, AVMediaTypeVideo);
+                if track.is_null() {
+                    return Err("录屏文件没有视频流。".into());
+                }
+                let rate: f32 = msg_send![track, nominalFrameRate];
+                let duration: CMTime = msg_send![&*asset, duration];
+                let audio_track = first_track(&*asset as *const AnyObject as Id, AVMediaTypeAudio);
+                let (reader, video, audio_output) = build(&asset, track, audio_track, None)?;
+                Ok(Self {
+                    asset,
+                    reader,
+                    video,
+                    audio: audio_output.is_some(),
+                    audio_output,
+                    size,
+                    pending_video: None,
+                    pending_audio: None,
+                    video_done: false,
+                    audio_done: false,
+                    duration: duration.ticks(),
+                    fps: (rate > 0.0).then(|| (rate.round() as u32).clamp(1, 240)),
+                })
+            })
+        }
+
+        pub fn seek(&mut self, pts: i64) -> Result<(), String> {
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let asset = &*self.asset as *const AnyObject as Id;
+                let track = first_track(asset, AVMediaTypeVideo);
+                let range = CMTimeRange {
+                    start: CMTime::from_ticks(pts),
+                    duration: CMTime::from_ticks(self.duration.map_or(i64::MAX / 4, |d| (d - pts).max(1))),
+                };
+                let (reader, video, _) = build(&self.asset, track, std::ptr::null_mut(), Some(range))?;
+                for buffer in [self.pending_video.take(), self.pending_audio.take()].into_iter().flatten() {
+                    CFRelease(buffer.1);
+                }
+                let _: () = msg_send![&*self.reader, cancelReading];
+                self.reader = reader;
+                self.video = video;
+                self.audio_output = None;
+                self.video_done = false;
+                self.audio_done = true;
+                Ok(())
+            })
+        }
+
+        pub fn next(&mut self) -> Result<Option<Packet>, String> {
+            objc2::rc::autoreleasepool(|_| unsafe {
+                if self.pending_video.is_none() && !self.video_done {
+                    self.pending_video = copy_next(&self.video);
+                    self.video_done = self.pending_video.is_none();
+                }
+                if self.pending_audio.is_none() && !self.audio_done {
+                    match &self.audio_output {
+                        Some(output) => {
+                            self.pending_audio = copy_next(output);
+                            self.audio_done = self.pending_audio.is_none();
+                        }
+                        None => self.audio_done = true,
+                    }
+                }
+                let status: isize = msg_send![&*self.reader, status];
+                // AVAssetReaderStatusFailed = 3。
+                if status == 3 {
+                    return Err("录屏文件解码失败。".into());
+                }
+                let take_audio = match (self.pending_video, self.pending_audio) {
+                    (None, None) => return Ok(None),
+                    (Some(_), None) => false,
+                    (None, Some(_)) => true,
+                    (Some((video, _)), Some((audio, _))) => audio < video,
+                };
+                if take_audio {
+                    let (_, buffer) = self.pending_audio.take().expect("已检查");
+                    let block = CMSampleBufferGetDataBuffer(buffer);
+                    let mut bytes = vec![0u8; if block.is_null() { 0 } else { CMBlockBufferGetDataLength(block) }];
+                    if !bytes.is_empty() {
+                        CMBlockBufferCopyDataBytes(block, 0, bytes.len(), bytes.as_mut_ptr().cast());
+                    }
+                    CFRelease(buffer);
+                    let samples = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    return Ok(Some(Packet::Audio { samples }));
+                }
+                let (pts, buffer) = self.pending_video.take().expect("已检查");
+                let pixels = CMSampleBufferGetImageBuffer(buffer);
+                let result = if pixels.is_null() {
+                    Err("录屏文件解码失败。".to_string())
+                } else {
+                    CVPixelBufferLockBaseAddress(pixels, 1);
+                    let base = CVPixelBufferGetBaseAddress(pixels) as *const u8;
+                    let stride = CVPixelBufferGetBytesPerRow(pixels);
+                    let rows = CVPixelBufferGetHeight(pixels);
+                    let image = if base.is_null() {
+                        Err("录屏文件解码失败。".to_string())
+                    } else {
+                        copy_bgra(std::slice::from_raw_parts(base, stride * rows), stride, rows, self.size.0, self.size.1)
+                    };
+                    CVPixelBufferUnlockBaseAddress(pixels, 1);
+                    image
+                };
+                CFRelease(buffer);
+                Ok(Some(Packet::Video { pts, image: result? }))
+            })
+        }
+    }
+
+    /// 取下一段样本及其时间（100 ns）；读完或出错时为 None。返回的缓冲由调用方 CFRelease。
+    unsafe fn copy_next(output: &AnyObject) -> Option<(i64, *mut c_void)> {
+        let buffer: *mut c_void = msg_send![output, copyNextSampleBuffer];
+        if buffer.is_null() {
+            return None;
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer).ticks().unwrap_or(0);
+        Some((pts, buffer))
+    }
+
+    type Outputs = (Retained<AnyObject>, Retained<AnyObject>, Option<Retained<AnyObject>>);
+
+    /// 新建读取器：视频 BGRA 输出，有音轨时再加 PCM 输出；`range` 为定位后的读取范围。
+    unsafe fn build(asset: &AnyObject, video_track: Id, audio_track: Id, range: Option<CMTimeRange>) -> Result<Outputs, String> {
+        let mut error: Id = std::ptr::null_mut();
+        let allocated: Allocated<AnyObject> = msg_send![class!(AVAssetReader), alloc];
+        let reader: Option<Retained<AnyObject>> = msg_send![allocated, initWithAsset: asset, error: &mut error as *mut Id];
+        let reader = reader.ok_or("无法读取录屏文件。")?;
+        let video_settings = dictionary(&[(kCVPixelBufferPixelFormatTypeKey, number(BGRA))]);
+        let video: Option<Retained<AnyObject>> =
+            msg_send![class!(AVAssetReaderTrackOutput), assetReaderTrackOutputWithTrack: video_track, outputSettings: video_settings];
+        let video = video.ok_or("无法读取录屏画面。")?;
+        let _: () = msg_send![&*video, setAlwaysCopiesSampleData: Bool::NO];
+        let _: () = msg_send![&*reader, addOutput: &*video];
+        let mut audio = None;
+        if !audio_track.is_null() {
+            let settings = dictionary(&[
+                (AVFormatIDKey, number(LINEAR_PCM)),
+                (AVSampleRateKey, number(i64::from(crate::recording::audio::RATE))),
+                (AVNumberOfChannelsKey, number(crate::recording::audio::CHANNELS as i64)),
+                (AVLinearPCMBitDepthKey, number(16)),
+                (AVLinearPCMIsFloatKey, number(0)),
+                (AVLinearPCMIsBigEndianKey, number(0)),
+                (AVLinearPCMIsNonInterleaved, number(0)),
+            ]);
+            let output: Option<Retained<AnyObject>> =
+                msg_send![class!(AVAssetReaderTrackOutput), assetReaderTrackOutputWithTrack: audio_track, outputSettings: settings];
+            if let Some(output) = output {
+                let can_add: Bool = msg_send![&*reader, canAddOutput: &*output];
+                if can_add.as_bool() {
+                    let _: () = msg_send![&*reader, addOutput: &*output];
+                    audio = Some(output);
+                }
+            }
+        }
+        if let Some(range) = range {
+            let _: () = msg_send![&*reader, setTimeRange: range];
+        }
+        let started: Bool = msg_send![&*reader, startReading];
+        if !started.as_bool() {
+            return Err("无法读取录屏文件。".into());
+        }
+        Ok((reader, video, audio))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    //! GStreamer：filesrc → decodebin，视频经 videoconvert 输出 BGRx，音频经 audioconvert / audioresample
+    //! 输出 48 kHz 双声道 S16LE。两个 appsink 都不参与预滚（没有音轨时不会卡住），按需拉取。
+    use super::{copy_bgra, Packet};
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use gstreamer_app as gst_app;
+    use std::{
+        collections::VecDeque,
+        path::Path,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
+
+    const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(10);
+
+    pub struct Reader {
+        pipeline: gst::Pipeline,
+        video_sink: gst_app::AppSink,
+        audio_sink: gst_app::AppSink,
+        audio_linked: Arc<AtomicBool>,
+        size: (u32, u32),
+        pending: VecDeque<Vec<i16>>,
+        video_done: bool,
+        /// 定位后只读画面。
+        skip_audio: bool,
+        pub duration: Option<i64>,
+        pub fps: Option<u32>,
+        pub audio: bool,
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
+
+    fn make(factory: &str) -> Result<gst::Element, String> {
+        gst::ElementFactory::make(factory)
+            .build()
+            .map_err(|_| format!("缺少 GStreamer 插件 {factory}，请安装 gstreamer1.0-plugins-base / good。"))
+    }
+
+    impl Reader {
+        pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
+            gst::init().map_err(|e| format!("GStreamer 初始化失败：{e}"))?;
+            let location = path.to_str().ok_or("录屏路径包含无法识别的字符。")?;
+            let source = gst::ElementFactory::make("filesrc")
+                .property("location", location)
+                .build()
+                .map_err(|_| "缺少 GStreamer 插件 filesrc。".to_string())?;
+            let decode = make("decodebin")?;
+            let video_convert = make("videoconvert")?;
+            let audio_convert = make("audioconvert")?;
+            let audio_resample = make("audioresample")?;
+            let video_caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").build();
+            let audio_caps = gst::Caps::builder("audio/x-raw")
+                .field("format", "S16LE")
+                .field("rate", crate::recording::audio::RATE as i32)
+                .field("channels", crate::recording::audio::CHANNELS as i32)
+                .field("layout", "interleaved")
+                .build();
+            let video_sink = gst_app::AppSink::builder().caps(&video_caps).sync(false).build();
+            let audio_sink = gst_app::AppSink::builder().caps(&audio_caps).sync(false).build();
+            // 不参与预滚：没有音轨时音频支路不会让管线卡在 PAUSED 之前。
+            video_sink.set_property("async", false);
+            audio_sink.set_property("async", false);
+            let pipeline = gst::Pipeline::builder().build();
+            pipeline
+                .add_many([&source, &decode, &video_convert, video_sink.upcast_ref(), &audio_convert, &audio_resample, audio_sink.upcast_ref()])
+                .map_err(|e| format!("无法创建解码管线：{e}"))?;
+            source.link(&decode).map_err(|e| format!("无法创建解码管线：{e}"))?;
+            video_convert.link(&video_sink).map_err(|e| format!("无法创建解码管线：{e}"))?;
+            gst::Element::link_many([&audio_convert, &audio_resample, audio_sink.upcast_ref()]).map_err(|e| format!("无法创建解码管线：{e}"))?;
+            let audio_linked = Arc::new(AtomicBool::new(false));
+            let linked = audio_linked.clone();
+            let (video_target, audio_target) = (video_convert.clone(), audio_convert.clone());
+            decode.connect_pad_added(move |_, pad| {
+                let Some(caps) = pad.current_caps().or_else(|| Some(pad.query_caps(None))) else { return };
+                let Some(name) = caps.structure(0).map(|s| s.name().to_string()) else { return };
+                let target = if name.starts_with("video/") {
+                    &video_target
+                } else if name.starts_with("audio/") {
+                    &audio_target
+                } else {
+                    return;
+                };
+                if let Some(sink) = target.static_pad("sink") {
+                    if !sink.is_linked() && pad.link(&sink).is_ok() && name.starts_with("audio/") {
+                        linked.store(true, Ordering::Release);
+                    }
+                }
+            });
+            pipeline.set_state(gst::State::Paused).map_err(|e| format!("无法打开录屏文件：{e}"))?;
+            let _ = pipeline.state(TIMEOUT);
+            if let Some(error) = pipeline.bus().and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error])) {
+                if let gst::MessageView::Error(error) = error.view() {
+                    return Err(format!("无法打开录屏文件：{}", error.error()));
+                }
+            }
+            pipeline.set_state(gst::State::Playing).map_err(|e| format!("无法打开录屏文件：{e}"))?;
+            let duration = pipeline.query_duration::<gst::ClockTime>().map(|d| (d.nseconds() / 100) as i64);
+            let fps = video_sink
+                .static_pad("sink")
+                .and_then(|pad| pad.current_caps())
+                .and_then(|caps| caps.structure(0).and_then(|s| s.get::<gst::Fraction>("framerate").ok()))
+                .filter(|f| f.numer() > 0 && f.denom() > 0)
+                .map(|f| ((f.numer() + f.denom() / 2) / f.denom()).clamp(1, 240) as u32);
+            let audio = audio_linked.load(Ordering::Acquire);
+            Ok(Self {
+                pipeline,
+                video_sink,
+                audio_sink,
+                audio_linked,
+                size,
+                pending: VecDeque::new(),
+                video_done: false,
+                skip_audio: false,
+                duration,
+                fps,
+                audio,
+            })
+        }
+
+        pub fn seek(&mut self, pts: i64) -> Result<(), String> {
+            self.pending.clear();
+            self.skip_audio = true;
+            self.video_done = false;
+            self.pipeline
+                .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::from_nseconds(pts.max(0) as u64 * 100))
+                .map_err(|_| "无法定位录屏文件。".to_string())
+        }
+
+        fn drain_audio(&mut self, timeout: gst::ClockTime) -> bool {
+            let mut got = false;
+            while let Some(sample) = self.audio_sink.try_pull_sample(timeout) {
+                got = true;
+                if self.skip_audio {
+                    continue;
+                }
+                if let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) {
+                    self.pending.push_back(map.as_slice().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect());
+                }
+                if timeout == gst::ClockTime::ZERO {
+                    continue;
+                }
+                break;
+            }
+            got
+        }
+
+        pub fn next(&mut self) -> Result<Option<Packet>, String> {
+            if let Some(samples) = self.pending.pop_front() {
+                return Ok(Some(Packet::Audio { samples }));
+            }
+            if !self.video_done {
+                match self.video_sink.try_pull_sample(TIMEOUT) {
+                    Some(sample) => {
+                        self.drain_audio(gst::ClockTime::ZERO);
+                        let buffer = sample.buffer().ok_or("录屏文件解码失败。")?;
+                        let pts = buffer.pts().map_or(0, |t| (t.nseconds() / 100) as i64);
+                        let structure = sample.caps().and_then(|caps| caps.structure(0)).ok_or("录屏文件解码失败。")?;
+                        let height = structure.get::<i32>("height").map_err(|_| "录屏文件解码失败。")? as usize;
+                        let map = buffer.map_readable().map_err(|_| "录屏文件解码失败。")?;
+                        let stride = map.size() / height.max(1);
+                        let image = copy_bgra(map.as_slice(), stride, height, self.size.0, self.size.1)?;
+                        return Ok(Some(Packet::Video { pts, image }));
+                    }
+                    None if self.video_sink.is_eos() => self.video_done = true,
+                    None => return Err("录屏文件解码超时。".into()),
+                }
+            }
+            // 画面读完后取完剩余声音。
+            if self.audio_linked.load(Ordering::Acquire) && !self.skip_audio && !self.audio_sink.is_eos() && self.drain_audio(TIMEOUT) {
+                if let Some(samples) = self.pending.pop_front() {
+                    return Ok(Some(Packet::Audio { samples }));
+                }
+            }
+            Ok(self.pending.pop_front().map(|samples| Packet::Audio { samples }))
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::Packet;
     use std::path::Path;
@@ -353,5 +834,19 @@ mod tests {
             }
         }
         assert!(nv12_to_bgra(&[0; 10], 4, 4, 4, 4).is_err(), "数据不足");
+    }
+
+    #[test]
+    fn copies_padded_bgrx_rows_and_forces_opaque_alpha() {
+        // 3×2 画面，每行补到 16 字节；alpha 字节为 0（BGRx）。
+        let mut data = vec![0u8; 32];
+        for y in 0..2 {
+            for x in 0..3 {
+                data[y * 16 + x * 4..][..4].copy_from_slice(&[x as u8, y as u8, 7, 0]);
+            }
+        }
+        let image = copy_bgra(&data, 16, 2, 2, 2).unwrap();
+        assert_eq!(image.data, [0, 0, 7, 255, 1, 0, 7, 255, 0, 1, 7, 255, 1, 1, 7, 255]);
+        assert!(copy_bgra(&data, 8, 2, 3, 2).is_err(), "行跨度不足");
     }
 }

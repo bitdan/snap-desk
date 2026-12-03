@@ -267,6 +267,51 @@ impl Track {
     }
 }
 
+/// 内置箭头光标（黑底白边，热点在尖端），取不到系统光标图像时使用。
+///
+/// 按 `scale` 放大（物理像素 / 逻辑像素），4×4 超采样抗锯齿。
+pub fn default_arrow(scale: f64) -> CursorShape {
+    // 经典箭头轮廓（逻辑像素，热点 (0,0)）。
+    const OUTLINE: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 16.0), (4.0, 12.5), (7.0, 19.0), (9.5, 18.0), (6.5, 11.5), (11.5, 11.5)];
+    let scale = scale.clamp(1.0, 4.0);
+    let size = (22.0 * scale).ceil() as u32;
+    let inside = |x: f64, y: f64, grow: f64| {
+        // 外扩轮廓用于白边：把点向轮廓中心收缩等效于轮廓外扩。
+        let (cx, cy) = (4.5, 11.0);
+        let (x, y) = (cx + (x - cx) / grow, cy + (y - cy) / grow);
+        let mut hit = false;
+        for i in 0..OUTLINE.len() {
+            let (a, b) = (OUTLINE[i], OUTLINE[(i + 1) % OUTLINE.len()]);
+            if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+                hit = !hit;
+            }
+        }
+        hit
+    };
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for py in 0..size {
+        for px in 0..size {
+            let (mut fill, mut edge) = (0u32, 0u32);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = (f64::from(px) + (f64::from(sx) + 0.5) / 4.0) / scale - 0.6;
+                    let y = (f64::from(py) + (f64::from(sy) + 0.5) / 4.0) / scale - 0.6;
+                    if inside(x, y, 1.0) {
+                        fill += 1;
+                    } else if inside(x, y, 1.18) {
+                        edge += 1;
+                    }
+                }
+            }
+            let alpha = (fill + edge) * 255 / 16;
+            let white = if fill + edge == 0 { 0 } else { edge * 255 / (fill + edge) };
+            let index = ((py * size + px) * 4) as usize;
+            rgba[index..index + 4].copy_from_slice(&[white as u8, white as u8, white as u8, alpha as u8]);
+        }
+    }
+    CursorShape { width: size, height: size, hotspot: (1, 1), rgba }
+}
+
 /// 视频旁的光标轨道路径：`录屏.mp4` → `录屏.cursor`。
 pub fn sidecar_path(video: &Path) -> std::path::PathBuf {
     video.with_extension("cursor")
@@ -382,6 +427,18 @@ mod tests {
         let track = Track::build(&[raw(0, 1, 1, 0)], vec![arrow()], (10, 10), (0, 0), identity);
         track.write(&path).unwrap();
         assert_eq!(Track::read(&path).unwrap(), track);
+    }
+
+    #[test]
+    fn default_arrow_has_a_black_body_and_white_edge() {
+        let arrow = default_arrow(2.0);
+        assert_eq!((arrow.width, arrow.height), (44, 44));
+        let at = |x: u32, y: u32| &arrow.rgba[((y * arrow.width + x) * 4) as usize..][..4];
+        assert_eq!(at(5, 14)[3], 255, "箭头内部不透明");
+        assert!(at(5, 14)[0] < 40, "箭头主体为黑色");
+        assert_eq!(at(40, 2)[3], 0, "右上角透明");
+        let edge = (0..arrow.width).map(|x| at(x, 14)).find(|p| p[3] > 0).unwrap();
+        assert!(edge[0] > 200, "左缘是白边：{edge:?}");
     }
 
     #[test]
