@@ -42,6 +42,12 @@ impl Decoder {
     pub fn next(&mut self) -> Result<Option<Packet>, String> {
         self.inner.next()
     }
+
+    /// 定位到 `pts`（100 ns）之前最近的关键帧，之后 [`Decoder::next`] 从那里继续；预览单帧用。
+    /// 只读画面：定位后不再输出音频。
+    pub fn seek(&mut self, pts: i64) -> Result<(), String> {
+        self.inner.seek(pts.max(0))
+    }
 }
 
 /// NV12（BT.601 有限范围）→ BGRA，只输出左上角 `width × height`；`stride` 为 Y 平面行字节数，
@@ -211,6 +217,19 @@ mod platform {
             Ok(())
         }
 
+        pub fn seek(&mut self, pts: i64) -> Result<(), String> {
+            unsafe {
+                if self.audio {
+                    let _ = self.reader.SetStreamSelection(AUDIO, false);
+                }
+                let position = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(pts);
+                self.reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &position).map_err(native_error)?;
+            }
+            self.video_done = false;
+            self.audio_done = true;
+            Ok(())
+        }
+
         pub fn next(&mut self) -> Result<Option<Packet>, String> {
             loop {
                 if self.video_done && self.audio_done {
@@ -301,6 +320,10 @@ mod platform {
 
         pub fn next(&mut self) -> Result<Option<Packet>, String> {
             Ok(None)
+        }
+
+        pub fn seek(&mut self, _: i64) -> Result<(), String> {
+            Ok(())
         }
     }
 }

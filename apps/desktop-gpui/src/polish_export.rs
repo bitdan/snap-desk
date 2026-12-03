@@ -1,4 +1,4 @@
-//! 美化导出的外壳：美化录制完成后自动在后台导出，右下角显示进度卡片（单击取消），
+//! 美化导出的外壳：美化窗口确认后在后台导出，右下角显示进度卡片（单击取消），
 //! 完成后提示“美化完成”并可定位文件。导出本身在 `snap_core::recording::polish`，这里只负责线程与提示。
 //!
 //! 同时只运行一个导出；新的导出请求在上一个结束前忽略（记录日志）。
@@ -86,8 +86,8 @@ impl Render for Card {
     }
 }
 
-/// 开始美化导出 `video`；已有导出在运行时忽略。
-pub fn start(cx: &mut App, video: PathBuf) {
+/// 按 `params` 开始美化导出 `video`；已有导出在运行时忽略。
+pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
     if cx.default_global::<Running>().0.is_some() {
         log::warn!("event=gpui.polish_skipped reason=busy");
         return;
@@ -144,7 +144,7 @@ pub fn start(cx: &mut App, video: PathBuf) {
     let job = {
         let (video, progress, cancel) = (video.clone(), progress.clone(), cancel.clone());
         cx.background_executor().spawn(async move {
-            polish::export(&video, &polish::Params::default(), EncodingPreference::Auto, &cancel, |value| {
+            polish::export(&video, &params, EncodingPreference::Auto, &cancel, |value| {
                 progress.store((value * 1000.0) as u32, Ordering::Relaxed);
             })
         })

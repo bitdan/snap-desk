@@ -1528,5 +1528,19 @@
   "正在美化录屏": "Polishing recording",
   "单击取消": "Click to cancel",
   "美化完成，单击在文件夹中显示": "Polished, click to show in folder",
-  "美化导出失败，单击查看原录屏": "Polishing failed, click to show the original"
+  "美化导出失败，单击查看原录屏": "Polishing failed, click to show the original",
+  "美化录屏": "Polish recording",
+  "正在生成预览…": "Generating preview…",
+  "缩放": "Zoom",
+  "自动缩放": "Auto zoom",
+  "跟随光标": "Follow cursor",
+  "留白": "Padding",
+  "光标": "Cursor",
+  "点击回弹": "Click bounce",
+  "随速度倾斜": "Tilt with speed",
+  "点击波纹": "Click ripple",
+  "无": "None",
+  "小": "Small",
+  "中": "Medium",
+  "大": "Large"
 }

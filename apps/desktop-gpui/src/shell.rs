@@ -318,6 +318,9 @@ fn handle(cx: &mut App, event: ShellEvent) {
             if let Some(action) = settings::action_from_args(&args) {
                 run_action(cx, action, "cli");
             }
+            if let Some(video) = crate::polish_window::video_from_args(&args) {
+                crate::polish_window::open(cx, video);
+            }
         }
     }
 }

@@ -843,11 +843,11 @@ impl Controls {
             close_border(cx);
             close_annotations(cx);
             crate::shelf::resume(cx);
-            // 美化录制的成品带光标轨道：自动开始美化导出（原片保留）。
+            // 美化录制的成品带光标轨道：打开美化窗口预览并调整，确认后导出（原片保留）。
             if phase == Some(Phase::Completed) {
                 if let Some(path) = self.view.as_ref().and_then(|v| v.path.clone()).map(std::path::PathBuf::from) {
                     if crate::polish_export::available(&path) {
-                        cx.defer(move |cx| crate::polish_export::start(cx, path));
+                        cx.defer(move |cx| crate::polish_window::open(cx, path));
                     }
                 }
             }
