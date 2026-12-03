@@ -1,17 +1,24 @@
 //! 虚拟镜头：视野中心与倍率各用一个临界阻尼弹簧逼近目标，按 1 ms 子步积分，结果与帧率无关。
-//! 平移比推拉更慢，避免镜头在两处之间来回时显得晃；整体快慢由“缩放速度”调节。
+//! 平移比推拉更慢，整体快慢由“缩放速度”调节。
 //!
-//! 进入缩放区间时目标为（焦点，倍率），离开时回到（画面中心，1×）。放大期间开启跟随时，
-//! 光标离开视野内部 [`SAFE_ZONE`] 范围才平移目标中心，而且只移到刚好让光标回到安全区，画面不会一直晃。
+//! 进入缩放区间时目标为（焦点，倍率）；离开时倍率回到 1×，目标中心保持不动（随视野变大自然被夹回画面中央），
+//! 不会边拉远边横移。自动片段的倍率保证组内点击都放得进视野，所以跟随只在光标贴近视野边缘
+//! （越出 [`EDGE_ZONE`]）并持续 [`FOLLOW_DELAY_MS`] 时才动：目标中心移到刚好让光标回到视野中央
+//! [`RECENTER_ZONE`] 范围的边上。在视野内来回点击、光标短暂掠过边缘都不动镜头。
+//! （Recordly 全屏 1.8× 视野小，用中央 50% 作触发区；我们的录制区域小、倍率低，同样做法会频繁平移。）
 use super::zoom::Region;
 
-/// 推拉与平移的弹簧角频率（1/s，速度 1× 时）：推拉约 1 秒、平移约 1.2 秒基本到位。
-/// 用户反馈原先 0.6 秒到位的镜头看着晕，演示视频宁可慢一些。
-const SCALE_OMEGA: f64 = 5.0;
-const PAN_OMEGA: f64 = 4.0;
+/// 推拉与平移的弹簧角频率（1/s，速度 1× 时）：推拉约 1.2 秒、平移约 1.6 秒基本到位
+/// （Recordly 默认推近约 1.5 秒、拉远约 1 秒）。用户反馈快镜头看着晕，演示视频宁可慢一些。
+const SCALE_OMEGA: f64 = 4.0;
+const PAN_OMEGA: f64 = 3.0;
 const STEP_S: f64 = 0.001;
-/// 安全区占视野半宽 / 半高的比例。
-const SAFE_ZONE: f64 = 0.6;
+/// 触发跟随的范围：光标越出视野半宽 / 半高的这个比例（贴近视野边缘）才算要跟随。
+const EDGE_ZONE: f64 = 0.9;
+/// 跟随后光标所在的位置：视野中央这个比例范围的边上。
+const RECENTER_ZONE: f64 = 0.5;
+/// 光标贴边持续这么久才移动镜头，过滤掠过边缘的移动。
+const FOLLOW_DELAY_MS: f64 = 500.0;
 
 /// 一帧的视野：录制画面中的中心点与倍率（≥ 1）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +43,8 @@ pub struct Camera {
     scale_velocity: f64,
     goal: (f64, f64),
     region: Option<usize>,
+    /// 光标开始离开安全区的时刻。
+    outside_since: Option<f64>,
     t_ms: f64,
     /// 速度倍率（0.3–2），乘到弹簧角频率上。
     speed: f64,
@@ -50,7 +59,7 @@ impl Camera {
         let size = (f64::from(width), f64::from(height));
         let center = (size.0 / 2.0, size.1 / 2.0);
         let speed = if speed.is_finite() { speed.clamp(0.3, 2.0) } else { 1.0 };
-        Self { size, center, velocity: (0.0, 0.0), scale: 1.0, scale_velocity: 0.0, goal: center, region: None, t_ms: 0.0, speed }
+        Self { size, center, velocity: (0.0, 0.0), scale: 1.0, scale_velocity: 0.0, goal: center, region: None, outside_since: None, t_ms: 0.0, speed }
     }
 
     /// 推进到 `t_ms`（只前进）。`cursor` 为当前光标位置（录制画面像素），用于跟随。
@@ -74,16 +83,27 @@ impl Camera {
                 let region = regions[index];
                 if self.region != Some(index) {
                     self.goal = region.focus;
+                    self.outside_since = None;
                 }
-                if follow {
-                    if let Some(cursor) = cursor {
-                        self.goal = keep_in_safe_zone(self.goal, cursor, region.scale, self.size);
+                if let (true, Some(cursor)) = (follow, cursor) {
+                    if inside(self.goal, cursor, region.scale, self.size, EDGE_ZONE) {
+                        self.outside_since = None;
+                    } else {
+                        let since = *self.outside_since.get_or_insert(self.t_ms);
+                        if self.t_ms - since >= FOLLOW_DELAY_MS {
+                            self.goal = recenter(self.goal, cursor, region.scale, self.size);
+                            self.outside_since = None;
+                        }
                     }
                 }
                 self.goal = clamp_center(self.goal, region.scale, self.size);
                 (region.scale, self.goal)
             }
-            None => (1.0, (self.size.0 / 2.0, self.size.1 / 2.0)),
+            // 拉远时不另设中心目标：原目标随视野变大被夹回，视野自然回到画面中央。
+            None => {
+                self.goal = clamp_center(self.goal, self.scale, self.size);
+                (1.0, self.goal)
+            }
         };
         self.region = active;
         let spring = |x: &mut f64, v: &mut f64, target: f64, omega: f64| {
@@ -96,7 +116,15 @@ impl Camera {
         self.scale = self.scale.max(1.0);
         spring(&mut self.center.0, &mut self.velocity.0, goal.0, pan_omega);
         spring(&mut self.center.1, &mut self.velocity.1, goal.1, pan_omega);
-        self.center = clamp_center(self.center, self.scale, self.size);
+        let clamped = clamp_center(self.center, self.scale, self.size);
+        // 顶到画面边缘的方向不保留速度，免得下次移动先被旧速度带偏。
+        if clamped.0 != self.center.0 {
+            self.velocity.0 = 0.0;
+        }
+        if clamped.1 != self.center.1 {
+            self.velocity.1 = 0.0;
+        }
+        self.center = clamped;
     }
 }
 
@@ -106,19 +134,17 @@ fn clamp_center(center: (f64, f64), scale: f64, size: (f64, f64)) -> (f64, f64) 
     (center.0.clamp(half.0, size.0 - half.0), center.1.clamp(half.1, size.1 - half.1))
 }
 
-/// 光标越出安全区时，只把中心移到刚好让光标回到安全区边缘。
-fn keep_in_safe_zone(goal: (f64, f64), cursor: (f64, f64), scale: f64, size: (f64, f64)) -> (f64, f64) {
-    let reach = (size.0 / (2.0 * scale) * SAFE_ZONE, size.1 / (2.0 * scale) * SAFE_ZONE);
-    let axis = |goal: f64, cursor: f64, reach: f64| {
-        if cursor > goal + reach {
-            cursor - reach
-        } else if cursor < goal - reach {
-            cursor + reach
-        } else {
-            goal
-        }
-    };
-    (axis(goal.0, cursor.0, reach.0), axis(goal.1, cursor.1, reach.1))
+/// 光标是否在以 `center` 为中心、`scale` 倍视野的中央 `zone` 比例范围内。
+fn inside(center: (f64, f64), cursor: (f64, f64), scale: f64, size: (f64, f64), zone: f64) -> bool {
+    let reach = (size.0 / (2.0 * scale) * zone, size.1 / (2.0 * scale) * zone);
+    (cursor.0 - center.0).abs() <= reach.0 && (cursor.1 - center.1).abs() <= reach.1
+}
+
+/// 把中心移到刚好让光标落在视野中央 [`RECENTER_ZONE`] 范围的边上（已在范围内的方向不动）。
+fn recenter(center: (f64, f64), cursor: (f64, f64), scale: f64, size: (f64, f64)) -> (f64, f64) {
+    let reach = (size.0 / (2.0 * scale) * RECENTER_ZONE, size.1 / (2.0 * scale) * RECENTER_ZONE);
+    let axis = |center: f64, cursor: f64, reach: f64| center.clamp(cursor - reach, cursor + reach);
+    (axis(center.0, cursor.0, reach.0), axis(center.1, cursor.1, reach.1))
 }
 
 #[cfg(test)]
@@ -152,9 +178,10 @@ mod tests {
             camera.advance(1500.0, &regions, None, false).scale - 1.0
         };
         assert!(progress(0.6) < progress(1.0) && progress(1.0) < progress(1.5));
-        // 默认速度下推拉在区间开始后约 1 秒到位（误差 5% 以内）。
+        // 默认速度下推拉在区间开始后约 1.5 秒到位（误差 5% 以内），1 秒时还没到：比原先慢，看着不晕。
         let mut camera = Camera::new(1000, 600);
-        assert!(camera.advance(2000.0, &regions, None, false).scale > 1.95);
+        assert!(camera.advance(2000.0, &regions, None, false).scale < 1.95);
+        assert!(camera.advance(2500.0, &regions, None, false).scale > 1.95);
     }
 
     #[test]
@@ -169,12 +196,28 @@ mod tests {
     }
 
     #[test]
-    fn follow_moves_only_when_cursor_leaves_safe_zone() {
+    fn follow_moves_only_after_cursor_stays_near_the_view_edge() {
         let size = (1000.0, 600.0);
-        // 2× 视野半宽 250，安全区 150：光标在 (600, 300) 未越界。
-        assert_eq!(keep_in_safe_zone((500.0, 300.0), (600.0, 300.0), 2.0, size), (500.0, 300.0));
-        // 越界到 700：中心右移到 550，光标恰在安全区边缘。
-        assert_eq!(keep_in_safe_zone((500.0, 300.0), (700.0, 300.0), 2.0, size), (550.0, 300.0));
-        assert_eq!(keep_in_safe_zone((500.0, 300.0), (100.0, 300.0), 2.0, size), (250.0, 300.0));
+        // 2× 视野半宽 250、半高 150：触发范围 225 × 135，跟随后光标落在 125 × 75 的边上。
+        assert!(inside((500.0, 300.0), (720.0, 300.0), 2.0, size, EDGE_ZONE));
+        assert!(!inside((500.0, 300.0), (730.0, 300.0), 2.0, size, EDGE_ZONE));
+        assert_eq!(recenter((500.0, 300.0), (730.0, 300.0), 2.0, size), (605.0, 300.0));
+        assert_eq!(recenter((500.0, 300.0), (200.0, 320.0), 2.0, size), (325.0, 300.0));
+
+        let regions = [Region { start_ms: 0.0, end_ms: 10_000.0, focus: (500.0, 300.0), scale: 2.0 }];
+        let mut camera = Camera::new(1000, 600);
+        camera.advance(3000.0, &regions, Some((500.0, 300.0)), true);
+        // 光标在视野内来回（不贴边）：镜头不动。
+        let still = camera.advance(4000.0, &regions, Some((700.0, 420.0)), true);
+        assert!((still.center.0 - 500.0).abs() < 0.5 && (still.center.1 - 300.0).abs() < 0.5);
+        // 短暂贴边（不足 0.5 秒）后回来：镜头仍不动。
+        camera.advance(4400.0, &regions, Some((900.0, 300.0)), true);
+        let back = camera.advance(5000.0, &regions, Some((550.0, 300.0)), true);
+        assert!((back.center.0 - 500.0).abs() < 0.5, "{back:?}");
+        // 持续贴边：目标移到让光标回到中央一半范围的边上，镜头缓慢平移过去。
+        let moving = camera.advance(5700.0, &regions, Some((800.0, 300.0)), true);
+        assert!(moving.center.0 > 500.0 && moving.center.0 < 675.0, "{moving:?}");
+        let arrived = camera.advance(8000.0, &regions, Some((800.0, 300.0)), true);
+        assert!((arrived.center.0 - 675.0).abs() < 2.0, "{arrived:?}");
     }
 }

@@ -453,7 +453,7 @@ impl Render for PolishWindow {
             zoom = zoom
                 .child(chip("emphasis-zoom", self.t("推近"), p.emphasis == Emphasis::Zoom).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Zoom))))
                 .child(chip("emphasis-spotlight", self.t("聚光"), p.emphasis == Emphasis::Spotlight).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Spotlight))));
-            for (index, scale) in [1.5, 1.8, 2.0, 2.5].into_iter().enumerate() {
+            for (index, scale) in [1.25, 1.5, 1.8, 2.2].into_iter().enumerate() {
                 zoom = zoom.child(
                     chip(("zoom-scale", index), format!("{scale}×"), (p.zoom_scale - scale).abs() < 1e-9)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom_scale = scale))),

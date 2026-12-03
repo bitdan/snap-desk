@@ -88,7 +88,7 @@ pub enum Background {
 #[serde(rename_all = "camelCase", default)]
 pub struct Params {
     pub zoom: bool,
-    /// 自动缩放倍率上限。
+    /// 自动缩放倍率上限（全屏等效：录制区域短边小于 1080 时按比例减弱）。
     pub zoom_scale: f64,
     /// 镜头推拉与平移的速度倍率（0.3–2，1 为默认）。
     pub zoom_speed: f64,
@@ -126,8 +126,9 @@ impl Default for Params {
     fn default() -> Self {
         Self {
             zoom: true,
-            // 用户反馈 2× 加上较快的镜头看着晕，默认降到 1.8×。
-            zoom_scale: 1.8,
+            // 用户反馈 1.8× 仍嫌放得太大。按全屏等效理解（小区域录制会再减弱，见 zoom::effective_scale），
+            // 取 Recordly 自动片段常见的 1.5×。
+            zoom_scale: 1.5,
             zoom_speed: 1.0,
             emphasis: Emphasis::Zoom,
             follow: true,
@@ -958,16 +959,17 @@ mod tests {
     #[test]
     fn preview_matches_exported_frame_and_summary_lists_regions() {
         let dir = tempfile::tempdir().unwrap();
-        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        // 录制区域太小（短边 ≤ 480）时不自动缩放，这里用 960×720 才有缩放片段。
+        let video = sample_recording(dir.path(), (960, 720), 30, 2);
         let params = Params::default();
         let summary = summary(&video, &params).unwrap();
         assert!((summary.duration_ms - 2000.0).abs() < 50.0, "{}", summary.duration_ms);
         assert_eq!(summary.regions.len(), 1, "两次点击间隔 0.7 秒，合成一段");
         let target = 1300.0;
         let preview = preview(&video, &params, target).unwrap();
-        assert_eq!(preview.dimensions(), (320, 240));
+        assert_eq!(preview.dimensions(), (960, 720));
         let output = export(&video, &params, EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
-        let mut decoder = Decoder::open(&output, (320, 240)).unwrap();
+        let mut decoder = Decoder::open(&output, (960, 720)).unwrap();
         let exported = loop {
             match decoder.next().unwrap() {
                 Some(Packet::Video { pts, image }) if pts as f64 / 10_000.0 + 1000.0 / 60.0 >= target => break image,
