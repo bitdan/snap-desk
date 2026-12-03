@@ -16,12 +16,14 @@ pub enum Packet {
 
 pub struct Decoder {
     inner: platform::Reader,
+    /// 早于它（100 ns）的画面直接丢弃，见 [`Decoder::skip_video_before`]。
+    skip_before: i64,
 }
 
 impl Decoder {
     /// `size` 为录制画面尺寸（来自光标轨道），解码帧比它大时裁掉补齐的边缘。
     pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
-        Ok(Self { inner: platform::Reader::open(path, size)? })
+        Ok(Self { inner: platform::Reader::open(path, size)?, skip_before: i64::MIN })
     }
 
     /// 时长（100 ns）；读不到时为 None。
@@ -40,7 +42,22 @@ impl Decoder {
 
     /// 下一段数据；所有流都结束时返回 None。
     pub fn next(&mut self) -> Result<Option<Packet>, String> {
-        self.inner.next()
+        loop {
+            match self.inner.next()? {
+                Some(Packet::Video { pts, .. }) if pts < self.skip_before => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// 之后 [`Decoder::next`] 不再返回 `pts`（100 ns）早于它的画面。实时播放只需要其中一部分帧，
+    /// 高帧率录屏逐帧转成 BGRA 跟不上；Windows 上被跳过的帧连拷贝和颜色转换都省掉。
+    pub fn skip_video_before(&mut self, pts: i64) {
+        self.skip_before = pts;
+        #[cfg(windows)]
+        {
+            self.inner.skip_before = pts;
+        }
     }
 
     /// 定位到 `pts`（100 ns）之前最近的关键帧，之后 [`Decoder::next`] 从那里继续；预览单帧用。
@@ -135,6 +152,8 @@ mod platform {
         frame: (u32, u32, usize),
         pub duration: Option<i64>,
         pub fps: Option<u32>,
+        /// 早于它的画面不拷贝、不转换（由 [`super::Decoder::skip_video_before`] 设置）。
+        pub skip_before: i64,
         pub audio: bool,
         video_done: bool,
         audio_done: bool,
@@ -184,6 +203,7 @@ mod platform {
                     audio,
                     video_done: false,
                     audio_done: !audio,
+                    skip_before: i64::MIN,
                     _runtime: runtime,
                 };
                 this.read_video_type()?;
@@ -263,6 +283,9 @@ mod platform {
                     }
                 }
                 let Some(sample) = sample else { continue };
+                if video && pts < self.skip_before {
+                    continue;
+                }
                 let bytes = unsafe { contiguous(&sample)? };
                 if video {
                     let (_, rows, stride) = self.frame;

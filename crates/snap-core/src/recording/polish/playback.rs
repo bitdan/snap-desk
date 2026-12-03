@@ -1,7 +1,8 @@
 //! 美化窗口的实时播放：后台线程从指定时刻连续解码并按导出同样的绘制生成画面，按真实时间节奏送出。
 //!
-//! 播放画面限制宽度与帧率（默认 960 px、30 帧）以保持流畅；绘制跟不上时跳过这一帧的绘制，
-//! 但镜头与光标状态照常推进，画面不会变成慢动作。只有画面，不播放声音。
+//! 播放画面限制宽度与帧率（默认 960 px、30 帧）以保持流畅：不需要的原片帧让解码器直接丢弃、不做颜色转换
+//! （120 帧录屏只转换四分之一）；每帧先画好再等到点送出，帧间隔均匀。跟不上时跳过绘制并瞄准当前时刻，
+//! 镜头与光标状态照常推进，画面不会变成慢动作。只有画面，不播放声音。
 //! 丢弃 [`Playback`] 即停止：设置停止标志并等待线程退出。
 use super::{read_track, Params, Renderer};
 use crate::recording::{
@@ -116,9 +117,13 @@ fn run(video: &PathBuf, params: &Params, from_ms: f64, until_ms: f64, stop: &Ato
         t += step;
     }
     decoder.seek((from_ms.max(0.0) * 10_000.0) as i64)?;
-    let started = Instant::now();
     let frame_ms = 1000.0 / f64::from(FPS);
-    let mut last_slot: Option<i64> = None;
+    let to_pts = |ms: f64| (ms * 10_000.0) as i64;
+    // 下一帧要显示的原片时刻；更早的画面让解码器直接丢弃（不转换），高帧率录屏也跟得上。
+    let mut wanted = from_ms;
+    decoder.skip_video_before(to_pts(wanted - step / 2.0));
+    // 时钟从第一帧送出时开始：定位后从关键帧解码到起点要花时间，不能算作落后。
+    let mut origin: Option<(Instant, f64)> = None;
     let mut last_sent = Instant::now();
     while let Some(packet) = decoder.next()? {
         if stop.load(Ordering::Acquire) {
@@ -126,35 +131,79 @@ fn run(video: &PathBuf, params: &Params, from_ms: f64, until_ms: f64, stop: &Ato
         }
         let Packet::Video { pts, image } = packet else { continue };
         let at = pts as f64 / 10_000.0;
-        if at + step / 2.0 < from_ms {
-            renderer.skip_to(at);
-            continue;
-        }
         if at >= until_ms {
             return Ok(());
         }
-        // 限制帧率：同一时段只画一帧。
-        let slot = (at / frame_ms) as i64;
-        if last_slot.is_some_and(|last| slot <= last) {
+        // 光标平滑按时间推进，按原片帧间隔补上跳过的时刻，与导出的运动一致（只算状态，很便宜）。
+        while t + step < at {
+            t += step;
+            renderer.skip_to(t);
+        }
+        t = at;
+        let (zero, zero_at) = *origin.get_or_insert((Instant::now(), at));
+        let now = zero_at + zero.elapsed().as_secs_f64() * 1000.0;
+        // 落后超过两帧：这帧不画，直接瞄准当前时刻，画面不会变成慢动作（但至少每 200 ms 送一帧）。
+        if at + 2.0 * frame_ms < now && last_sent.elapsed() < Duration::from_millis(200) {
             renderer.skip_to(at);
+            wanted = now + frame_ms;
+            decoder.skip_video_before(to_pts(wanted - step / 2.0));
             continue;
         }
-        last_slot = Some(slot);
-        let due = Duration::from_secs_f64(((at - from_ms) / 1000.0).max(0.0));
-        let now = started.elapsed();
-        // 落后超过两帧就跳过绘制（但至少每 200 ms 送一帧，避免一直不更新）。
-        if now > due + Duration::from_secs_f64(2.0 * frame_ms / 1000.0) && last_sent.elapsed() < Duration::from_millis(200) {
-            renderer.skip_to(at);
-            continue;
-        }
-        if due > now {
-            std::thread::sleep(due - now);
-        }
+        // 先画好再等到点送出：绘制耗时每帧不同，等到点后再画会让帧间隔忽长忽短。
         let frame = renderer.render(at, &image);
+        let due = Duration::from_secs_f64(((at - zero_at) / 1000.0).max(0.0));
+        let elapsed = zero.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
         if !send(sender, Ok((at, frame)), stop) {
             return Ok(());
         }
         last_sent = Instant::now();
+        wanted = wanted.max(at) + frame_ms;
+        decoder.skip_video_before(to_pts(wanted - step / 2.0));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 手动验证播放节奏（Release 下运行）：`SNAP_DESK_POLISH_VIDEO=<录屏> cargo test --release -p snap-core playback_file -- --ignored --nocapture`。
+    /// 打印送出帧数、相邻帧间隔与相对真实时间的偏差，间隔越均匀、偏差越小越流畅。
+    #[test]
+    #[ignore]
+    fn playback_file_from_env() {
+        let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        let params = Params::load(&video);
+        let duration = super::super::summary(&video, &params).unwrap().duration_ms;
+        let playback = Playback::start(&video, &params, 0.0, duration);
+        let started = Instant::now();
+        let mut arrivals: Vec<(f64, f64)> = Vec::new();
+        loop {
+            match playback.next(Duration::from_secs(2)) {
+                Poll::Frame(at, _) => arrivals.push((started.elapsed().as_secs_f64() * 1000.0, at)),
+                Poll::Waiting => continue,
+                Poll::Failed(error) => panic!("{error}"),
+                Poll::Finished => break,
+            }
+        }
+        let gaps: Vec<f64> = arrivals.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        let media_gaps: Vec<f64> = arrivals.windows(2).map(|w| w[1].1 - w[0].1).collect();
+        let lags: Vec<f64> = arrivals.iter().map(|(wall, at)| wall - at).collect();
+        let stats = |v: &[f64]| {
+            let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt();
+            let max = v.iter().cloned().fold(f64::MIN, f64::max);
+            format!("mean {mean:.1} sd {sd:.1} max {max:.1}")
+        };
+        println!("frames {} over {:.0} ms (expected ~{:.0})", arrivals.len(), duration, duration / 1000.0 * f64::from(FPS));
+        println!("wall gaps  {}", stats(&gaps));
+        println!("media gaps {}", stats(&media_gaps));
+        println!("lag        {}", stats(&lags));
+        for w in arrivals.windows(2).filter(|w| w[1].0 - w[0].0 > 60.0) {
+            println!("stall {:.0} ms before media {:.0} ms", w[1].0 - w[0].0, w[1].1);
+        }
+    }
 }
