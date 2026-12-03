@@ -25,14 +25,20 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// 画布与录制画面同尺寸。
     pub fn new(size: (u32, u32), params: &Params) -> Self {
-        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        Self::fit(size, size, params)
+    }
+
+    /// 录制画面按自身宽高比放进画布（四周留白后居中）；画布比例不同时多出的部分露出背景。
+    pub fn fit(canvas: (u32, u32), source: (u32, u32), params: &Params) -> Self {
+        let (w, h) = (f64::from(canvas.0), f64::from(canvas.1));
+        let (sw, sh) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
         let pad = params.padding.clamp(0.0, 0.25) * w.min(h);
-        // 两边留白后按原宽高比缩放，居中放置。
-        let scale = ((w - 2.0 * pad) / w).min((h - 2.0 * pad) / h).max(0.1);
-        let (iw, ih) = (w * scale, h * scale);
+        let scale = ((w - 2.0 * pad) / sw).min((h - 2.0 * pad) / sh).max(0.01);
+        let (iw, ih) = (sw * scale, sh * scale);
         let radius = params.radius.clamp(0.0, 0.1) * w.min(h);
-        Self { canvas: size, inner: ((w - iw) / 2.0, (h - ih) / 2.0, iw, ih), radius: radius.min(iw.min(ih) / 2.0) }
+        Self { canvas, inner: ((w - iw) / 2.0, (h - ih) / 2.0, iw, ih), radius: radius.min(iw.min(ih) / 2.0) }
     }
 
     /// 录制画面坐标 → 输出坐标。
@@ -67,7 +73,12 @@ pub struct Composer {
 
 impl Composer {
     pub fn new(size: (u32, u32), params: &Params) -> Self {
-        let layout = Layout::new(size, params);
+        Self::fit(size, size, params)
+    }
+
+    /// 画布尺寸可与录制画面不同（输出比例、GIF 缩小）。
+    pub fn fit(size: (u32, u32), source: (u32, u32), params: &Params) -> Self {
+        let layout = Layout::fit(size, source, params);
         let (w, h) = (size.0 as usize, size.1 as usize);
         let mut base = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -99,20 +110,26 @@ impl Composer {
 
     /// 合成一帧：底图 + 按视野采样的录制画面（圆角外透出底图）。
     pub fn render(&self, source: &BgraImage, view: &View, out: &mut BgraImage) {
+        self.render_views(source, std::slice::from_ref(view), out);
+    }
+
+    /// 运动模糊：对快门期间的多个视野分别采样后取平均；只有一个视野时与 [`Composer::render`] 相同。
+    pub fn render_views(&self, source: &BgraImage, views: &[View], out: &mut BgraImage) {
         let (w, h) = self.layout.canvas;
         if out.width != w || out.height != h {
             *out = BgraImage::new(w, h);
         }
         out.data.copy_from_slice(&self.base);
+        if views.is_empty() {
+            return;
+        }
         let size = (f64::from(source.width), f64::from(source.height));
-        let (vx, vy, vw, vh) = view.rect(size);
         let (ix, iy, iw, ih) = self.layout.inner;
-        let (kx, ky) = (vw / iw, vh / ih);
         let row_bytes = w as usize * 4;
         let first = iy.floor().max(0.0) as usize;
         let last = ((iy + ih).ceil() as usize).min(h as usize);
         let (x0, x1) = (ix.floor().max(0.0) as usize, ((ix + iw).ceil() as usize).min(w as usize));
-        // 每列的采样位置与权重整帧相同，只算一次：(左像素, 右像素, 右侧权重 0–256)。
+        // 每个视野每列的采样位置与权重整帧相同，只算一次：(左像素, 右像素, 右侧权重 0–256)。
         let (sw, sh) = (source.width as i64, source.height as i64);
         let axis = |p: f64, origin: f64, k: f64, start: f64, limit: i64| {
             let s = start + (p + 0.5 - origin) * k - 0.5;
@@ -121,7 +138,17 @@ impl Composer {
             let lo = lo as i64;
             (lo.clamp(0, limit - 1) as usize, (lo + 1).clamp(0, limit - 1) as usize, weight)
         };
-        let columns: Vec<(usize, usize, u32)> = (x0..x1).map(|x| axis(x as f64, ix, kx, vx, sw)).collect();
+        // 每个视野：(左上 x, 左上 y, 横向比例, 纵向比例)。
+        let rects: Vec<(f64, f64, f64, f64)> = views
+            .iter()
+            .map(|view| {
+                let (vx, vy, vw, vh) = view.rect(size);
+                (vx, vy, vw / iw, vh / ih)
+            })
+            .collect();
+        let columns: Vec<Vec<(usize, usize, u32)>> =
+            rects.iter().map(|&(vx, _, kx, _)| (x0..x1).map(|x| axis(x as f64, ix, kx, vx, sw)).collect()).collect();
+        let count = views.len() as u32;
         // 只有距内框边缘不足圆角半径（加 1 像素抗锯齿）的位置需要算覆盖率。
         let r = self.layout.radius + 1.0;
         let rows = &mut out.data[first * row_bytes..last * row_bytes];
@@ -129,15 +156,19 @@ impl Composer {
         let stride = source.width as usize * 4;
         std::thread::scope(|scope| {
             for (chunk_index, chunk) in rows.chunks_mut(per_thread * row_bytes).enumerate() {
-                let (layout, columns) = (&self.layout, &columns);
+                let (layout, columns, rects, axis) = (&self.layout, &columns, &rects, &axis);
                 scope.spawn(move || {
+                    let mut lines = Vec::with_capacity(rects.len());
                     for (offset, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
                         let y = first + chunk_index * per_thread + offset;
                         let py = y as f64 + 0.5;
-                        let (top, bottom, fy) = axis(y as f64, iy, ky, vy, sh);
-                        let (top, bottom) = (&source.data[top * stride..][..stride], &source.data[bottom * stride..][..stride]);
+                        lines.clear();
+                        lines.extend(rects.iter().map(|&(_, vy, _, ky)| {
+                            let (top, bottom, fy) = axis(y as f64, iy, ky, vy, sh);
+                            (&source.data[top * stride..][..stride], &source.data[bottom * stride..][..stride], fy)
+                        }));
                         let edge_row = py < iy + r || py > iy + ih - r;
-                        for (column, &(left, right, fx)) in columns.iter().enumerate() {
+                        for column in 0..x1 - x0 {
                             let x = x0 + column;
                             let px = x as f64 + 0.5;
                             let cover = if edge_row || px < ix + r || px > ix + iw - r { layout.coverage(px, py) } else { 1.0 };
@@ -146,8 +177,13 @@ impl Composer {
                             }
                             let pixel = &mut row[x * 4..x * 4 + 4];
                             for c in 0..3 {
-                                let mix = |line: &[u8]| u32::from(line[left * 4 + c]) * (256 - fx) + u32::from(line[right * 4 + c]) * fx;
-                                let value = ((mix(top) * (256 - fy) + mix(bottom) * fy + 32_768) >> 16) as u8;
+                                let mut sum = 0u32;
+                                for (&(top, bottom, fy), columns) in lines.iter().zip(columns) {
+                                    let (left, right, fx) = columns[column];
+                                    let mix = |line: &[u8]| u32::from(line[left * 4 + c]) * (256 - fx) + u32::from(line[right * 4 + c]) * fx;
+                                    sum += (mix(top) * (256 - fy) + mix(bottom) * fy + 32_768) >> 16;
+                                }
+                                let value = ((sum + count / 2) / count) as u8;
                                 pixel[c] = if cover >= 1.0 { value } else { (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8 };
                             }
                         }
@@ -155,6 +191,17 @@ impl Composer {
                 });
             }
         });
+    }
+
+    /// 光标与波纹的绘制范围：画面内框与输出图像的交集（像素边界）。
+    fn clip(&self, out: &BgraImage) -> (f64, f64, f64, f64) {
+        let (ix, iy, iw, ih) = self.layout.inner;
+        (
+            ix.floor().max(0.0),
+            iy.floor().max(0.0),
+            (ix + iw).ceil().min(f64::from(out.width)),
+            (iy + ih).ceil().min(f64::from(out.height)),
+        )
     }
 
     /// 画光标：`at` 为热点的输出位置，`scale` 为相对原始光标的倍率，`tilt` 为倾斜角度（度）。
@@ -170,10 +217,12 @@ impl Composer {
             let (dx, dy) = ((cx - hx) * scale, (cy - hy) * scale);
             (at.0 + dx * cos - dy * sin, at.1 + dx * sin + dy * cos)
         });
-        let min_x = mapped.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
-        let max_x = mapped.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil().min(f64::from(out.width)) as i64;
-        let min_y = mapped.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
-        let max_y = mapped.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil().min(f64::from(out.height)) as i64;
+        // 只画在画面内框里：光标在录制区域内但不在放大视野里时，不压到外框背景上。
+        let (cx0, cy0, cx1, cy1) = self.clip(out);
+        let min_x = mapped.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor().max(cx0) as i64;
+        let max_x = mapped.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil().min(cx1) as i64;
+        let min_y = mapped.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor().max(cy0) as i64;
+        let max_y = mapped.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil().min(cy1) as i64;
         for y in min_y..max_y {
             for x in min_x..max_x {
                 // 逆映射：输出像素中心 → 光标图像坐标。
@@ -201,8 +250,9 @@ impl Composer {
         let thickness = (size * 0.12).max(1.5);
         let alpha = 0.7 * (1.0 - progress);
         let reach = radius + thickness;
-        let (x0, x1) = ((center.0 - reach).floor().max(0.0) as i64, ((center.0 + reach).ceil()).min(f64::from(out.width)) as i64);
-        let (y0, y1) = ((center.1 - reach).floor().max(0.0) as i64, ((center.1 + reach).ceil()).min(f64::from(out.height)) as i64);
+        let (cx0, cy0, cx1, cy1) = self.clip(out);
+        let (x0, x1) = ((center.0 - reach).floor().max(cx0) as i64, ((center.0 + reach).ceil()).min(cx1) as i64);
+        let (y0, y1) = ((center.1 - reach).floor().max(cy0) as i64, ((center.1 + reach).ceil()).min(cy1) as i64);
         for y in y0..y1 {
             for x in x0..x1 {
                 let d = ((x as f64 + 0.5 - center.0).powi(2) + (y as f64 + 0.5 - center.1).powi(2)).sqrt();
@@ -298,6 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn other_aspect_ratios_letterbox_the_recording_on_the_background() {
+        // 4:3 的录制放进 16:9 画布：高度占满（扣留白），左右露出背景。
+        let layout = Layout::fit((1600, 900), (800, 600), &Params { padding: 0.0, ..params() });
+        let (x, y, w, h) = layout.inner;
+        assert_eq!((y, h), (0.0, 900.0));
+        assert_eq!((x, w), (200.0, 1200.0));
+        assert_eq!(Layout::fit((800, 600), (800, 600), &params()), Layout::new((800, 600), &params()));
+    }
+
+    #[test]
     fn renders_source_inside_and_background_outside_rounded_corners() {
         let p = Params { padding: 0.1, radius: 0.05, ..params() };
         let composer = Composer::new((200, 100), &p);
@@ -327,6 +387,41 @@ mod tests {
         composer.render(&source, &View { center: (75.0, 50.0), scale: 2.0 }, &mut out);
         // 第 0 列采样到 x=49.75，正好跨黑白分界，双线性混合；其余列全白。
         assert!(out.data.chunks_exact(4).enumerate().filter(|(i, _)| i % 100 != 0).all(|(_, p)| p[0] == 255));
+    }
+
+    #[test]
+    fn motion_blur_averages_views_and_single_view_matches_render() {
+        let composer = Composer::new((100, 100), &Params { padding: 0.0, radius: 0.0, ..params() });
+        let mut source = BgraImage::new(100, 100);
+        for (i, pixel) in source.data.chunks_exact_mut(4).enumerate() {
+            let v = if i % 100 >= 50 { 255 } else { 0 };
+            pixel.copy_from_slice(&[v, v, v, 255]);
+        }
+        let view = View { center: (50.0, 50.0), scale: 2.0 };
+        let (mut one, mut many) = (BgraImage::new(100, 100), BgraImage::new(100, 100));
+        composer.render(&source, &view, &mut one);
+        composer.render_views(&source, &[view], &mut many);
+        assert_eq!(one.data, many.data, "单视野与普通合成一致");
+        // 两个视野左右各偏 10 像素：分界附近出现过渡灰，远处保持纯黑白。
+        let views = [View { center: (45.0, 50.0), scale: 2.0 }, View { center: (55.0, 50.0), scale: 2.0 }];
+        composer.render_views(&source, &views, &mut many);
+        let at = |x: usize| many.data[(50 * 100 + x) * 4];
+        assert_eq!((at(0), at(99)), (0, 255));
+        assert!((100..=155).contains(&at(50)), "分界处混合：{}", at(50));
+    }
+
+    #[test]
+    fn cursor_is_clipped_to_the_frame() {
+        let composer = Composer::new((100, 100), &Params { padding: 0.2, ..params() });
+        let mut out = BgraImage::new(100, 100);
+        let shape = CursorShape { width: 8, height: 8, hotspot: (0, 0), rgba: [255, 0, 0, 255].repeat(64) };
+        // 热点在内框右侧之外（内框 x 20..80）：一个像素都不画。
+        composer.draw_cursor(&mut out, &shape, (85.0, 50.0), 1.0, 0.0);
+        assert!(out.data.chunks_exact(4).all(|p| p[2] == 0));
+        // 跨在内框右边缘：只画内框里的部分。
+        composer.draw_cursor(&mut out, &shape, (76.0, 50.0), 1.0, 0.0);
+        let red = |x: usize| out.data[(52 * 100 + x) * 4 + 2];
+        assert_eq!((red(78), red(81)), (255, 0));
     }
 
     #[test]

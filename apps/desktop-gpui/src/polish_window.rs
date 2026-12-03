@@ -6,7 +6,7 @@
 //! 自动缩放的时段着色显示；单击着色格子选中该缩放片段，可改倍率、调整起止、移动焦点或删除，
 //! 也可在当前时刻添加片段。编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
 use gpui_kit::*;
-use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Background, Params, Summary};
+use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Aspect, Background, Format, Params, Summary};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// 时间条格数与预览防抖间隔。
@@ -328,7 +328,9 @@ impl Render for PolishWindow {
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom_scale = scale))),
                 );
             }
-            zoom = zoom.child(chip("zoom-follow", self.t("跟随光标"), p.follow).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.follow = !p.follow))));
+            zoom = zoom
+                .child(chip("zoom-follow", self.t("跟随光标"), p.follow).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.follow = !p.follow))))
+                .child(chip("zoom-blur", self.t("运动模糊"), p.motion_blur).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.motion_blur = !p.motion_blur))));
         }
 
         // 缩放片段：添加、重新自动生成；选中片段时可改倍率、起止、焦点或删除。
@@ -435,6 +437,33 @@ impl Render for PolishWindow {
             .child(chip("sway", self.t("随速度倾斜"), p.sway).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.sway = !p.sway))))
             .child(chip("ripple", self.t("点击波纹"), p.ripple).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.ripple = !p.ripple))));
 
+        // 输出：画面比例、格式与 GIF 帧率。
+        let mut aspects = row();
+        for (index, (label, aspect)) in [
+            (self.t("原始"), Aspect::Source),
+            ("16:9".to_string(), Aspect::Wide),
+            ("1:1".to_string(), Aspect::Square),
+            ("9:16".to_string(), Aspect::Portrait),
+            ("4:3".to_string(), Aspect::Classic),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            aspects = aspects.child(
+                chip(("aspect", index), label, p.aspect == aspect).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.aspect = aspect))),
+            );
+        }
+        let mut formats = row()
+            .child(chip("format-mp4", "MP4", p.format == Format::Mp4).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.format = Format::Mp4))))
+            .child(chip("format-gif", "GIF", p.format == Format::Gif).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.format = Format::Gif))));
+        if p.format == Format::Gif {
+            for (index, fps) in [10u32, 15, 20].into_iter().enumerate() {
+                formats = formats.child(
+                    chip(("gif-fps", index), format!("{fps} FPS"), p.gif_fps == fps).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.gif_fps = fps))),
+                );
+            }
+        }
+
         let actions = div()
             .mt_auto()
             .pt(px(14.0))
@@ -467,6 +496,9 @@ impl Render for PolishWindow {
             .child(section(self.t("光标")))
             .child(cursor_size)
             .child(div().mt(px(6.0)).child(effects))
+            .child(section(self.t("输出")))
+            .child(aspects)
+            .child(div().mt(px(6.0)).child(formats))
             .children(self.loading.then(|| div().mt(px(12.0)).text_xs().text_color(rgb(c.muted)).child(self.t("正在生成预览…"))))
             .child(actions);
 

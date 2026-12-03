@@ -23,6 +23,43 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+/// 输出画面比例；非原始比例时录制画面居中，两侧或上下露出背景。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Aspect {
+    #[default]
+    Source,
+    Wide,
+    Square,
+    Portrait,
+    Classic,
+}
+
+impl Aspect {
+    /// 宽 : 高；原始比例为 None。
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Aspect::Source => None,
+            Aspect::Wide => Some((16, 9)),
+            Aspect::Square => Some((1, 1)),
+            Aspect::Portrait => Some((9, 16)),
+            Aspect::Classic => Some((4, 3)),
+        }
+    }
+}
+
+/// 导出格式：MP4（含声音）或 GIF（无声，降帧并限制宽度）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Format {
+    #[default]
+    Mp4,
+    Gif,
+}
+
+/// GIF 最大宽度：再大文件体积与编码时间都不划算。
+pub const GIF_MAX_WIDTH: u32 = 960;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Background {
@@ -53,6 +90,12 @@ pub struct Params {
     pub bounce: bool,
     pub sway: bool,
     pub ripple: bool,
+    /// 镜头推拉平移时加运动模糊。
+    pub motion_blur: bool,
+    pub aspect: Aspect,
+    pub format: Format,
+    /// GIF 帧率（10 / 15 / 20）。
+    pub gif_fps: u32,
     /// 手动编辑过的缩放片段；None 表示按点击自动生成。
     pub regions: Option<Vec<zoom::Region>>,
 }
@@ -72,6 +115,10 @@ impl Default for Params {
             bounce: true,
             sway: true,
             ripple: true,
+            motion_blur: true,
+            aspect: Aspect::Source,
+            format: Format::Mp4,
+            gif_fps: 15,
             regions: None,
         }
     }
@@ -105,8 +152,27 @@ impl Params {
             padding: finite(self.padding, 0.0, 0.25, defaults.padding),
             radius: finite(self.radius, 0.0, 0.1, defaults.radius),
             cursor_scale: finite(self.cursor_scale, 0.5, 4.0, defaults.cursor_scale),
+            gif_fps: self.gif_fps.clamp(5, 30),
             ..self
         }
+    }
+
+    /// 输出画布尺寸（偶数）：按比例扩展录制画面的一边，GIF 再等比缩到不超过 [`GIF_MAX_WIDTH`]。
+    pub fn canvas(&self, source: (u32, u32)) -> (u32, u32) {
+        let (sw, sh) = (f64::from(source.0.max(2)), f64::from(source.1.max(2)));
+        let (mut w, mut h) = match self.aspect.ratio() {
+            None => (sw, sh),
+            Some((a, b)) => {
+                let ratio = f64::from(a) / f64::from(b);
+                if sw / sh > ratio { (sw, sw / ratio) } else { (sh * ratio, sh) }
+            }
+        };
+        if self.format == Format::Gif && w > f64::from(GIF_MAX_WIDTH) {
+            h *= f64::from(GIF_MAX_WIDTH) / w;
+            w = f64::from(GIF_MAX_WIDTH);
+        }
+        let even = |v: f64| ((v.round() as u32).max(2) + 1) & !1;
+        (even(w), even(h))
     }
 
     /// 实际使用的缩放片段：关闭缩放时为空；手动编辑过就用编辑结果（整理后），否则按点击自动生成。
@@ -136,6 +202,37 @@ pub struct Renderer<'a> {
     camera: camera::Camera,
     motion: cursor::Motion,
     source: (f64, f64),
+    /// 上一帧的视野，用于运动模糊。
+    last_view: Option<camera::View>,
+}
+
+/// 运动模糊：视野边缘在一帧内移动超过这么多输出像素才模糊；每 2 像素一个采样，最多 8 个。
+const BLUR_THRESHOLD: f64 = 2.0;
+const BLUR_SAMPLES: usize = 8;
+
+/// 快门打开半帧：在上一帧与本帧视野的中点到本帧之间均匀取样。
+fn shutter_views(previous: camera::View, current: camera::View, size: (f64, f64), inner_width: f64) -> Vec<camera::View> {
+    let (a, b) = (previous.rect(size), current.rect(size));
+    let k = inner_width / b.2;
+    let moved = [(a.0 - b.0), (a.1 - b.1), (a.0 + a.2 - b.0 - b.2), (a.1 + a.3 - b.1 - b.3)]
+        .iter()
+        .fold(0.0f64, |m, d| m.max(d.abs()))
+        * k
+        / 2.0;
+    if moved < BLUR_THRESHOLD {
+        return vec![current];
+    }
+    let n = ((moved / BLUR_THRESHOLD).ceil() as usize).clamp(2, BLUR_SAMPLES);
+    (0..n)
+        .map(|i| {
+            let u = 0.5 + 0.5 * i as f64 / (n - 1) as f64;
+            let lerp = |x: f64, y: f64| x + (y - x) * u;
+            camera::View {
+                center: (lerp(previous.center.0, current.center.0), lerp(previous.center.1, current.center.1)),
+                scale: lerp(previous.scale, current.scale),
+            }
+        })
+        .collect()
 }
 
 /// 推进到某一时刻后的镜头与光标状态。
@@ -154,11 +251,12 @@ impl<'a> Renderer<'a> {
             params: params.clone(),
             track,
             regions: params.zoom_regions(track, end.max(1.0)),
-            composer: compose::Composer::new(size, params),
+            composer: compose::Composer::fit(params.canvas(size), size, params),
             sampler: cursor::Sampler::new(track),
             camera: camera::Camera::new(size.0, size.1),
             motion: cursor::Motion::new(),
             source: (f64::from(size.0), f64::from(size.1)),
+            last_view: None,
         }
     }
 
@@ -178,15 +276,20 @@ impl<'a> Renderer<'a> {
 
     /// 只推进状态不绘制（预览跳到某一时刻前，按帧间隔追上镜头与光标）。
     pub fn skip_to(&mut self, t_ms: f64) {
-        self.advance(t_ms);
+        self.last_view = Some(self.advance(t_ms).view);
     }
 
     /// 绘制 `t_ms` 时刻的一帧，`image` 为该时刻的录制画面。
     pub fn render(&mut self, t_ms: f64, image: &BgraImage) -> BgraImage {
         let Moment { state, smoothed, tilt, view } = self.advance(t_ms);
+        let previous = self.last_view.replace(view);
         let (source, composer, params) = (self.source, &self.composer, &self.params);
-        let mut frame = BgraImage::new(self.track.width, self.track.height);
-        composer.render(image, &view, &mut frame);
+        let (width, height) = composer.layout.canvas;
+        let mut frame = BgraImage::new(width, height);
+        match previous.filter(|_| params.motion_blur) {
+            Some(previous) => composer.render_views(image, &shutter_views(previous, view, source, composer.layout.inner.2), &mut frame),
+            None => composer.render(image, &view, &mut frame),
+        }
         let zoom = composer.layout.inner.2 / view.rect(source).2;
         if params.ripple {
             if let Some((since, at)) = self.sampler.last_press(t_ms) {
@@ -303,9 +406,12 @@ pub fn export(
 ) -> Result<PathBuf, String> {
     let track = read_track(video)?;
     let size = (track.width, track.height);
-    let output = available_path(video);
+    let canvas = params.canvas(size);
+    let gif = params.format == Format::Gif;
+    let extension = if gif { "gif" } else { "mp4" };
+    let output = available_output(video, extension);
     let partial_path = output.with_file_name(format!(
-        ".{}.{}.partial.mp4",
+        ".{}.{}.partial.{extension}",
         output.file_stem().and_then(|s| s.to_str()).unwrap_or("polished"),
         std::process::id()
     ));
@@ -340,12 +446,14 @@ pub fn export(
             let Ok((fps, audio)) = encoder_meta_rx.recv() else {
                 return Ok(());
             };
-            let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: size.0, height: size.1 });
+            let fps = if gif { params.gif_fps } else { fps };
+            let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: canvas.0, height: canvas.1 });
             config.fps = fps;
             // 重新编码会再损失一次画质，按“高”档码率输出。
             config.quality = RecordingQuality::High;
+            let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
             let create = |preference| {
-                encoder::create(target, size.0, size.1, fps, config.target_bitrate(), preference, OutputFormat::Mp4, audio)
+                encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), preference, format, audio && !gif)
             };
             let mut encoder = match create(preference) {
                 Err(_) if preference == EncodingPreference::Auto => create(EncodingPreference::Software)?,
@@ -374,13 +482,15 @@ pub fn export(
             let _ = encoder_meta_tx.send((fps, audio));
             let mut renderer = Renderer::new(&track, params);
             let mut audio_frames = 0i64;
+            // GIF 按目标帧率分时段取帧；跳过的帧只推进镜头与光标状态。
+            let mut last_slot: Option<i64> = None;
             for packet in &packet_rx {
                 if cancel.load(Ordering::Acquire) {
                     return Err("已取消美化导出。".into());
                 }
                 let job = match packet? {
                     Packet::Audio { samples } => {
-                        if samples.is_empty() || samples.len() % CHANNELS != 0 {
+                        if gif || samples.is_empty() || samples.len() % CHANNELS != 0 {
                             continue;
                         }
                         let count = (samples.len() / CHANNELS) as i64;
@@ -390,7 +500,16 @@ pub fn export(
                         Job::Audio(AudioPacket { pts, duration, samples })
                     }
                     Packet::Video { pts, image } => {
-                        let frame = renderer.render(pts as f64 / 10_000.0, &image);
+                        let t_ms = pts as f64 / 10_000.0;
+                        if gif {
+                            let slot = pts * i64::from(params.gif_fps) / 10_000_000;
+                            if last_slot.is_some_and(|last| slot <= last) {
+                                renderer.skip_to(t_ms);
+                                continue;
+                            }
+                            last_slot = Some(slot);
+                        }
+                        let frame = renderer.render(t_ms, &image);
                         if let Some(total) = total {
                             progress((pts as f64 / total as f64).clamp(0.0, 1.0));
                         }
@@ -421,9 +540,14 @@ pub fn export(
 
 /// `录屏.mp4` → `录屏-polished.mp4`；已存在时依次尝试 `录屏-polished (2).mp4`……
 pub fn available_path(video: &Path) -> PathBuf {
+    available_output(video, "mp4")
+}
+
+/// 同 [`available_path`]，扩展名可为 `mp4` 或 `gif`。
+pub fn available_output(video: &Path, extension: &str) -> PathBuf {
     let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
     let candidate = |n: u32| {
-        let name = if n == 1 { format!("{stem}-polished.mp4") } else { format!("{stem}-polished ({n}).mp4") };
+        let name = if n == 1 { format!("{stem}-polished.{extension}") } else { format!("{stem}-polished ({n}).{extension}") };
         video.with_file_name(name)
     };
     (1..1000).map(candidate).find(|p| !p.exists()).unwrap_or_else(|| candidate(1000))
@@ -587,6 +711,47 @@ mod tests {
         }
         let output = export(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
         println!("polished: {}", output.display());
+    }
+
+    #[test]
+    fn canvas_follows_aspect_ratio_and_caps_gif_width() {
+        let source = (1047, 642);
+        assert_eq!(Params::default().canvas(source), (1048, 642), "原始比例，取偶数");
+        let wide = Params { aspect: Aspect::Wide, ..Params::default() };
+        assert_eq!(wide.canvas(source), (1142, 642), "按高度扩宽到 16:9");
+        let portrait = Params { aspect: Aspect::Portrait, ..Params::default() };
+        assert_eq!(portrait.canvas(source), (1048, 1862), "按宽度加高到 9:16");
+        let gif = Params { format: Format::Gif, ..Params::default() };
+        let (w, h) = gif.canvas((1920, 1080));
+        assert_eq!((w, h), (960, 540));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exports_gif_at_the_chosen_frame_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        let params = Params { format: Format::Gif, gif_fps: 10, aspect: Aspect::Square, ..Params::default() };
+        let output = export(&video, &params, EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(output.file_name().unwrap(), "录屏-polished.gif");
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&output).unwrap())).unwrap();
+        use image::AnimationDecoder;
+        let frames = decoder.into_frames().collect_frames().unwrap();
+        assert!((19..=21).contains(&frames.len()), "2 秒 × 10 帧：{}", frames.len());
+        assert_eq!(frames[0].buffer().dimensions(), (320, 320), "1:1 画布");
+    }
+
+    #[test]
+    fn shutter_samples_only_when_the_camera_moves() {
+        let size = (1000.0, 500.0);
+        let still = camera::View { center: (500.0, 250.0), scale: 2.0 };
+        assert_eq!(shutter_views(still, still, size, 1000.0), vec![still]);
+        let moved = camera::View { center: (540.0, 250.0), ..still };
+        let views = shutter_views(still, moved, size, 1000.0);
+        // 视野左移 40 px，输出放大 2×，半帧快门 → 40 px 位移，8 个采样（上限）。
+        assert_eq!(views.len(), BLUR_SAMPLES);
+        assert_eq!(views[0].center.0, 520.0, "从中点开始");
+        assert_eq!(*views.last().unwrap(), moved, "到本帧结束");
     }
 
     #[test]
