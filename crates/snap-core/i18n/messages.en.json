@@ -1542,5 +1542,15 @@
   "无": "None",
   "小": "Small",
   "中": "Medium",
-  "大": "Large"
+  "大": "Large",
+  "缩放片段": "Zoom spans",
+  "在此处添加": "Add here",
+  "重新自动生成": "Regenerate automatically",
+  "开始提前": "Start earlier",
+  "开始推后": "Start later",
+  "结束提前": "End earlier",
+  "结束推后": "End later",
+  "焦点移到此刻光标": "Focus on cursor now",
+  "删除片段": "Delete span",
+  "单击时间条上的蓝色片段进行编辑": "Click a blue span on the timeline to edit it"
 }

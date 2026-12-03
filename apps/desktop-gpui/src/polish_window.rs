@@ -3,9 +3,10 @@
 //!
 //! 预览与导出共用 core 的绘制（`snap_core::recording::polish::preview`），所见即所得。预览在后台生成，
 //! 参数或时刻连续变化时只生成最后一次（代次号丢弃过期结果）。时间条由等宽格子组成，单击跳到该时刻，
-//! 自动缩放的时段着色显示。同一时间只有一个美化窗口。
+//! 自动缩放的时段着色显示；单击着色格子选中该缩放片段，可改倍率、调整起止、移动焦点或删除，
+//! 也可在当前时刻添加片段。编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
 use gpui_kit::*;
-use snap_core::recording::polish::{self, compose::GRADIENTS, Background, Params, Summary};
+use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Background, Params, Summary};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// 时间条格数与预览防抖间隔。
@@ -61,6 +62,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 loading: true,
                 error: None,
                 generation: 0,
+                selected: None,
             };
             view.refresh(true, cx);
             view
@@ -82,6 +84,8 @@ struct PolishWindow {
     error: Option<String>,
     /// 每次请求预览加一；后台结果代次不符时丢弃。
     generation: u64,
+    /// 选中的缩放片段（`summary.regions` 的下标）。
+    selected: Option<usize>,
 }
 
 impl PolishWindow {
@@ -94,7 +98,7 @@ impl PolishWindow {
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
-        let (video, params, time) = (self.video.clone(), self.params, self.time_ms);
+        let (video, params, time) = (self.video.clone(), self.params.clone(), self.time_ms);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
             let current = this.update(cx, |view, _| view.generation == generation).unwrap_or(false);
@@ -119,6 +123,7 @@ impl PolishWindow {
                 match result {
                     Ok((summary, image)) => {
                         if let Some(summary) = summary {
+                            view.selected = view.selected.filter(|&i| i < summary.regions.len());
                             view.summary = Some(summary);
                         }
                         if let Some(old) = view.preview.replace(image) {
@@ -139,7 +144,7 @@ impl PolishWindow {
     }
 
     fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Params)) {
-        let before = self.params;
+        let before = self.params.clone();
         update(&mut self.params);
         if self.params == before {
             return;
@@ -147,18 +152,64 @@ impl PolishWindow {
         if let Err(error) = self.params.save(&self.video) {
             crate::logging::event("gpui.polish_params_save_failed").message(&error).warn();
         }
-        let zoom_changed = (before.zoom, before.zoom_scale) != (self.params.zoom, self.params.zoom_scale);
+        let zoom_changed = (before.zoom, before.zoom_scale, &before.regions) != (self.params.zoom, self.params.zoom_scale, &self.params.regions);
         self.refresh(zoom_changed, cx);
     }
 
     fn seek(&mut self, time_ms: f64, cx: &mut Context<Self>) {
         self.time_ms = time_ms;
+        self.selected = self.regions().iter().position(|r| (r.start_ms..r.end_ms).contains(&time_ms));
         self.refresh(false, cx);
+    }
+
+    fn regions(&self) -> &[Region] {
+        self.summary.as_ref().map_or(&[], |s| s.regions.as_slice())
+    }
+
+    /// 编辑缩放片段：第一次编辑时以当前自动结果为起点，之后保存为手动片段。
+    /// 编辑后按时刻重新选中包含当前时刻的片段（片段可能被删除或重排）。
+    fn edit_regions(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Vec<Region>, Option<usize>)) {
+        let Some(summary) = self.summary.as_ref() else { return };
+        let mut regions = self.params.regions.clone().unwrap_or_else(|| summary.regions.clone());
+        let size = (f64::from(summary.size.0), f64::from(summary.size.1));
+        let duration = summary.duration_ms;
+        update(&mut regions, self.selected);
+        polish::zoom::normalize(&mut regions, size, duration);
+        let time = self.time_ms;
+        self.selected = regions.iter().position(|r| (r.start_ms..r.end_ms).contains(&time));
+        self.change(cx, |p| p.regions = Some(regions));
+    }
+
+    /// 在当前时刻添加 2 秒、2× 的片段，焦点为此刻光标位置。
+    fn add_region(&mut self, cx: &mut Context<Self>) {
+        let time = self.time_ms;
+        let focus = match polish::cursor_at(&self.video, time) {
+            Ok(focus) => focus,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.edit_regions(cx, |regions, _| {
+            // 与已有片段重叠时让出位置：从当前片段结束处开始。
+            let start = regions.iter().find(|r| (r.start_ms..r.end_ms).contains(&time)).map_or(time, |r| r.end_ms);
+            regions.push(Region { start_ms: start, end_ms: start + 2000.0, focus, scale: 2.0 });
+        });
+    }
+
+    fn move_focus_to_cursor(&mut self, cx: &mut Context<Self>) {
+        let Ok(focus) = polish::cursor_at(&self.video, self.time_ms) else { return };
+        self.edit_regions(cx, |regions, selected| {
+            if let Some(region) = selected.and_then(|i| regions.get_mut(i)) {
+                region.focus = focus;
+            }
+        });
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.params.save(&self.video);
-        let (video, params) = (self.video.clone(), self.params);
+        let (video, params) = (self.video.clone(), self.params.clone());
         cx.defer(move |cx| crate::polish_export::start(cx, video, params));
         cx.global_mut::<State>().0 = None;
         window.remove_window();
@@ -205,10 +256,16 @@ fn clock(ms: f64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// 精确到 0.1 秒，用于缩放片段起止。
+fn clock_tenths(ms: f64) -> String {
+    let tenths = (ms / 100.0).max(0.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
 impl Render for PolishWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = crate::theme::c();
-        let p = self.params;
+        let p = self.params.clone();
         let duration = self.summary.as_ref().map_or(0.0, |s| s.duration_ms);
         let regions = self.summary.as_ref().map(|s| s.regions.clone()).unwrap_or_default();
 
@@ -231,7 +288,9 @@ impl Render for PolishWindow {
         let cells = (0..CELLS).map(|i| {
             let start = duration * i as f64 / CELLS as f64;
             let end = duration * (i + 1) as f64 / CELLS as f64;
-            let zoomed = regions.iter().any(|r| r.start_ms < end && r.end_ms > start);
+            let hit = regions.iter().position(|r| r.start_ms < end && r.end_ms > start);
+            let zoomed = hit.is_some();
+            let selected = hit.is_some() && hit == self.selected;
             let current = duration > 0.0 && (start..end).contains(&self.time_ms.min(duration - 1.0));
             let middle = (start + end) / 2.0;
             div()
@@ -240,7 +299,7 @@ impl Render for PolishWindow {
                 .h(px(if current { 22.0 } else { 14.0 }))
                 .rounded(px(2.0))
                 .cursor_pointer()
-                .bg(rgb(if current { c.active_fg } else if zoomed { 0x93c5fd } else { c.border }))
+                .bg(rgb(if current { c.active_fg } else if selected { 0x3b82f6 } else if zoomed { 0x93c5fd } else { c.border }))
                 .hover(|s| s.bg(rgb(c.muted)))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.seek(middle, cx)))
         });
@@ -270,6 +329,64 @@ impl Render for PolishWindow {
                 );
             }
             zoom = zoom.child(chip("zoom-follow", self.t("跟随光标"), p.follow).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.follow = !p.follow))));
+        }
+
+        // 缩放片段：添加、重新自动生成；选中片段时可改倍率、起止、焦点或删除。
+        let mut spans = div().flex().flex_col().gap(px(6.0));
+        if p.zoom {
+            let mut global = row().child(chip("span-add", self.t("在此处添加"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.add_region(cx))));
+            if p.regions.is_some() {
+                global = global.child(
+                    chip("span-auto", self.t("重新自动生成"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.regions = None))),
+                );
+            }
+            spans = spans.child(global);
+            if let Some(region) = self.selected.and_then(|i| regions.get(i)).copied() {
+                spans = spans.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(c.muted))
+                        .child(format!("{} – {}", clock_tenths(region.start_ms), clock_tenths(region.end_ms))),
+                );
+                let mut scales = row();
+                for (index, scale) in [1.25, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
+                    scales = scales.child(
+                        chip(("span-scale", index), format!("{scale}×"), (region.scale - scale).abs() < 1e-9).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                            v.edit_regions(cx, |regions, selected| {
+                                if let Some(r) = selected.and_then(|i| regions.get_mut(i)) {
+                                    r.scale = scale;
+                                }
+                            })
+                        })),
+                    );
+                }
+                let mut timing = row();
+                for (index, (key, start_delta, end_delta)) in
+                    [("开始提前", -500.0, 0.0), ("开始推后", 500.0, 0.0), ("结束提前", 0.0, -500.0), ("结束推后", 0.0, 500.0)].into_iter().enumerate()
+                {
+                    timing = timing.child(chip(("span-time", index), self.t(key), false).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.edit_regions(cx, |regions, selected| {
+                            if let Some(r) = selected.and_then(|i| regions.get_mut(i)) {
+                                r.start_ms += start_delta;
+                                r.end_ms += end_delta;
+                            }
+                        })
+                    })));
+                }
+                spans = spans.child(scales).child(timing).child(
+                    row()
+                        .child(chip("span-focus", self.t("焦点移到此刻光标"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.move_focus_to_cursor(cx))))
+                        .child(chip("span-delete", self.t("删除片段"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.edit_regions(cx, |regions, selected| {
+                                if let Some(i) = selected.filter(|&i| i < regions.len()) {
+                                    regions.remove(i);
+                                }
+                            })
+                        }))),
+                );
+            } else if !regions.is_empty() {
+                spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("单击时间条上的蓝色片段进行编辑")));
+            }
         }
 
         // 背景：渐变与纯色。
@@ -339,6 +456,8 @@ impl Render for PolishWindow {
             .overflow_y_scroll()
             .child(section(self.t("缩放")).mt(px(0.0)))
             .child(zoom)
+            .children(p.zoom.then(|| section(self.t("缩放片段"))))
+            .child(spans)
             .child(section(self.t("背景")))
             .child(backgrounds)
             .child(section(self.t("留白")))
@@ -365,7 +484,7 @@ impl Render for PolishWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, video_from_args};
+    use super::{clock, clock_tenths, video_from_args};
 
     #[test]
     fn cli_accepts_only_recordings_with_a_cursor_track() {
@@ -384,5 +503,7 @@ mod tests {
     fn clock_shows_minutes_and_seconds() {
         assert_eq!(clock(0.0), "00:00");
         assert_eq!(clock(75_900.0), "01:15");
+        assert_eq!(clock_tenths(3_240.0), "0:03.2");
+        assert_eq!(clock_tenths(75_960.0), "1:16.0");
     }
 }

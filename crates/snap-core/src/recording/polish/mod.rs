@@ -33,7 +33,7 @@ pub enum Background {
 }
 
 /// 美化参数；由美化窗口调整，随视频保存为 `原名.polish.json`（见 [`Params::load`]）。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Params {
     pub zoom: bool,
@@ -53,6 +53,8 @@ pub struct Params {
     pub bounce: bool,
     pub sway: bool,
     pub ripple: bool,
+    /// 手动编辑过的缩放片段；None 表示按点击自动生成。
+    pub regions: Option<Vec<zoom::Region>>,
 }
 
 impl Default for Params {
@@ -70,6 +72,7 @@ impl Default for Params {
             bounce: true,
             sway: true,
             ripple: true,
+            regions: None,
         }
     }
 }
@@ -105,6 +108,21 @@ impl Params {
             ..self
         }
     }
+
+    /// 实际使用的缩放片段：关闭缩放时为空；手动编辑过就用编辑结果（整理后），否则按点击自动生成。
+    pub fn zoom_regions(&self, track: &Track, duration_ms: f64) -> Vec<zoom::Region> {
+        if !self.zoom {
+            return Vec::new();
+        }
+        match &self.regions {
+            Some(edited) => {
+                let mut regions = edited.clone();
+                zoom::normalize(&mut regions, (f64::from(track.width), f64::from(track.height)), duration_ms);
+                regions
+            }
+            None => zoom::suggest(track, self.zoom_scale),
+        }
+    }
 }
 
 /// 逐帧绘制美化画面：镜头、光标平滑与倾斜都是按时间推进的状态，必须按时间顺序调用。
@@ -131,10 +149,11 @@ struct Moment {
 impl<'a> Renderer<'a> {
     pub fn new(track: &'a Track, params: &Params) -> Self {
         let size = (track.width, track.height);
+        let end = track.records.last().map_or(f64::MAX, |r| f64::from(r.t_ms));
         Self {
-            params: *params,
+            params: params.clone(),
             track,
-            regions: if params.zoom { zoom::suggest(track, params.zoom_scale) } else { Vec::new() },
+            regions: params.zoom_regions(track, end.max(1.0)),
             composer: compose::Composer::new(size, params),
             sampler: cursor::Sampler::new(track),
             camera: camera::Camera::new(size.0, size.1),
@@ -189,10 +208,11 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// 美化窗口需要的概要：时长（毫秒）与按当前参数推出的缩放区间。
+/// 美化窗口需要的概要：时长（毫秒）、录制画面尺寸与按当前参数实际使用的缩放片段。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
     pub duration_ms: f64,
+    pub size: (u32, u32),
     pub regions: Vec<zoom::Region>,
 }
 
@@ -205,8 +225,18 @@ pub fn summary(video: &Path, params: &Params) -> Result<Summary, String> {
         .map(|d| d as f64 / 10_000.0)
         .or_else(|| track.records.last().map(|r| f64::from(r.t_ms)))
         .unwrap_or(0.0);
-    let regions = if params.zoom { zoom::suggest(&track, params.zoom_scale) } else { Vec::new() };
-    Ok(Summary { duration_ms, regions })
+    let regions = params.zoom_regions(&track, duration_ms);
+    Ok(Summary { duration_ms, size: (track.width, track.height), regions })
+}
+
+/// `t_ms` 时刻光标在录制画面中的位置（在当前时刻添加缩放时作为焦点）；没有数据时为画面中心。
+pub fn cursor_at(video: &Path, t_ms: f64) -> Result<(f64, f64), String> {
+    let track = read_track(video)?;
+    let center = (f64::from(track.width) / 2.0, f64::from(track.height) / 2.0);
+    let sample = cursor::Sampler::new(&track).at(t_ms);
+    Ok(sample.map_or(center, |s| {
+        (s.position.0.clamp(0.0, f64::from(track.width)), s.position.1.clamp(0.0, f64::from(track.height)))
+    }))
 }
 
 /// 预览 `t_ms` 时刻的美化画面：按 60 帧间隔推进镜头与光标到该时刻（与导出一致），
@@ -565,7 +595,8 @@ mod tests {
         let video = dir.path().join("录屏.mp4");
         assert_eq!(Params::path(&video).file_name().unwrap(), "录屏.polish.json");
         assert_eq!(Params::load(&video), Params::default(), "没有文件时用默认值");
-        let custom = Params { zoom_scale: 2.5, background: Background::Solid([1, 2, 3]), ripple: false, ..Params::default() };
+        let edited = vec![zoom::Region { start_ms: 100.0, end_ms: 900.0, focus: (10.0, 20.0), scale: 2.5 }];
+        let custom = Params { zoom_scale: 2.5, background: Background::Solid([1, 2, 3]), ripple: false, regions: Some(edited), ..Params::default() };
         custom.save(&video).unwrap();
         assert_eq!(Params::load(&video), custom);
         std::fs::write(Params::path(&video), r#"{"padding": 9.0, "cursorScale": -1}"#).unwrap();

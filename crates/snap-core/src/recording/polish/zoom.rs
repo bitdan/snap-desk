@@ -5,6 +5,7 @@
 //! 而是首尾相接：镜头保持放大，直接平移到下一处。焦点为组内
 //! 点击与拖动轨迹外接框的中心，倍率让外接框约占视野 60%。相邻区间相隔不足 1.5 秒时合并，避免镜头来回抽动。
 use crate::recording::cursor_track::{Track, BUTTON_LEFT, BUTTON_RIGHT};
+use serde::{Deserialize, Serialize};
 
 pub const GROUP_GAP_MS: f64 = 2500.0;
 const LEAD_MS: f64 = 500.0;
@@ -21,8 +22,9 @@ const SPREAD: f64 = 0.6;
 /// 录制结束前这段时间内的按下不生成缩放：来不及推近，而且多半是点“停止”。
 const TAIL_MS: f64 = 1000.0;
 
-/// 一段缩放：媒体时间（毫秒）、焦点（录制画面像素）与倍率。
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// 一段缩放：媒体时间（毫秒）、焦点（录制画面像素）与倍率。手动编辑后随美化参数保存。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Region {
     pub start_ms: f64,
     pub end_ms: f64,
@@ -98,6 +100,27 @@ fn interactions(track: &Track) -> Vec<Interaction> {
     }
     out.extend(current);
     out
+}
+
+/// 最短的手动缩放片段（毫秒）；编辑后短于它的片段删除。
+pub const MIN_EDITED_MS: f64 = 300.0;
+
+/// 整理手动编辑的片段：丢弃非法值，夹到画面与时长内，按开始排序，重叠部分让给前一段。
+pub fn normalize(regions: &mut Vec<Region>, size: (f64, f64), duration_ms: f64) {
+    regions.retain(|r| [r.start_ms, r.end_ms, r.focus.0, r.focus.1, r.scale].iter().all(|v| v.is_finite()));
+    for r in regions.iter_mut() {
+        r.start_ms = r.start_ms.clamp(0.0, duration_ms);
+        r.end_ms = r.end_ms.clamp(0.0, duration_ms);
+        r.focus = (r.focus.0.clamp(0.0, size.0), r.focus.1.clamp(0.0, size.1));
+        r.scale = r.scale.clamp(1.0, 4.0);
+    }
+    regions.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+    let mut previous_end = f64::MIN;
+    for r in regions.iter_mut() {
+        r.start_ms = r.start_ms.max(previous_end);
+        previous_end = previous_end.max(r.end_ms);
+    }
+    regions.retain(|r| r.end_ms - r.start_ms >= MIN_EDITED_MS);
 }
 
 /// 由光标轨道生成缩放区间（按时间排序、互不重叠）。`max_scale` 为倍率上限（≥ 1）。
@@ -205,6 +228,22 @@ mod tests {
         assert_eq!(single[0].start_ms, 0.0);
         assert!(single[0].end_ms - single[0].start_ms >= MIN_DURATION_MS);
         assert!(suggest(&track(&[(0, 1, 1, 0), (500, 2, 2, 0)]), 2.0).is_empty(), "没有点击就不缩放");
+    }
+
+    #[test]
+    fn normalize_sorts_trims_overlaps_and_drops_invalid_or_tiny_regions() {
+        let region = |start_ms, end_ms| Region { start_ms, end_ms, focus: (50.0, 50.0), scale: 2.0 };
+        let mut regions = vec![
+            region(3000.0, 5000.0),
+            region(1000.0, 3500.0),
+            Region { scale: f64::NAN, ..region(6000.0, 7000.0) },
+            region(4900.0, 5100.0),
+            Region { focus: (-5.0, 900.0), scale: 9.0, ..region(8000.0, 99_000.0) },
+        ];
+        normalize(&mut regions, (100.0, 100.0), 10_000.0);
+        let spans: Vec<_> = regions.iter().map(|r| (r.start_ms, r.end_ms)).collect();
+        assert_eq!(spans, [(1000.0, 3500.0), (3500.0, 5000.0), (8000.0, 10_000.0)]);
+        assert_eq!((regions[2].focus, regions[2].scale), ((0.0, 100.0), 4.0));
     }
 
     #[test]
