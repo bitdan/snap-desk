@@ -1554,5 +1554,14 @@
   "删除片段": "Delete span",
   "单击时间条上的蓝色片段进行编辑": "Click a blue span on the timeline to edit it",
   "运动模糊": "Motion blur",
-  "原始": "Original"
+  "原始": "Original",
+  "推近": "Zoom in",
+  "聚光": "Spotlight",
+  "速度": "Speed",
+  "慢": "Slow",
+  "快": "Fast",
+  "设为开头": "Set as start",
+  "设为结尾": "Set as end",
+  "清除裁剪": "Clear trim",
+  "导出时长": "Export length"
 }

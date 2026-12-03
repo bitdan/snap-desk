@@ -1,11 +1,14 @@
 //! 虚拟镜头：视野中心与倍率各用一个临界阻尼弹簧逼近目标，按 1 ms 子步积分，结果与帧率无关。
+//! 平移比推拉更慢，避免镜头在两处之间来回时显得晃；整体快慢由“缩放速度”调节。
 //!
 //! 进入缩放区间时目标为（焦点，倍率），离开时回到（画面中心，1×）。放大期间开启跟随时，
 //! 光标离开视野内部 [`SAFE_ZONE`] 范围才平移目标中心，而且只移到刚好让光标回到安全区，画面不会一直晃。
 use super::zoom::Region;
 
-/// 弹簧角频率（1/s）：约 0.6 秒基本到位。
-const OMEGA: f64 = 8.0;
+/// 推拉与平移的弹簧角频率（1/s，速度 1× 时）：推拉约 1 秒、平移约 1.2 秒基本到位。
+/// 用户反馈原先 0.6 秒到位的镜头看着晕，演示视频宁可慢一些。
+const SCALE_OMEGA: f64 = 5.0;
+const PAN_OMEGA: f64 = 4.0;
 const STEP_S: f64 = 0.001;
 /// 安全区占视野半宽 / 半高的比例。
 const SAFE_ZONE: f64 = 0.6;
@@ -34,13 +37,20 @@ pub struct Camera {
     goal: (f64, f64),
     region: Option<usize>,
     t_ms: f64,
+    /// 速度倍率（0.3–2），乘到弹簧角频率上。
+    speed: f64,
 }
 
 impl Camera {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::with_speed(width, height, 1.0)
+    }
+
+    pub fn with_speed(width: u32, height: u32, speed: f64) -> Self {
         let size = (f64::from(width), f64::from(height));
         let center = (size.0 / 2.0, size.1 / 2.0);
-        Self { size, center, velocity: (0.0, 0.0), scale: 1.0, scale_velocity: 0.0, goal: center, region: None, t_ms: 0.0 }
+        let speed = if speed.is_finite() { speed.clamp(0.3, 2.0) } else { 1.0 };
+        Self { size, center, velocity: (0.0, 0.0), scale: 1.0, scale_velocity: 0.0, goal: center, region: None, t_ms: 0.0, speed }
     }
 
     /// 推进到 `t_ms`（只前进）。`cursor` 为当前光标位置（录制画面像素），用于跟随。
@@ -76,15 +86,16 @@ impl Camera {
             None => (1.0, (self.size.0 / 2.0, self.size.1 / 2.0)),
         };
         self.region = active;
-        let spring = |x: &mut f64, v: &mut f64, target: f64| {
-            let a = OMEGA * OMEGA * (target - *x) - 2.0 * OMEGA * *v;
+        let spring = |x: &mut f64, v: &mut f64, target: f64, omega: f64| {
+            let a = omega * omega * (target - *x) - 2.0 * omega * *v;
             *v += a * STEP_S;
             *x += *v * STEP_S;
         };
-        spring(&mut self.scale, &mut self.scale_velocity, target_scale);
+        let (scale_omega, pan_omega) = (SCALE_OMEGA * self.speed, PAN_OMEGA * self.speed);
+        spring(&mut self.scale, &mut self.scale_velocity, target_scale, scale_omega);
         self.scale = self.scale.max(1.0);
-        spring(&mut self.center.0, &mut self.velocity.0, goal.0);
-        spring(&mut self.center.1, &mut self.velocity.1, goal.1);
+        spring(&mut self.center.0, &mut self.velocity.0, goal.0, pan_omega);
+        spring(&mut self.center.1, &mut self.velocity.1, goal.1, pan_omega);
         self.center = clamp_center(self.center, self.scale, self.size);
     }
 }
@@ -115,7 +126,7 @@ mod tests {
     use super::*;
 
     fn region() -> Region {
-        Region { start_ms: 1000.0, end_ms: 3000.0, focus: (200.0, 150.0), scale: 2.0 }
+        Region { start_ms: 1000.0, end_ms: 4000.0, focus: (200.0, 150.0), scale: 2.0 }
     }
 
     #[test]
@@ -125,12 +136,25 @@ mod tests {
         assert_eq!(camera.advance(900.0, &regions, None, false).scale, 1.0);
         let midway = camera.advance(1150.0, &regions, None, false).scale;
         assert!(midway > 1.0 && midway < 2.0, "过渡中：{midway}");
-        let settled = camera.advance(2900.0, &regions, None, false);
+        let settled = camera.advance(3900.0, &regions, None, false);
         assert!((settled.scale - 2.0).abs() < 0.01);
         // 焦点 (200,150) 太靠左上，视野被夹紧在画面内：半宽 250、半高 150。
         assert!((settled.center.0 - 250.0).abs() < 1.0 && (settled.center.1 - 150.0).abs() < 1.0);
-        let back = camera.advance(5000.0, &regions, None, false);
+        let back = camera.advance(7000.0, &regions, None, false);
         assert!((back.scale - 1.0).abs() < 0.01 && (back.center.0 - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn slower_speed_takes_longer_to_arrive() {
+        let regions = [region()];
+        let progress = |speed: f64| {
+            let mut camera = Camera::with_speed(1000, 600, speed);
+            camera.advance(1500.0, &regions, None, false).scale - 1.0
+        };
+        assert!(progress(0.6) < progress(1.0) && progress(1.0) < progress(1.5));
+        // 默认速度下推拉在区间开始后约 1 秒到位（误差 5% 以内）。
+        let mut camera = Camera::new(1000, 600);
+        assert!(camera.advance(2000.0, &regions, None, false).scale > 1.95);
     }
 
     #[test]

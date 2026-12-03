@@ -14,6 +14,8 @@ pub const GRADIENTS: [([u8; 3], [u8; 3]); 4] = [
 ];
 const SHADOW_ALPHA: f64 = 0.45;
 const RIPPLE_COLOR: [u8; 3] = [0x3b, 0x82, 0xf6];
+/// 聚光外圈的最大压暗比例。
+const SPOTLIGHT_DIM: f64 = 0.55;
 
 /// 画面在画布中的位置与圆角（输出像素）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +187,44 @@ impl Composer {
                                 }
                                 let value = ((sum + count / 2) / count) as u8;
                                 pixel[c] = if cover >= 1.0 { value } else { (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8 };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// 聚光：以 `center` 为圆心、`radius` 为半径保持原样，外圈逐渐压暗；`strength` 0–1 为淡入淡出程度。
+    /// 只作用于画面内框，边缘柔和过渡（半径的 35%）。
+    pub fn draw_spotlight(&self, out: &mut BgraImage, center: (f64, f64), radius: f64, strength: f64) {
+        let strength = strength.clamp(0.0, 1.0);
+        if strength < 0.01 || radius <= 0.0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.clip(out);
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        let feather = radius * 0.35;
+        let width = out.width as usize;
+        let row_bytes = width * 4;
+        let rows = &mut out.data[y0 * row_bytes..y1 * row_bytes];
+        let per_thread = (y1 - y0).div_ceil(self.threads).max(1);
+        std::thread::scope(|scope| {
+            for (chunk_index, chunk) in rows.chunks_mut(per_thread * row_bytes).enumerate() {
+                scope.spawn(move || {
+                    for (offset, row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                        let dy = (y0 + chunk_index * per_thread + offset) as f64 + 0.5 - center.1;
+                        for x in x0..x1 {
+                            let dx = x as f64 + 0.5 - center.0;
+                            let d = (dx * dx + dy * dy).sqrt();
+                            if d <= radius {
+                                continue;
+                            }
+                            let t = ((d - radius) / feather).min(1.0);
+                            let mask = t * t * (3.0 - 2.0 * t);
+                            let keep = 1.0 - SPOTLIGHT_DIM * strength * mask;
+                            for channel in &mut row[x * 4..x * 4 + 3] {
+                                *channel = (f64::from(*channel) * keep).round() as u8;
                             }
                         }
                     }
@@ -408,6 +448,22 @@ mod tests {
         let at = |x: usize| many.data[(50 * 100 + x) * 4];
         assert_eq!((at(0), at(99)), (0, 255));
         assert!((100..=155).contains(&at(50)), "分界处混合：{}", at(50));
+    }
+
+    #[test]
+    fn spotlight_keeps_the_center_and_dims_the_rest_of_the_frame() {
+        let composer = Composer::new((200, 100), &Params { padding: 0.0, radius: 0.0, ..params() });
+        let mut out = BgraImage::new(200, 100);
+        out.data.fill(200);
+        composer.draw_spotlight(&mut out, (50.0, 50.0), 20.0, 1.0);
+        let at = |x: usize, y: usize| out.data[(y * 200 + x) * 4];
+        assert_eq!(at(50, 50), 200, "圈内不变");
+        assert_eq!(at(150, 50), 90, "远处压暗 55%");
+        assert!(at(72, 50) > 90 && at(72, 50) < 200, "边缘柔和过渡");
+        let mut faded = BgraImage::new(200, 100);
+        faded.data.fill(200);
+        composer.draw_spotlight(&mut faded, (50.0, 50.0), 20.0, 0.0);
+        assert!(faded.data.iter().all(|v| *v == 200), "强度为 0 时不画");
     }
 
     #[test]

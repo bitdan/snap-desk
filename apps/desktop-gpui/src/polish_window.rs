@@ -6,7 +6,7 @@
 //! 自动缩放的时段着色显示；单击着色格子选中该缩放片段，可改倍率、调整起止、移动焦点或删除，
 //! 也可在当前时刻添加片段。编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
 use gpui_kit::*;
-use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Aspect, Background, Format, Params, Summary};
+use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Aspect, Background, Emphasis, Format, Params, Summary};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// 时间条格数与预览防抖间隔。
@@ -293,6 +293,8 @@ impl Render for PolishWindow {
             let selected = hit.is_some() && hit == self.selected;
             let current = duration > 0.0 && (start..end).contains(&self.time_ms.min(duration - 1.0));
             let middle = (start + end) / 2.0;
+            let (keep_from, keep_to) = self.params.trim(duration);
+            let trimmed = duration > 0.0 && (end <= keep_from || start >= keep_to);
             div()
                 .id(("polish-cell", i))
                 .flex_1()
@@ -301,6 +303,7 @@ impl Render for PolishWindow {
                 .cursor_pointer()
                 .bg(rgb(if current { c.active_fg } else if selected { 0x3b82f6 } else if zoomed { 0x93c5fd } else { c.border }))
                 .hover(|s| s.bg(rgb(c.muted)))
+                .opacity(if trimmed { 0.3 } else { 1.0 })
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.seek(middle, cx)))
         });
         let timeline = div()
@@ -315,6 +318,35 @@ impl Render for PolishWindow {
                     .text_color(rgb(c.muted))
                     .child(format!("{} / {}", clock(self.time_ms), clock(duration))),
             );
+        // 裁剪：以当前时刻为开头或结尾，变暗的格子不导出。
+        let (keep_from, keep_to) = self.params.trim(duration);
+        let trimming = self.params.trim_start_ms > 0.0 || self.params.trim_end_ms.is_some();
+        let trim_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(chip("trim-start", self.t("设为开头"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                let time = v.time_ms;
+                v.change(cx, |p| p.trim_start_ms = time)
+            })))
+            .child(chip("trim-end", self.t("设为结尾"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                let time = v.time_ms;
+                v.change(cx, |p| p.trim_end_ms = Some(time))
+            })))
+            .children(trimming.then(|| {
+                chip("trim-clear", self.t("清除裁剪"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                    v.change(cx, |p| {
+                        p.trim_start_ms = 0.0;
+                        p.trim_end_ms = None;
+                    })
+                }))
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(format!("{} {}", self.t("导出时长"), clock(keep_to - keep_from))),
+            );
 
         let section = |title: String| div().mt(px(14.0)).mb(px(6.0)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(title);
         let row = || div().flex().flex_wrap().gap(px(6.0));
@@ -322,10 +354,21 @@ impl Render for PolishWindow {
         // 缩放。
         let mut zoom = row().child(chip("zoom-on", self.t("自动缩放"), p.zoom).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom = !p.zoom))));
         if p.zoom {
-            for (index, scale) in [1.5, 2.0, 2.5].into_iter().enumerate() {
+            // 强调方式：推近镜头，或镜头不动只聚光（保留整体画面）。
+            zoom = zoom
+                .child(chip("emphasis-zoom", self.t("推近"), p.emphasis == Emphasis::Zoom).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Zoom))))
+                .child(chip("emphasis-spotlight", self.t("聚光"), p.emphasis == Emphasis::Spotlight).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Spotlight))));
+            for (index, scale) in [1.5, 1.8, 2.0, 2.5].into_iter().enumerate() {
                 zoom = zoom.child(
                     chip(("zoom-scale", index), format!("{scale}×"), (p.zoom_scale - scale).abs() < 1e-9)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom_scale = scale))),
+                );
+            }
+            // 缩放速度：慢、中、快。
+            for (index, (key, speed)) in [("慢", 0.6), ("中", 1.0), ("快", 1.5)].into_iter().enumerate() {
+                zoom = zoom.child(
+                    chip(("zoom-speed", index), format!("{} {}", self.t("速度"), self.t(key)), (p.zoom_speed - speed).abs() < 1e-9)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom_speed = speed))),
                 );
             }
             zoom = zoom
@@ -509,7 +552,7 @@ impl Render for PolishWindow {
             .gap(px(14.0))
             .bg(rgb(c.surface))
             .text_color(rgb(c.text))
-            .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(timeline))
+            .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(timeline).child(trim_row))
             .child(panel)
     }
 }
