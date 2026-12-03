@@ -211,7 +211,9 @@ pub fn export(
                                 composer.draw_ripple(&mut frame, center, since / cursor::RIPPLE_MS, 22.0 * zoom);
                             }
                         }
-                        if let Some(state) = state.filter(|s| !s.hidden) {
+                        // 光标移出录制画面（去点控制条、其他屏幕）时不画，不压在外框背景上。
+                        let inside = |s: &cursor::Sample| (0.0..source.0).contains(&s.position.0) && (0.0..source.1).contains(&s.position.1);
+                        if let Some(state) = state.filter(|s| !s.hidden && inside(s)) {
                             if let Some(shape) = track.shapes.get(usize::from(state.shape)) {
                                 let press = sampler.last_press(t_ms).map(|(since, _)| since);
                                 let bounce = if params.bounce { press.map_or(1.0, cursor::bounce) } else { 1.0 };
@@ -398,6 +400,15 @@ mod tests {
             composer.render(frame, &view, &mut out);
         }
         println!("compose: {:.1} ms/frame", started.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64);
+    }
+
+    /// 手动验证：导出 `SNAP_DESK_POLISH_VIDEO` 指定的录屏（`cargo test -- --ignored polish_file`）。
+    #[test]
+    #[ignore]
+    fn polish_file_from_env() {
+        let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        let output = export(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        println!("polished: {}", output.display());
     }
 
     #[test]

@@ -14,6 +14,8 @@ const MERGE_GAP_MS: f64 = 1500.0;
 /// 外接框占视野的比例；越小推得越近。
 const FILL: f64 = 0.6;
 const MIN_SCALE: f64 = 1.5;
+/// 录制结束前这段时间内的按下不生成缩放：来不及推近，而且多半是点“停止”。
+const TAIL_MS: f64 = 1000.0;
 
 /// 一段缩放：媒体时间（毫秒）、焦点（录制画面像素）与倍率。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,13 +56,24 @@ impl Bounds {
     }
 }
 
+/// 画面内的按下到松开。在画面外按下（点控制条、其他屏幕）或临近结尾的按下不算；
+/// 拖动途经画面外的位置夹回画面边缘。
 fn interactions(track: &Track) -> Vec<Interaction> {
     let mut out = Vec::new();
     let mut current: Option<Interaction> = None;
+    let end = track.records.last().map_or(0.0, |r| f64::from(r.t_ms));
+    let (max_x, max_y) = (f64::from(track.width) - 1.0, f64::from(track.height) - 1.0);
+    // 按下发生在画面外时，忽略直到松开。
+    let mut ignored = false;
     for record in &track.records {
-        let (t, x, y) = (f64::from(record.t_ms), f64::from(record.x), f64::from(record.y));
+        let (t, x, y) = (f64::from(record.t_ms), f64::from(record.x).clamp(0.0, max_x), f64::from(record.y).clamp(0.0, max_y));
         let pressed = record.buttons & (BUTTON_LEFT | BUTTON_RIGHT) != 0;
+        if ignored {
+            ignored = pressed;
+            continue;
+        }
         match (&mut current, pressed) {
+            (None, true) if !track.contains(record.x, record.y) || t > end - TAIL_MS => ignored = true,
             (None, true) => current = Some(Interaction { press: t, release: t, bounds: Bounds::point(x, y) }),
             (Some(active), true) => {
                 active.bounds.add(x, y);
@@ -121,6 +134,7 @@ mod tests {
     use super::*;
     use crate::recording::cursor_track::Record;
 
+    /// 测试轨道；录制通常在最后一次点击后还会持续一会儿，需要时在末尾补一条空闲记录。
     fn track(events: &[(u32, i16, i16, u8)]) -> Track {
         Track {
             width: 1000,
@@ -133,7 +147,7 @@ mod tests {
 
     #[test]
     fn clicks_close_together_form_one_region_with_lead_and_hold() {
-        let t = track(&[(1000, 100, 100, 1), (1050, 100, 100, 0), (3000, 200, 150, 1), (3050, 200, 150, 0)]);
+        let t = track(&[(1000, 100, 100, 1), (1050, 100, 100, 0), (3000, 200, 150, 1), (3050, 200, 150, 0), (20_000, 0, 0, 0)]);
         let regions = suggest(&t, 2.5);
         assert_eq!(regions.len(), 1);
         let r = regions[0];
@@ -151,6 +165,7 @@ mod tests {
             (8000, 100, 200, 1),
             (8200, 700, 260, 1),
             (8300, 700, 260, 0),
+            (20_000, 0, 0, 0),
         ]);
         let regions = suggest(&t, 2.5);
         assert_eq!(regions.len(), 2);
@@ -163,13 +178,31 @@ mod tests {
     #[test]
     fn nearby_regions_merge_and_respect_minimum_duration() {
         // 两组间隔 2.6 秒（超过分组间隔），区间之间只隔 1.1 秒：合并为一段。
-        let t = track(&[(1000, 100, 100, 1), (1010, 100, 100, 0), (3610, 120, 100, 1), (3620, 120, 100, 0)]);
+        let t = track(&[(1000, 100, 100, 1), (1010, 100, 100, 0), (3610, 120, 100, 1), (3620, 120, 100, 0), (20_000, 0, 0, 0)]);
         let regions = suggest(&t, 2.0);
         assert_eq!(regions.len(), 1);
         assert_eq!((regions[0].start_ms, regions[0].end_ms), (500.0, 4620.0));
-        let single = suggest(&track(&[(100, 10, 10, 1), (110, 10, 10, 0)]), 2.0);
+        let single = suggest(&track(&[(100, 10, 10, 1), (110, 10, 10, 0), (20_000, 0, 0, 0)]), 2.0);
         assert_eq!(single[0].start_ms, 0.0);
         assert!(single[0].end_ms - single[0].start_ms >= MIN_DURATION_MS);
         assert!(suggest(&track(&[(0, 1, 1, 0), (500, 2, 2, 0)]), 2.0).is_empty(), "没有点击就不缩放");
+    }
+
+    #[test]
+    fn ignores_presses_outside_the_frame_and_the_closing_stop_click() {
+        let t = track(&[
+            (1000, 100, 100, 1),
+            (1050, 100, 100, 0),
+            // 画面外（控制条在画面下方）按下：不缩放，也不把画面内的点击合并到画面外。
+            (2000, 300, 520, 1),
+            (2050, 300, 520, 0),
+            (9000, 400, 300, 0),
+            // 最后一秒内按下“停止”：即使在画面内也不缩放。
+            (9500, 400, 300, 1),
+            (9600, 400, 300, 1),
+        ]);
+        let regions = suggest(&t, 2.0);
+        assert_eq!(regions.len(), 1);
+        assert_eq!((regions[0].start_ms, regions[0].end_ms, regions[0].focus), (500.0, 2050.0, (100.0, 100.0)));
     }
 }

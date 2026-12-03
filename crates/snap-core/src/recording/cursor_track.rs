@@ -143,6 +143,11 @@ impl Track {
         track
     }
 
+    /// 位置是否在录制画面内（画面外的按下多半是点控制条、其他屏幕，不算画面里的操作）。
+    pub fn contains(&self, x: i16, y: i16) -> bool {
+        x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height
+    }
+
     pub fn write(&self, path: &Path) -> Result<(), String> {
         let bytes = self.encode()?;
         let parent = path.parent().ok_or("光标轨道路径无效。")?;

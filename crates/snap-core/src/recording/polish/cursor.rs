@@ -31,12 +31,13 @@ pub struct Sampler<'a> {
 }
 
 impl<'a> Sampler<'a> {
+    /// 只记画面内的按下；画面外（控制条、其他屏幕）的点击不画波纹也不回弹。
     pub fn new(track: &'a Track) -> Self {
         let mut presses = Vec::new();
         let mut down = false;
         for record in &track.records {
             let pressed = record.buttons & (BUTTON_LEFT | BUTTON_RIGHT) != 0;
-            if pressed && !down {
+            if pressed && !down && track.contains(record.x, record.y) {
                 presses.push((f64::from(record.t_ms), (f64::from(record.x), f64::from(record.y))));
             }
             down = pressed;
