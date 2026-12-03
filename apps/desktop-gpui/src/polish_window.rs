@@ -5,8 +5,17 @@
 //! 参数或时刻连续变化时只生成最后一次（代次号丢弃过期结果）。时间条由等宽格子组成，单击跳到该时刻，
 //! 自动缩放的时段着色显示；单击着色格子选中该缩放片段，可改倍率、调整起止、移动焦点或删除，
 //! 也可在当前时刻添加片段。编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
+//!
+//! 播放：从当前时刻连续播放到裁剪结尾（core `polish::playback`，限宽限帧率、只有画面）；播放中单击时间条
+//! 跳转、修改参数都会从当前时刻按新设置重新播放。
 use gpui_kit::*;
-use snap_core::recording::polish::{self, compose::GRADIENTS, zoom::Region, Aspect, Background, Emphasis, Format, Params, Summary};
+use snap_core::recording::polish::{
+    self,
+    compose::GRADIENTS,
+    playback::{Playback, Poll},
+    zoom::Region,
+    Aspect, Background, Emphasis, Format, Params, Summary,
+};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 /// 时间条格数与预览防抖间隔。
@@ -63,6 +72,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 error: None,
                 generation: 0,
                 selected: None,
+                playing: None,
             };
             view.refresh(true, cx);
             view
@@ -86,6 +96,8 @@ struct PolishWindow {
     generation: u64,
     /// 选中的缩放片段（`summary.regions` 的下标）。
     selected: Option<usize>,
+    /// 播放中的任务；丢弃即停止播放。
+    playing: Option<Task<()>>,
 }
 
 impl PolishWindow {
@@ -153,13 +165,90 @@ impl PolishWindow {
             crate::logging::event("gpui.polish_params_save_failed").message(&error).warn();
         }
         let zoom_changed = (before.zoom, before.zoom_scale, &before.regions) != (self.params.zoom, self.params.zoom_scale, &self.params.regions);
-        self.refresh(zoom_changed, cx);
+        if self.playing.is_some() {
+            // 播放中：时段可能变了，先刷新概要，再从当前时刻按新设置重新播放。
+            if zoom_changed {
+                self.refresh(true, cx);
+            }
+            self.play(cx);
+        } else {
+            self.refresh(zoom_changed, cx);
+        }
+    }
+
+    /// 从当前时刻播放到裁剪结尾；已在结尾时从裁剪开头播放。
+    fn play(&mut self, cx: &mut Context<Self>) {
+        self.playing = None;
+        let Some(duration) = self.summary.as_ref().map(|s| s.duration_ms) else { return };
+        let (from, until) = self.params.trim(duration);
+        let start = if self.time_ms < from || self.time_ms >= until - 100.0 { from } else { self.time_ms };
+        let playback = Playback::start(&self.video, &self.params, start, until);
+        self.generation += 1; // 丢弃尚未返回的单帧预览
+        self.loading = false;
+        self.playing = Some(cx.spawn(async move |this, cx| {
+            let mut playback = playback;
+            loop {
+                let (back, poll) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let poll = playback.next(Duration::from_millis(500));
+                        (playback, poll)
+                    })
+                    .await;
+                playback = back;
+                let image = match poll {
+                    Poll::Frame(at, frame) => image::RgbaImage::from_raw(frame.width, frame.height, frame.data).map(|image| (at, image)),
+                    Poll::Waiting => continue,
+                    Poll::Failed(error) => {
+                        crate::logging::event("gpui.polish_playback_failed").message(&error).warn();
+                        let _ = this.update(cx, |view, cx| {
+                            view.error = Some(error);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Poll::Finished => break,
+                };
+                let Some((at, image)) = image else { continue };
+                let alive = this
+                    .update(cx, |view, cx| {
+                        view.time_ms = at;
+                        // RenderImage 直接使用 BGRA，解码帧本身就是 BGRA，不必换通道。
+                        if let Some(old) = view.preview.replace(Arc::new(RenderImage::new(vec![image::Frame::new(image)]))) {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.playing = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.playing.take().is_some() {
+            // 暂停：停在当前时刻，补一张原尺寸的预览。
+            self.refresh(false, cx);
+        } else {
+            self.play(cx);
+        }
     }
 
     fn seek(&mut self, time_ms: f64, cx: &mut Context<Self>) {
         self.time_ms = time_ms;
         self.selected = self.regions().iter().position(|r| (r.start_ms..r.end_ms).contains(&time_ms));
-        self.refresh(false, cx);
+        if self.playing.is_some() {
+            self.play(cx);
+        } else {
+            self.refresh(false, cx);
+        }
     }
 
     fn regions(&self) -> &[Region] {
@@ -208,6 +297,7 @@ impl PolishWindow {
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playing = None;
         let _ = self.params.save(&self.video);
         let (video, params) = (self.video.clone(), self.params.clone());
         cx.defer(move |cx| crate::polish_export::start(cx, video, params));
@@ -306,10 +396,15 @@ impl Render for PolishWindow {
                 .opacity(if trimmed { 0.3 } else { 1.0 })
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.seek(middle, cx)))
         });
+        let playing = self.playing.is_some();
+        let play = chip("play", if playing { self.t("暂停") } else { self.t("播放") }, playing)
+            .w(px(64.0))
+            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_play(cx)));
         let timeline = div()
             .flex()
             .items_center()
             .gap(px(8.0))
+            .child(play)
             .child(div().flex_1().h(px(24.0)).flex().items_center().gap(px(2.0)).children(cells))
             .child(
                 div()

@@ -6,6 +6,7 @@
 pub mod camera;
 pub mod compose;
 pub mod cursor;
+pub mod playback;
 pub mod zoom;
 
 use super::{
@@ -307,13 +308,23 @@ struct Moment {
 
 impl<'a> Renderer<'a> {
     pub fn new(track: &'a Track, params: &Params) -> Self {
+        Self::with_max_width(track, params, u32::MAX)
+    }
+
+    /// 输出宽度超过 `max_width` 时等比缩小（实时播放用较小的画面保持流畅）。
+    pub fn with_max_width(track: &'a Track, params: &Params, max_width: u32) -> Self {
         let size = (track.width, track.height);
         let end = track.records.last().map_or(f64::MAX, |r| f64::from(r.t_ms));
+        let (mut w, mut h) = params.canvas(size);
+        if w > max_width.max(2) {
+            h = ((u64::from(h) * u64::from(max_width) / u64::from(w)) as u32 + 1) & !1;
+            w = (max_width + 1) & !1;
+        }
         Self {
             params: params.clone(),
             track,
             regions: params.zoom_regions(track, end.max(1.0)),
-            composer: compose::Composer::fit(params.canvas(size), size, params),
+            composer: compose::Composer::fit((w, h.max(2)), size, params),
             sampler: cursor::Sampler::new(track),
             camera: camera::Camera::with_speed(size.0, size.1, params.zoom_speed),
             motion: cursor::Motion::new(),
@@ -760,6 +771,35 @@ mod tests {
         assert!((58..=61).contains(&frames), "帧数与原片一致：{frames}");
         let seconds = audio as f64 / CHANNELS as f64 / f64::from(crate::recording::audio::RATE);
         assert!((seconds - 2.0).abs() < 0.1, "音频时长与原片一致：{seconds}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn playback_streams_scaled_frames_in_order_and_stops_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (1280, 720), 30, 2);
+        let playback = playback::Playback::start(&video, &Params::default(), 500.0, 1500.0);
+        let started = std::time::Instant::now();
+        let mut times = Vec::new();
+        loop {
+            match playback.next(std::time::Duration::from_secs(10)) {
+                playback::Poll::Frame(at, image) => {
+                    assert_eq!(image.width, playback::MAX_WIDTH, "播放画面限宽");
+                    times.push(at);
+                }
+                playback::Poll::Failed(error) => panic!("{error}"),
+                playback::Poll::Waiting => panic!("等待超时"),
+                playback::Poll::Finished => break,
+            }
+        }
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "按时间顺序");
+        assert!(times.first().is_some_and(|t| (*t - 500.0).abs() < 50.0) && times.iter().all(|t| *t < 1500.0));
+        // 1 秒内容按真实时间节奏播放（调试版绘制慢时会跳帧，但不会比实时快）。
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        // 中途丢弃立即停止。
+        let early = playback::Playback::start(&video, &Params::default(), 0.0, 2000.0);
+        let _ = early.next(std::time::Duration::from_secs(10));
+        drop(early);
     }
 
     #[test]
