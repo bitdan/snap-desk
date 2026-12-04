@@ -651,6 +651,8 @@ fn show_countdown(cx: &mut App, remaining: Option<u8>) {
         if let Err(error) = crate::native::set_click_through(window, true) {
             crate::logging::event("gpui.recording_countdown_click_through_failed").message(&error).warn();
         }
+        // 去掉系统给无边框弹窗画的边框，只留圆形底。
+        crate::native::frameless(window);
         protect(window);
         cx.new(|_| CountdownBadge { remaining: seconds })
     }) {

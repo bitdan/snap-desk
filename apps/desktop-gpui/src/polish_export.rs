@@ -126,6 +126,8 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
         cancel: cancel.clone(),
     };
     let opened = cx.open_window(options, |window, cx| {
+        // 去掉系统给无边框弹窗画的边框，只显示圆角卡片。
+        crate::native::frameless(window);
         if let Err(error) = crate::native::set_topmost(window, true) {
             crate::logging::event("gpui.polish_topmost_failed").message(&error).warn();
         }
