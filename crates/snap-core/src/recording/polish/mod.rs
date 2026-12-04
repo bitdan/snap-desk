@@ -7,6 +7,7 @@ pub mod camera;
 pub mod compose;
 pub mod cursor;
 pub mod playback;
+pub mod scrub;
 pub mod zoom;
 
 use super::{
@@ -247,6 +248,17 @@ pub struct Renderer<'a> {
     spotlight_radius: f64,
 }
 
+/// 按参数与宽度上限准备背景、阴影与画面位置。
+fn composer_for(track: &Track, params: &Params, max_width: u32) -> compose::Composer {
+    let size = (track.width, track.height);
+    let (mut w, mut h) = params.canvas(size);
+    if w > max_width.max(2) {
+        h = ((u64::from(h) * u64::from(max_width) / u64::from(w)) as u32 + 1) & !1;
+        w = (max_width + 1) & !1;
+    }
+    compose::Composer::fit((w, h.max(2)), size, params)
+}
+
 /// 聚光淡入淡出：临界阻尼弹簧，约 0.5 秒到位（乘缩放速度）。
 struct Fade {
     level: f64,
@@ -314,18 +326,18 @@ impl<'a> Renderer<'a> {
 
     /// 输出宽度超过 `max_width` 时等比缩小（实时播放用较小的画面保持流畅）。
     pub fn with_max_width(track: &'a Track, params: &Params, max_width: u32) -> Self {
+        Self::with_composer(track, params, composer_for(track, params, max_width))
+    }
+
+    /// 使用已经准备好的背景与阴影（拖动时连续取帧，设置不变就不必每帧重算）。
+    fn with_composer(track: &'a Track, params: &Params, composer: compose::Composer) -> Self {
         let size = (track.width, track.height);
         let end = track.records.last().map_or(f64::MAX, |r| f64::from(r.t_ms));
-        let (mut w, mut h) = params.canvas(size);
-        if w > max_width.max(2) {
-            h = ((u64::from(h) * u64::from(max_width) / u64::from(w)) as u32 + 1) & !1;
-            w = (max_width + 1) & !1;
-        }
         Self {
             params: params.clone(),
             track,
             regions: params.zoom_regions(track, end.max(1.0)),
-            composer: compose::Composer::fit((w, h.max(2)), size, params),
+            composer,
             sampler: cursor::Sampler::new(track),
             camera: camera::Camera::with_speed(size.0, size.1, params.zoom_speed),
             motion: cursor::Motion::new(),
@@ -440,7 +452,98 @@ pub fn cursor_at(video: &Path, t_ms: f64) -> Result<(f64, f64), String> {
 pub fn preview(video: &Path, params: &Params, t_ms: f64) -> Result<BgraImage, String> {
     let track = read_track(video)?;
     let mut decoder = Decoder::open(video, (track.width, track.height))?;
-    let mut renderer = Renderer::new(&track, params);
+    render_at(&track, &mut decoder, params, t_ms, u32::MAX)
+}
+
+/// 拖动时间条时连续取画面：光标轨道与解码器只打开一次，画面按播放尺寸（[`playback::MAX_WIDTH`]）绘制。
+///
+/// 向后拖动不远时接着当前位置往下解码，不再定位；需要定位时先把落到的关键帧画出来（立刻有反馈），
+/// 再解码到目标帧。新的位置到来时放弃手头的解码（`cancelled` 返回 true），从已解码到的位置继续。
+pub struct Scrubber {
+    track: Track,
+    decoder: Decoder,
+    /// 解码器最后交出的画面时刻；None 表示必须重新定位。
+    position: Option<f64>,
+    /// 上次的参数与对应的背景、阴影：参数不变时直接复用。
+    composer: Option<(Params, compose::Composer)>,
+}
+
+/// 不定位、直接往下解码的最大距离（毫秒）：约一个关键帧间隔。
+const SCRUB_FORWARD_MS: f64 = 1500.0;
+
+impl Scrubber {
+    pub fn open(video: &Path) -> Result<Self, String> {
+        let track = read_track(video)?;
+        let decoder = Decoder::open(video, (track.width, track.height))?;
+        Ok(Self { track, decoder, position: None, composer: None })
+    }
+
+    /// 取 `t_ms` 时刻的画面。`interim` 收到定位后的第一帧（关键帧）；`cancelled` 为 true 时放弃并返回 None。
+    pub fn frame(
+        &mut self,
+        params: &Params,
+        t_ms: f64,
+        mut interim: impl FnMut(f64, BgraImage),
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<(f64, BgraImage)>, String> {
+        let step = 1000.0 / f64::from(self.decoder.fps().unwrap_or(60));
+        let end = self.decoder.duration().map_or(f64::MAX, |d| d as f64 / 10_000.0 - step);
+        let target = t_ms.min(end).max(0.0);
+        if self.composer.as_ref().is_none_or(|(cached, _)| cached != params) {
+            self.composer = Some((params.clone(), composer_for(&self.track, params, playback::MAX_WIDTH)));
+        }
+        let Some((_, composer)) = self.composer.as_ref() else { unreachable!("刚准备好") };
+        let render = |track: &Track, at: f64, image: &BgraImage| {
+            let mut renderer = Renderer::with_composer(track, params, composer.clone());
+            let mut t = 0.0;
+            while t + step < at {
+                renderer.skip_to(t);
+                t += step;
+            }
+            renderer.render(at, image)
+        };
+        let seeking = !self.position.is_some_and(|p| target + step / 2.0 >= p && target - p <= SCRUB_FORWARD_MS);
+        let skip_before = ((target - 1.5 * step) * 10_000.0) as i64;
+        if seeking {
+            // 定位后的第一帧（关键帧）要画出来，之后再跳过。
+            self.decoder.seek((target * 10_000.0) as i64)?;
+            self.decoder.skip_video_before(i64::MIN);
+            self.position = None;
+        } else {
+            self.decoder.skip_video_before(skip_before);
+        }
+        let mut first = seeking;
+        let mut last: Option<(f64, BgraImage)> = None;
+        loop {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Some(packet) = self.decoder.next()? else {
+                // 到结尾：用最后一帧，下次重新定位。
+                self.position = None;
+                return Ok(last.map(|(at, image)| (at, render(&self.track, at, &image))));
+            };
+            let Packet::Video { pts, image } = packet else { continue };
+            let at = pts as f64 / 10_000.0;
+            self.position = Some(at);
+            if at + step / 2.0 >= target {
+                return Ok(Some((at, render(&self.track, at, &image))));
+            }
+            if first {
+                first = false;
+                interim(at, render(&self.track, at, &image));
+                // 关键帧之后到目标前一帧半以前的画面不做颜色转换。
+                self.decoder.skip_video_before(skip_before);
+            }
+            last = Some((at, image));
+        }
+    }
+}
+
+/// 绘制 `t_ms` 时刻的一帧，宽度不超过 `max_width`。定位落在目标之前的关键帧，向后解码到不早于目标前半帧的
+/// 第一帧；目标前一帧半以前的画面不做颜色转换。越过结尾时用最后一帧。
+fn render_at(track: &Track, decoder: &mut Decoder, params: &Params, t_ms: f64, max_width: u32) -> Result<BgraImage, String> {
+    let mut renderer = Renderer::with_max_width(track, params, max_width);
     let step = 1000.0 / f64::from(decoder.fps().unwrap_or(60));
     // 不能定位到结尾之后：夹到最后一帧。
     let end = decoder.duration().map_or(f64::MAX, |d| d as f64 / 10_000.0 - step);
@@ -450,19 +553,27 @@ pub fn preview(video: &Path, params: &Params, t_ms: f64) -> Result<BgraImage, St
         renderer.skip_to(t);
         t += step;
     }
-    decoder.seek((target * 10_000.0) as i64)?;
-    // 定位落在目标之前的关键帧，向后解码到不早于目标前半帧的第一帧；越过结尾时用最后一帧。
-    let mut last = None;
-    while let Some(packet) = decoder.next()? {
-        if let Packet::Video { pts, image } = packet {
-            let at = pts as f64 / 10_000.0;
-            if at + step / 2.0 >= target {
-                return Ok(renderer.render(at, &image));
+    let mut decode = |skip_before: f64| -> Result<Option<(f64, BgraImage)>, String> {
+        decoder.seek((target * 10_000.0) as i64)?;
+        decoder.skip_video_before((skip_before * 10_000.0) as i64);
+        let mut last = None;
+        while let Some(packet) = decoder.next()? {
+            if let Packet::Video { pts, image } = packet {
+                let at = pts as f64 / 10_000.0;
+                if at + step / 2.0 >= target {
+                    return Ok(Some((at, image)));
+                }
+                last = Some((at, image));
             }
-            last = Some((at, image));
         }
-    }
-    let (at, image) = last.ok_or("录屏文件没有可用的视频帧。")?;
+        Ok(last)
+    };
+    // 帧时间不规则时可能全被跳过，再不跳过地解码一次。
+    let found = match decode(target - 1.5 * step)? {
+        Some(found) => Some(found),
+        None => decode(f64::MIN)?,
+    };
+    let (at, image) = found.ok_or("录屏文件没有可用的视频帧。")?;
     Ok(renderer.render(at, &image))
 }
 
@@ -894,6 +1005,61 @@ mod tests {
         // 使用视频旁保存的参数（没有时为默认值），便于对比不同设置。
         let output = export(&video, &Params::load(&video), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
         println!("polished: {}", output.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scrubber_jumps_steps_forward_and_gives_up_on_newer_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        let params = Params::default();
+        let mut scrubber = Scrubber::open(&video).unwrap();
+        let near = |at: f64, target: f64| (at - target).abs() <= 1000.0 / 30.0;
+        // 往回跳：重新定位，落到的关键帧先作为过渡画面交出。
+        let (at, image) = scrubber.frame(&params, 1500.0, |_, _| {}, || false).unwrap().unwrap();
+        assert!(near(at, 1500.0) && image.width == 320, "{at}");
+        let mut interim = Vec::new();
+        let (at, _) = scrubber.frame(&params, 600.0, |at, _| interim.push(at), || false).unwrap().unwrap();
+        assert!(near(at, 600.0), "{at}");
+        assert!(interim.iter().all(|t| *t < 600.0), "过渡画面早于目标：{interim:?}");
+        // 小步往后：接着解码，不再出过渡画面。
+        let mut interim = Vec::new();
+        let (at, _) = scrubber.frame(&params, 700.0, |at, _| interim.push(at), || false).unwrap().unwrap();
+        assert!(near(at, 700.0) && interim.is_empty(), "{at} {interim:?}");
+        // 有新位置时放弃。
+        assert!(scrubber.frame(&params, 1900.0, |_, _| {}, || true).unwrap().is_none());
+        // 越过结尾时给最后一帧。
+        let (at, _) = scrubber.frame(&params, 60_000.0, |_, _| {}, || false).unwrap().unwrap();
+        assert!(at > 1900.0, "{at}");
+    }
+
+    /// 手动验证拖动取帧耗时（Release）：`SNAP_DESK_POLISH_VIDEO=<录屏> cargo test --release -p snap-core scrub_timing -- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn scrub_timing_from_env() {
+        let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        let params = Params::load(&video);
+        let duration = summary(&video, &params).unwrap().duration_ms;
+        let mut scrubber = Scrubber::open(&video).unwrap();
+        let mut times = Vec::new();
+        for i in 0..20 {
+            let t = duration * f64::from(i) / 20.0;
+            let started = std::time::Instant::now();
+            scrubber.frame(&params, t, |_, _| {}, || false).unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let started = std::time::Instant::now();
+        preview(&video, &params, duration / 2.0).unwrap();
+        // 拖动常见的小步前进：每次往后 1/30 秒。
+        let mut forward = Vec::new();
+        for i in 0..20 {
+            let started = std::time::Instant::now();
+            scrubber.frame(&params, duration / 2.0 + f64::from(i) * 33.0, |_, _| {}, || false).unwrap();
+            forward.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("scrub jump ms: {:?}", times.iter().map(|t| t.round()).collect::<Vec<_>>());
+        println!("scrub forward ms: {:?}", forward.iter().map(|t| t.round()).collect::<Vec<_>>());
+        println!("full preview ms: {:.0}", started.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]

@@ -66,6 +66,7 @@ impl Layout {
     }
 }
 
+#[derive(Clone)]
 pub struct Composer {
     pub layout: Layout,
     /// 背景与阴影（BGRA）。

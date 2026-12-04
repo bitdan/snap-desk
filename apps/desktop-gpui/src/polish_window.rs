@@ -2,24 +2,37 @@
 //! 确认后导出（参数随视频保存为 `原名.polish.json`，再次打开时恢复）。
 //!
 //! 预览与导出共用 core 的绘制（`snap_core::recording::polish::preview`），所见即所得。预览在后台生成，
-//! 参数或时刻连续变化时只生成最后一次（代次号丢弃过期结果）。时间条由等宽格子组成，单击跳到该时刻，
-//! 自动缩放的时段着色显示；单击着色格子选中该缩放片段，可改倍率、调整起止、移动焦点或删除，
-//! 也可在当前时刻添加片段。编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
+//! 参数或时刻连续变化时只生成最后一次（代次号丢弃过期结果）。
 //!
-//! 播放：从当前时刻连续播放到裁剪结尾（core `polish::playback`，限宽限帧率、只有画面）；播放中单击时间条
-//! 跳转、修改参数都会从当前时刻按新设置重新播放。
-use gpui_kit::*;
+//! 播放器（参照 Recordly 编辑器的样式）：上方是时刻、上一处 / 播放 / 下一处；下方是时间刻度、视频轨（裁掉的
+//! 部分变暗）与缩放片段轨（紫色块标出倍率），一条播放头贯穿三者。在刻度或轨道上按下并拖动即可自由拖动播放：
+//! 拖动中由 core `polish::scrub` 的后台线程按播放尺寸只画最新位置，松开后补一张原尺寸预览（拖动前在播放则继续播放）。
+//! 播放头落在缩放片段内即选中该片段，可改倍率、调整起止、移动焦点或删除，也可在当前时刻添加片段。
+//! 编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
+//!
+//! 播放：从当前时刻连续播放到裁剪结尾（core `polish::playback`，限宽限帧率、只有画面）；播放中跳转、
+//! 修改参数都会从当前时刻按新设置重新播放。
+use gpui_kit::{component::Icon, *};
 use snap_core::recording::polish::{
     self,
     compose::GRADIENTS,
     playback::{Playback, Poll},
+    scrub::Scrub,
     zoom::Region,
     Aspect, Background, Emphasis, Format, Params, Summary,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-/// 时间条格数与预览防抖间隔。
-const CELLS: usize = 48;
+const PLAY_ICON: &[u8] = include_bytes!("../assets/icons/play.svg");
+const PAUSE_ICON: &[u8] = include_bytes!("../assets/icons/pause.svg");
+const PREVIOUS_ICON: &[u8] = include_bytes!("../assets/icons/chevrons-left.svg");
+const NEXT_ICON: &[u8] = include_bytes!("../assets/icons/chevrons-right.svg");
+const ZOOM_ICON: &[u8] = include_bytes!("../assets/icons/zoom-in.svg");
+const VIDEO_ICON: &[u8] = include_bytes!("../assets/icons/video.svg");
+/// 视频轨与缩放片段轨的颜色（浅底、描边、选中）。
+const CLIP_COLORS: (u32, u32) = (0xdbeafe, 0x93c5fd);
+const ZOOM_COLORS: (u32, u32, u32) = (0xf3e8ff, 0xd8b4fe, 0xc084fc);
+/// 预览防抖间隔。
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const PANEL: f32 = 268.0;
 /// 背景可选的纯色：浅灰与深色。
@@ -73,6 +86,9 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 generation: 0,
                 selected: None,
                 playing: None,
+                tracks: Rc::new(Cell::new(Bounds::default())),
+                scrubber: None,
+                scrub: None,
             };
             view.refresh(true, cx);
             view
@@ -98,6 +114,12 @@ struct PolishWindow {
     selected: Option<usize>,
     /// 播放中的任务；丢弃即停止播放。
     playing: Option<Task<()>>,
+    /// 刻度与轨道区域在窗口中的位置（绘制时记录），把指针横坐标换算成时刻。
+    tracks: Rc<Cell<Bounds<Pixels>>>,
+    /// 拖动取帧的后台会话与接收画面的任务：第一次拖动时创建，之后一直复用（不必每次重新打开解码器）。
+    scrubber: Option<(Arc<Scrub>, Task<()>)>,
+    /// 拖动播放头中；值为拖动前是否在播放（松开后继续播放）。
+    scrub: Option<bool>,
 }
 
 impl PolishWindow {
@@ -251,6 +273,115 @@ impl PolishWindow {
         }
     }
 
+    /// 指针横坐标对应的时刻（夹在时长内）。
+    fn time_at(&self, x: Pixels) -> f64 {
+        let bounds = self.tracks.get();
+        let duration = self.summary.as_ref().map_or(0.0, |s| s.duration_ms);
+        if bounds.size.width <= px(0.0) {
+            return self.time_ms;
+        }
+        let fraction = f64::from((x - bounds.origin.x) / bounds.size.width).clamp(0.0, 1.0);
+        fraction * duration
+    }
+
+    /// 拖动取帧会话；没有时创建，并启动接收画面的任务（只在拖动中更新预览，松开后迟到的画面丢弃）。
+    fn scrub_session(&mut self, cx: &mut Context<Self>) -> Arc<Scrub> {
+        if let Some((session, _)) = &self.scrubber {
+            return session.clone();
+        }
+        let session = Arc::new(Scrub::start(&self.video));
+        let frames = session.clone();
+        let task = cx.spawn(async move |this, cx| loop {
+            let source = frames.clone();
+            let poll = cx.background_executor().spawn(async move { source.next(Duration::from_millis(500)) }).await;
+            let frame = match poll {
+                Poll::Frame(_, frame) => frame,
+                Poll::Waiting => continue,
+                Poll::Failed(error) => {
+                    crate::logging::event("gpui.polish_scrub_failed").message(&error).warn();
+                    let _ = this.update(cx, |view, _| view.scrubber = None);
+                    break;
+                }
+                Poll::Finished => break,
+            };
+            let Some(image) = image::RgbaImage::from_raw(frame.width, frame.height, frame.data) else { continue };
+            let alive = this
+                .update(cx, |view, cx| {
+                    if view.scrub.is_none() {
+                        return;
+                    }
+                    // RenderImage 直接使用 BGRA，解码帧本身就是 BGRA，不必换通道。
+                    if let Some(old) = view.preview.replace(Arc::new(RenderImage::new(vec![image::Frame::new(image)]))) {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        });
+        self.scrubber = Some((session.clone(), task));
+        session
+    }
+
+    /// 在刻度或轨道上按下：暂停播放，开始拖动播放头。
+    fn scrub_begin(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.summary.is_none() {
+            return;
+        }
+        let resume = self.playing.take().is_some();
+        self.generation += 1; // 丢弃尚未返回的单帧预览
+        self.loading = false;
+        self.scrub = Some(resume);
+        // 先放一个不可能的时刻，保证按下处一定发出请求；取不到位置时恢复原时刻。
+        let previous = self.time_ms;
+        self.time_ms = -1.0;
+        self.scrub_move(x, cx);
+        if self.time_ms < 0.0 {
+            self.time_ms = previous;
+        }
+    }
+
+    fn scrub_move(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.scrub.is_none() {
+            return;
+        }
+        let time = self.time_at(x);
+        if (time - self.time_ms).abs() < 0.5 {
+            return;
+        }
+        self.time_ms = time;
+        self.selected = self.regions().iter().position(|r| (r.start_ms..r.end_ms).contains(&time));
+        self.scrub_session(cx).request(time, &self.params);
+        cx.notify();
+    }
+
+    /// 松开：补一张原尺寸预览，拖动前在播放则从这里继续播放。
+    fn scrub_end(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = self.scrub.take() else { return };
+        if resume {
+            self.play(cx);
+        } else {
+            self.refresh(false, cx);
+        }
+    }
+
+    /// 上一处 / 下一处：裁剪起止与各缩放片段的开头。
+    fn jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(duration) = self.summary.as_ref().map(|s| s.duration_ms) else { return };
+        let (from, until) = self.params.trim(duration);
+        let mut marks: Vec<f64> = self.regions().iter().map(|r| r.start_ms).filter(|t| (from..until).contains(t)).collect();
+        marks.extend([from, until]);
+        let now = self.time_ms;
+        let target = if forward {
+            marks.iter().copied().filter(|t| *t > now + 50.0).fold(until, f64::min)
+        } else {
+            marks.iter().copied().filter(|t| *t < now - 50.0).fold(from, f64::max)
+        };
+        self.seek(target, cx);
+    }
+
     fn regions(&self) -> &[Region] {
         self.summary.as_ref().map_or(&[], |s| s.regions.as_slice())
     }
@@ -341,15 +472,28 @@ fn swatch(id: impl Into<ElementId>, from: [u8; 3], to: [u8; 3], on: bool) -> Sta
         .bg(linear_gradient(135.0, linear_color_stop(color(from), 0.0), linear_color_stop(color(to), 1.0)))
 }
 
-fn clock(ms: f64) -> String {
-    let seconds = (ms / 1000.0).max(0.0) as u64;
-    format!("{:02}:{:02}", seconds / 60, seconds % 60)
-}
-
 /// 精确到 0.1 秒，用于缩放片段起止。
 fn clock_tenths(ms: f64) -> String {
     let tenths = (ms / 100.0).max(0.0).round() as u64;
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+/// 刻度间隔（毫秒）：让整条时间轴大约 5–10 格。
+fn tick_interval(duration_ms: f64) -> f64 {
+    [500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0, 120_000.0, 300_000.0]
+        .into_iter()
+        .find(|step| duration_ms / step <= 10.0)
+        .unwrap_or(600_000.0)
+}
+
+/// 刻度文字：间隔不足 1 秒时带十分位。
+fn tick_label(ms: f64, interval: f64) -> String {
+    if interval < 1000.0 {
+        clock_tenths(ms)
+    } else {
+        let seconds = (ms / 1000.0).round() as u64;
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
 }
 
 impl Render for PolishWindow {
@@ -374,74 +518,170 @@ impl Render for PolishWindow {
                 div().text_sm().text_color(rgb(0xa1a1aa)).child(self.error.clone().unwrap_or_else(|| self.t("正在生成预览…")))
             }));
 
-        // 时间条：等宽格子，缩放时段着色，当前位置高亮；单击跳转。
-        let cells = (0..CELLS).map(|i| {
-            let start = duration * i as f64 / CELLS as f64;
-            let end = duration * (i + 1) as f64 / CELLS as f64;
-            let hit = regions.iter().position(|r| r.start_ms < end && r.end_ms > start);
-            let zoomed = hit.is_some();
-            let selected = hit.is_some() && hit == self.selected;
-            let current = duration > 0.0 && (start..end).contains(&self.time_ms.min(duration - 1.0));
-            let middle = (start + end) / 2.0;
-            let (keep_from, keep_to) = self.params.trim(duration);
-            let trimmed = duration > 0.0 && (end <= keep_from || start >= keep_to);
-            div()
-                .id(("polish-cell", i))
-                .flex_1()
-                .h(px(if current { 22.0 } else { 14.0 }))
-                .rounded(px(2.0))
-                .cursor_pointer()
-                .bg(rgb(if current { c.active_fg } else if selected { 0x3b82f6 } else if zoomed { 0x93c5fd } else { c.border }))
-                .hover(|s| s.bg(rgb(c.muted)))
-                .opacity(if trimmed { 0.3 } else { 1.0 })
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.seek(middle, cx)))
-        });
-        let playing = self.playing.is_some();
-        let play = chip("play", if playing { self.t("暂停") } else { self.t("播放") }, playing)
-            .w(px(64.0))
-            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_play(cx)));
-        let timeline = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(play)
-            .child(div().flex_1().h(px(24.0)).flex().items_center().gap(px(2.0)).children(cells))
-            .child(
-                div()
-                    .w(px(96.0))
-                    .text_xs()
-                    .text_color(rgb(c.muted))
-                    .child(format!("{} / {}", clock(self.time_ms), clock(duration))),
-            );
-        // 裁剪：以当前时刻为开头或结尾，变暗的格子不导出。
         let (keep_from, keep_to) = self.params.trim(duration);
+        let fraction = |ms: f64| if duration > 0.0 { (ms / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+
+        // 控制条：左侧裁剪，中间时刻与上一处 / 播放 / 下一处，右侧导出时长。
+        let playing = self.playing.is_some();
+        let round = |id: &'static str, icon: &'static [u8], size: f32, primary: bool| {
+            div()
+                .id(id)
+                .size(px(size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgb(if primary { c.text } else { c.surface }))
+                .hover(|s| s.opacity(0.8))
+                .child(Icon::default().data(icon).size(px(size * 0.45)).text_color(rgb(if primary { c.surface } else { c.text })))
+        };
+        let time_label = |ms: f64| div().w(px(52.0)).text_xs().text_color(rgb(c.muted)).child(clock_tenths(ms));
         let trimming = self.params.trim_start_ms > 0.0 || self.params.trim_end_ms.is_some();
-        let trim_row = div()
+        let controls = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .child(chip("trim-start", self.t("设为开头"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
-                let time = v.time_ms;
-                v.change(cx, |p| p.trim_start_ms = time)
-            })))
-            .child(chip("trim-end", self.t("设为结尾"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
-                let time = v.time_ms;
-                v.change(cx, |p| p.trim_end_ms = Some(time))
-            })))
-            .children(trimming.then(|| {
-                chip("trim-clear", self.t("清除裁剪"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
-                    v.change(cx, |p| {
-                        p.trim_start_ms = 0.0;
-                        p.trim_end_ms = None;
-                    })
-                }))
-            }))
             .child(
                 div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(chip("trim-start", self.t("设为开头"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                        let time = v.time_ms;
+                        v.change(cx, |p| p.trim_start_ms = time)
+                    })))
+                    .child(chip("trim-end", self.t("设为结尾"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                        let time = v.time_ms;
+                        v.change(cx, |p| p.trim_end_ms = Some(time))
+                    })))
+                    .children(trimming.then(|| {
+                        chip("trim-clear", self.t("清除裁剪"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.change(cx, |p| {
+                                p.trim_start_ms = 0.0;
+                                p.trim_end_ms = None;
+                            })
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(time_label(self.time_ms).text_right())
+                    .child(round("jump-back", PREVIOUS_ICON, 28.0, false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.jump(false, cx))))
+                    .child(
+                        round("play", if playing { PAUSE_ICON } else { PLAY_ICON }, 34.0, true)
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_play(cx))),
+                    )
+                    .child(round("jump-next", NEXT_ICON, 28.0, false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.jump(true, cx))))
+                    .child(time_label(duration)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
                     .text_xs()
                     .text_color(rgb(c.muted))
-                    .child(format!("{} {}", self.t("导出时长"), clock(keep_to - keep_from))),
+                    .child(format!("{} {}", self.t("导出时长"), clock_tenths(keep_to - keep_from))),
             );
+
+        // 时间刻度：按时长挑间隔，最多约 10 格。
+        let interval = tick_interval(duration);
+        let ticks = (0..=(duration / interval).floor() as usize).map(|i| {
+            let at = i as f64 * interval;
+            div()
+                .absolute()
+                .top_0()
+                .left(relative(fraction(at)))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(div().w(px(1.0)).h(px(5.0)).bg(rgb(c.border)))
+                .child(div().ml(px(-12.0)).w(px(24.0)).flex().justify_center().text_size(px(10.0)).text_color(rgb(c.muted)).child(tick_label(at, interval)))
+        });
+        let ruler = div().relative().h(px(22.0)).children(ticks);
+
+        // 视频轨：裁掉的部分盖一层暗色。
+        let shade = |from: f64, to: f64| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(fraction(from)))
+                .w(relative(fraction(to) - fraction(from)))
+                .bg(rgba(0x0000_0055))
+        };
+        let clip = div()
+            .relative()
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(CLIP_COLORS.1))
+            .bg(rgb(CLIP_COLORS.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::default().data(VIDEO_ICON).size(px(14.0)).text_color(rgb(0x3b82f6)))
+            .children((keep_from > 0.0).then(|| shade(0.0, keep_from)))
+            .children((keep_to < duration).then(|| shade(keep_to, duration)));
+
+        // 缩放片段轨：每段一个紫色块，标出倍率；播放头所在的片段为选中。
+        let blocks = regions.iter().enumerate().map(|(index, region)| {
+            let selected = self.selected == Some(index);
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(fraction(region.start_ms)))
+                .w(relative(fraction(region.end_ms) - fraction(region.start_ms)))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(ZOOM_COLORS.2))
+                .bg(rgb(if selected { ZOOM_COLORS.1 } else { ZOOM_COLORS.0 }))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .text_xs()
+                .text_color(rgb(0x6b21a8))
+                .child(Icon::default().data(ZOOM_ICON).size(px(12.0)).text_color(rgb(0x7e22ce)))
+                .child(format!("{}×", (region.scale * 100.0).round() / 100.0))
+        });
+        let zoom_track = div().relative().h(px(28.0)).children(blocks);
+
+        // 播放头：贯穿刻度与两条轨道，顶部一个圆点。
+        let playhead = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(fraction(self.time_ms)))
+            .ml(px(-5.0))
+            .w(px(10.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(div().size(px(10.0)).rounded_full().bg(rgb(c.active_fg)))
+            .child(div().flex_1().w(px(2.0)).bg(rgb(c.active_fg)));
+        let bounds = self.tracks.clone();
+        let tracks = div()
+            .id("polish-tracks")
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .cursor(CursorStyle::PointingHand)
+            .child(canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {}).absolute().size_full())
+            .child(ruler)
+            .child(clip)
+            .children(p.zoom.then_some(zoom_track))
+            .child(playhead)
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, event: &MouseDownEvent, _, cx| v.scrub_begin(event.position.x, cx)));
+        let player = div().flex().flex_col().gap(px(8.0)).child(controls).child(tracks);
 
         let section = |title: String| div().mt(px(14.0)).mb(px(6.0)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(title);
         let row = || div().flex().flex_wrap().gap(px(6.0));
@@ -525,7 +765,7 @@ impl Render for PolishWindow {
                         }))),
                 );
             } else if !regions.is_empty() {
-                spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("单击时间条上的蓝色片段进行编辑")));
+                spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("把播放头拖到紫色缩放片段上即可编辑")));
             }
         }
 
@@ -647,14 +887,25 @@ impl Render for PolishWindow {
             .gap(px(14.0))
             .bg(rgb(c.surface))
             .text_color(rgb(c.text))
-            .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(timeline).child(trim_row))
+            // 拖动播放头：在窗口内任意位置移动都跟随，松开（或在窗口外松开后回来）结束。
+            .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, _, cx| {
+                if v.scrub.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        v.scrub_move(event.position.x, cx);
+                    } else {
+                        v.scrub_end(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.scrub_end(cx)))
+            .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(player))
             .child(panel)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, clock_tenths, video_from_args};
+    use super::{clock_tenths, tick_interval, tick_label, video_from_args};
 
     #[test]
     fn cli_accepts_only_recordings_with_a_cursor_track() {
@@ -670,10 +921,18 @@ mod tests {
     }
 
     #[test]
-    fn clock_shows_minutes_and_seconds() {
-        assert_eq!(clock(0.0), "00:00");
-        assert_eq!(clock(75_900.0), "01:15");
+    fn clock_shows_minutes_seconds_and_tenths() {
         assert_eq!(clock_tenths(3_240.0), "0:03.2");
         assert_eq!(clock_tenths(75_960.0), "1:16.0");
+    }
+
+    #[test]
+    fn ruler_picks_readable_tick_intervals() {
+        // 5 秒录屏每 0.5 秒一格（与 Recordly 相同），长录屏逐级放宽，始终不超过 10 格。
+        assert_eq!(tick_interval(5_000.0), 500.0);
+        assert_eq!(tick_interval(13_000.0), 2000.0);
+        assert_eq!(tick_interval(90_000.0), 10_000.0);
+        assert_eq!(tick_label(1500.0, 500.0), "0:01.5");
+        assert_eq!(tick_label(62_000.0, 2000.0), "1:02");
     }
 }
