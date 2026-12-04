@@ -2642,13 +2642,14 @@ impl Render for Pin {
         if self.annotating && !self.locked {
             root = root.cursor_crosshair();
         }
-        // 文字输入框：放在文字起点，宽度到图片右边缘，与最终排版的换行宽度一致。
+        // 文字输入框：放在文字起点，宽度随内容增长，到图片右边缘（最终排版的换行宽度）为止。
         let current = self.editor.text.as_ref().map(|t| t.id);
         let input = self.text_input.as_ref().filter(|(id, _)| Some(*id) == current);
         if let (Some(text), Some((_, state))) = (self.editor.text.as_ref(), input) {
             let at = map(text.shape.start);
-            let width = ((self.image.width() as f64 - text.shape.start.x).min(2048.0) as f32 * kx).max(40.0);
+            let available = (self.image.width() as f64 - text.shape.start.x).min(2048.0) as f32 * kx;
             let font = (text.shape.font_size.unwrap_or(24.0) as f32 * ky).max(8.0);
+            let width = annotate::text_input_width(&state.read(cx).value(), font, available);
             let (color, background) = annotate::text_input_colors(&text.shape);
             root = root.child(
                 div()
@@ -2662,7 +2663,11 @@ impl Render for Pin {
                     .bg(rgba(background))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(annotate::text_input_font(
-                        Textarea::new(state).appearance(false).text_size(px(font)).text_color(rgb(color)),
+                        Textarea::new(state)
+                            .appearance(false)
+                            .text_size(px(font))
+                            .line_height(annotate::text_input_line_height(font))
+                            .text_color(rgb(color)),
                         &text.shape,
                     )),
             );

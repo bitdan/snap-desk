@@ -169,18 +169,67 @@ fn region_or_full(
     }
 }
 
+/// 一轮采集使用的取帧函数；返回选区的物理像素。会话默认由 [`native_grabber`] 提供，
+/// 测试可替换为模拟滚动的帧源。
+pub type Grabber = Box<dyn FnMut() -> Result<RgbaImage, String>>;
+
+/// 两次取样的最小间隔；慢抓屏不再叠加睡眠。普通滚轮每秒约一两千像素，
+/// 25 ms 一帧时相邻帧位移远小于选区高度，运动帧之间总有足够重叠。
+pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
+/// 普通采样的一轮在运动中最多持续这么久：结束本轮才能提交已提升的画布并刷新预览，
+/// 下一轮紧接着开始（见 `collect`），不必等页面静止。
+pub(super) const MOTION_BUDGET: Duration = Duration::from_millis(80);
+pub(super) const FINISH_MOTION_BUDGET: Duration = Duration::from_millis(1200);
+
+/// 绑定选区所在屏幕（物理像素）的原生取帧函数。Windows 优先直接采选区，
+/// 区域失败时回退整屏校验；尺寸变化返回错误，结束采集。
+pub(super) fn native_grabber(
+    screen: &super::Screen,
+    rect: Rect,
+    source_size: (u32, u32),
+) -> Result<Grabber, String> {
+    #[cfg(windows)]
+    let dpi = crate::capture::PhysicalDpi::enter()?;
+    // 区域采集与整屏回退共用同一来源监视器，尺寸校验不依赖整屏首帧。
+    let monitor = xcap::Monitor::all()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| {
+            m.x().ok() == Some(screen.x)
+                && m.y().ok() == Some(screen.y)
+                && m.width().ok() == Some(screen.width)
+                && m.height().ok() == Some(screen.height)
+        })
+        .ok_or("来源显示器已变化，已结束采集，仅输出已确认部分。")?;
+    // 不再每轮先抓整屏，再做一次区域性能/像素对照，避免重复采集和分配。
+    let mut native_region = cfg!(windows);
+    Ok(Box::new(move || {
+        // 物理 DPI 上下文随取帧函数存活，同一线程内整轮有效。
+        #[cfg(windows)]
+        let _dpi = &dpi;
+        if native_region {
+            region_or_full(
+                &mut native_region,
+                (rect.width, rect.height),
+                || sample_region(&monitor, rect, source_size),
+                || sample(&monitor, rect, source_size),
+            )
+        } else {
+            sample(&monitor, rect, source_size)
+        }
+    }))
+}
+
 /// 连续取样并等待区域稳定；结束前允许最后一次取样，取消仍立即生效。
 /// 等待期间每张与前一张不同的运动帧交给 `transit`，供快速滚动时桥接缺口；
 /// 回调只能写入桥接副本，不得据此修改可信画布。
 pub(super) fn sample_pair(
     state: &CaptureState,
-    rect: Rect,
-    source_size: (u32, u32),
-    screen: &super::Screen,
+    grab: &mut dyn FnMut() -> Result<RgbaImage, String>,
     finishing: bool,
     transit: &mut dyn FnMut(Arc<RgbaImage>),
 ) -> SampleOutcome {
-    let result = sample_pair_impl(state, rect, source_size, screen, finishing, transit);
+    let result = sample_pair_impl(state, grab, finishing, transit);
     let outcome = result.unwrap_or_else(SampleOutcome::CaptureFailure);
     log::debug!(
         "event=scroll.sample_result module=scroll result={}",
@@ -207,76 +256,48 @@ fn interrupted(state: &CaptureState, finishing: bool) -> Option<SampleOutcome> {
 
 fn sample_pair_impl(
     state: &CaptureState,
-    rect: Rect,
-    source_size: (u32, u32),
-    screen: &super::Screen,
+    grab: &mut dyn FnMut() -> Result<RgbaImage, String>,
     finishing: bool,
     transit: &mut dyn FnMut(Arc<RgbaImage>),
 ) -> Result<SampleOutcome, String> {
     if let Some(outcome) = interrupted(state, finishing) {
         return Ok(outcome);
     }
-    #[cfg(windows)]
-    let _dpi = crate::capture::PhysicalDpi::enter()?;
-    // 一轮稳定性检测绑定选区所在屏幕，全部坐标均为物理像素。
-    // 区域采集与整屏回退共用同一来源监视器，尺寸校验不依赖整屏首帧。
-    let monitor = xcap::Monitor::all()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|m| {
-            m.x().ok() == Some(screen.x)
-                && m.y().ok() == Some(screen.y)
-                && m.width().ok() == Some(screen.width)
-                && m.height().ok() == Some(screen.height)
-        })
-        .ok_or("来源显示器已变化，已结束采集，仅输出已确认部分。")?;
-    // Windows 已进入物理 DPI 上下文，优先直接采选区；区域失败时回退整屏校验。
-    // 不再每轮先抓整屏，再做一次区域性能/像素对照，避免重复采集和分配。
-    let mut native_region = cfg!(windows);
-    let mut reference = Arc::new(if native_region {
-        region_or_full(
-            &mut native_region,
-            (rect.width, rect.height),
-            || sample_region(&monitor, rect, source_size),
-            || sample(&monitor, rect, source_size),
-        )?
-    } else {
-        sample(&monitor, rect, source_size)?
-    });
+    let mut reference = Arc::new(grab()?);
     // 首帧可能正处于滚动中；未变化的画面在桥接副本中只做相等比较。
     transit(reference.clone());
     let started = Instant::now();
     let mut capture_started = started;
     let mut quiet_samples = 0;
     let mut comparisons = 0;
-    // 按真实时间限制稳定等待；40 ms 是两次采样的最小间隔，不在慢抓屏后叠加睡眠。
+    let budget = if finishing {
+        FINISH_MOTION_BUDGET
+    } else {
+        MOTION_BUDGET
+    };
+    // 按真实时间限制稳定等待；SAMPLE_INTERVAL 是两次采样的最小间隔，不在慢抓屏后叠加睡眠。
     // 至少做两次复核，避免慢抓屏始终在第二次复核前超时；单次系统抓屏无法中断。
     // 与静止期首帧比较，不能把缓慢运动逐帧放行。
     loop {
         if let Some(outcome) = interrupted(state, finishing) {
             return Ok(outcome);
         }
-        if comparisons >= 2 && started.elapsed() >= Duration::from_millis(1200) {
+        if comparisons >= 2 && started.elapsed() >= budget {
             return Ok(SampleOutcome::StillMoving);
         }
         // finishing 忽略 stop，但每 10 ms 检查 cancel。
-        while capture_started.elapsed() < Duration::from_millis(40) {
+        while capture_started.elapsed() < SAMPLE_INTERVAL {
             if let Some(outcome) = interrupted(state, finishing) {
                 return Ok(outcome);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(
+                SAMPLE_INTERVAL
+                    .saturating_sub(capture_started.elapsed())
+                    .min(Duration::from_millis(10)),
+            );
         }
         capture_started = Instant::now();
-        let candidate = if native_region {
-            region_or_full(
-                &mut native_region,
-                (rect.width, rect.height),
-                || sample_region(&monitor, rect, source_size),
-                || sample(&monitor, rect, source_size),
-            )?
-        } else {
-            sample(&monitor, rect, source_size)?
-        };
+        let candidate = grab()?;
         if let Some(outcome) = interrupted(state, finishing) {
             return Ok(outcome);
         }

@@ -16,7 +16,7 @@ impl Direction {
             _ => ScrollMode::Auto,
         }
     }
-    fn lock(&self, horizontal: bool) {
+    pub(super) fn lock(&self, horizontal: bool) {
         let _ = self.0.compare_exchange(
             0,
             if horizontal { 2 } else { 1 },

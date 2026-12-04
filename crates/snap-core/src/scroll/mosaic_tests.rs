@@ -1047,3 +1047,16 @@ fn periodic_document_edges_do_not_change_fixed_bounds() {
         assert!(!stitch.has_holes());
     }
 }
+
+/// 对旧锚点复核时裁出的边带：按位移落在旧锚点之外（新露出的行）不算固定栏证据，
+/// 仍与旧锚点重叠的边带（例如固定侧栏）照常作为证据。
+#[test]
+fn trimmed_edges_without_overlap_are_not_fixed_bar_evidence() {
+    let known = Content { left: 0, top: 0, right: 900, bottom: 600 };
+    let bottom = Content { bottom: 594, ..known };
+    assert!(unwitnessed_trim(known, bottom, 0, 173));
+    assert!(!unwitnessed_trim(known, bottom, 0, 3));
+    let left = Content { left: 12, ..known };
+    assert!(!unwitnessed_trim(known, left, 0, 173));
+    assert!(unwitnessed_trim(known, known, 0, 40));
+}

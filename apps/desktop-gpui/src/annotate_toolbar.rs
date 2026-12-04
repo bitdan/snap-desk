@@ -951,6 +951,11 @@ pub fn error_row(message: String) -> Div {
         .child(message)
 }
 
+/// 进行中的提示（例如截图翻译时的“正在识别并翻译…”），样式同错误行但用次要文字色。
+pub fn notice_row(message: String) -> Div {
+    error_row(message).text_color(rgb(muted()))
+}
+
 /// 由宿主选中图形在屏幕上的外接框与手柄（逻辑像素）。`map` 把原图像素换算为窗口坐标。
 pub fn selection_overlay(editor: &Editor, map: &dyn Fn(Point) -> gpui_kit::Point<Pixels>) -> Vec<AnyElement> {
     let mut elements = Vec::new();

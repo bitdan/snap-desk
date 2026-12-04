@@ -81,6 +81,28 @@ pub struct Stitch {
     pub dy: i32,
 }
 
+/// 复核裁去的每条边带按位移 `(dx, dy)` 映射到旧帧后都落在已知正文区之外：
+/// 旧帧对这些行列没有任何重叠证据，同屏相同只是巧合（例如新露出的几行空白）。
+fn unwitnessed_trim(known: Content, detected: Content, dx: i32, dy: i32) -> bool {
+    let strips = [
+        (known.left, known.top, detected.left, known.bottom),
+        (detected.right, known.top, known.right, known.bottom),
+        (known.left, known.top, known.right, detected.top),
+        (known.left, detected.bottom, known.right, known.bottom),
+    ];
+    strips.into_iter().all(|(left, top, right, bottom)| {
+        if left >= right || top >= bottom {
+            return true;
+        }
+        let (left, right) = (i64::from(left) + i64::from(dx), i64::from(right) + i64::from(dx));
+        let (top, bottom) = (i64::from(top) + i64::from(dy), i64::from(bottom) + i64::from(dy));
+        right <= i64::from(known.left)
+            || left >= i64::from(known.right)
+            || bottom <= i64::from(known.top)
+            || top >= i64::from(known.bottom)
+    })
+}
+
 impl Stitch {
     /// 只允许从自动状态进入单轴，之后反向滚动可回访，但不能换轴产生混合画布。
     pub(super) fn lock_axis(&mut self, mode: ScrollMode) {
@@ -255,6 +277,10 @@ impl Stitch {
             *cacheable = false;
             reject!("fixed_bounds_changed");
         }
+        // 与最新帧的直接定位已核对过固定栏（上面的检查）；之后对较早锚点的快速复核里，
+        // 新帧边缘几行恰好与旧锚点同屏相同、而这几行按位移落在旧锚点之外（新增区，
+        // 没有重叠证据）时，不能推翻这一结论。真正的固定栏同样出现在最新帧里。
+        let direct_located = matches!(direct, Match::Aligned(_));
         let mut located = match direct {
             Match::Aligned(a) => Some((
                 self.latest.x + i64::from(a.dx),
@@ -293,8 +319,13 @@ impl Stitch {
                     (y - anchor.y) as i32,
                     self.content,
                 ) {
-                    // 快速复核也会检测固定栏，不能只取“匹配成功”而丢掉边界。
-                    if self.frames > 1 && verified.content != self.content {
+                    // 快速复核也会检测固定栏，不能只取“匹配成功”而丢掉边界；
+                    // 位置来自历史锚点搜索（最新帧未能定位）时，这是唯一的固定栏证据。
+                    if self.frames > 1
+                        && verified.content != self.content
+                        && !(direct_located
+                            && unwitnessed_trim(self.content, verified.content, verified.dx, verified.dy))
+                    {
                         *cacheable = false;
                         reject!("anchor_fixed_bounds_changed");
                     }

@@ -139,6 +139,15 @@ pub trait Host: Send + Sync + 'static {
     fn operation(&self) -> &AtomicBool;
     /// 按物理桌面原点重查来源显示器。
     fn screen(&self, x: i32, y: i32) -> Result<Screen, String>;
+    /// 一轮采样使用的取帧函数；默认按物理像素直接采集选区所在屏幕。
+    fn grabber(
+        &self,
+        screen: &Screen,
+        rect: Rect,
+        source_size: (u32, u32),
+    ) -> Result<capture::Grabber, String> {
+        capture::native_grabber(screen, rect, source_size)
+    }
     /// 采样期间暂时隐藏遮挡选区的窗口；返回值析构时恢复。
     fn hide_for_sample(&self, id: u64, windows: &[String]) -> Result<Box<dyn Any>, String>;
     /// 状态快照变化（预览、状态文案、覆盖率）。
@@ -452,21 +461,25 @@ fn sample_pair(host: &dyn Host, id: u64, finishing: bool) -> Result<Option<Match
     if host.screen(snapshot.screen.x, snapshot.screen.y)? != snapshot.screen {
         return Err("显示器布局、尺寸或 DPI 发生变化，已结束采集，仅输出已确认部分。".into());
     }
+    // 在取样前记下画布：连续滚动时运动帧在本轮内就会提升进可信画布。
+    let before_pixels = snapshot.stitch.covered_pixels();
+    let before_bounds = snapshot.stitch.bounds;
+    let before_viewport = snapshot.stitch.viewport();
     let _preview_guard = host.hide_for_sample(id, &snapshot.obscuring_windows)?;
+    let mut grab = host.grabber(&snapshot.screen, snapshot.rect, snapshot.source_size)?;
     let settled = capture::sample_pair(
         state,
-        snapshot.rect,
-        snapshot.source_size,
-        &snapshot.screen,
+        &mut *grab,
         finishing,
-        &mut |frame| snapshot.recovery.observe_transit(&snapshot.stitch, frame),
+        // 连续滚动等不到静止帧：已被后一帧复核的运动帧随即提升为可信画布，预览跟随滚动。
+        &mut |frame| {
+            snapshot.recovery.observe_transit(&snapshot.stitch, frame);
+            snapshot.recovery.promote(&mut snapshot.stitch);
+        },
     );
     if host.screen(snapshot.screen.x, snapshot.screen.y)? != snapshot.screen {
         return Err("显示器布局已变化，仅输出变化前已确认的部分。".into());
     }
-    let before_pixels = snapshot.stitch.covered_pixels();
-    let before_bounds = snapshot.stitch.bounds;
-    let before_viewport = snapshot.stitch.viewport();
     let result = if let capture::SampleOutcome::Stable(second) = settled {
         let second = Arc::new(second);
         if !stability::stable(snapshot.stitch.last(), &second) {
@@ -516,12 +529,14 @@ fn sample_pair(host: &dyn Host, id: u64, finishing: bool) -> Result<Option<Match
         "recovering"
     } else if no_progress {
         "no_progress"
-    } else if result.is_none() {
+    } else if result.is_none() && !canvas_changed {
         "sampling"
     } else {
         "collecting"
     };
-    let message = if status == "no_progress" {
+    let message = if status == "collecting" && result.is_none() {
+        "正在跟随滚动拼接，停下后补齐末尾。"
+    } else if status == "no_progress" {
         if result.is_none() {
             "页面还在动，请停一下或暂停动画。"
         } else {
@@ -670,8 +685,13 @@ fn collect(host: &dyn Host, id: u64, first_delay: u64, allow_copy_retry: impl Fn
         };
         last_operation = Instant::now();
         let decision = (|| -> Result<(), String> {
-            sample_pair(host, id, false)?;
+            let result = sample_pair(host, id, false)?;
             if state.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            // 画面仍在滚动：立即开始下一轮，不在两轮之间丢帧。
+            if result.is_none() {
+                delay = 0;
                 return Ok(());
             }
             // 不确定匹配只退避重采，可信锚点始终保留，不按重试次数结束。
@@ -820,6 +840,10 @@ pub fn launch(host: Arc<dyn Host>, id: u64, first_delay: u64) -> Result<(), Stri
         .map(|_| ())
         .map_err(err)
 }
+
+#[cfg(test)]
+#[path = "pipeline_bench.rs"]
+mod pipeline_bench;
 
 #[cfg(test)]
 mod output_tests {
