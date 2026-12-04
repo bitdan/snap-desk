@@ -1,7 +1,7 @@
 //! 录屏流水线：帧采集、有界编码队列、音频提交和最终发布。
 use super::{
     audio, capture, compositor, config::RecorderConfig, cursor_sampler, cursor_track, encoder, err, frame, frame::QueuedFrame,
-    input, key_track, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
+    input, input_track, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
 };
 use std::{
     fs,
@@ -63,8 +63,8 @@ pub fn collect(
         });
     // 美化录制的光标采样结果；成品发布后才写成轨道文件。
     let mut cursor: Option<cursor_sampler::Collected> = None;
-    // 美化录制记下的快捷键提示（源时刻，文字）；成品发布后写成按键文件。
-    let mut keys: Vec<(i64, String)> = Vec::new();
+    // 美化录制记下的快捷键提示与滚轮；成品发布后写成输入文件。
+    let mut inputs = input_track::Collected::default();
     let result = match writer {
         Err(e) => {
             log_step_failure(id, "encoder_thread_start");
@@ -78,9 +78,9 @@ pub fn collect(
             let mut check_screen = Instant::now();
             let mut waiting_since = None;
             let mut listener: Option<input::Listener> = None;
-            // 美化录制只监听键盘；启动失败或读取出错只记日志，不影响录制本身。
-            let mut key_listener: Option<input::Listener> = None;
-            let mut key_listener_failed = false;
+            // 美化录制只监听键盘与滚轮；启动失败或读取出错只记日志，不影响录制本身。
+            let mut input_listener: Option<input::Listener> = None;
+            let mut input_listener_failed = false;
             // 采样线程自己按时钟取样；暂停与倒计时期间的样本在写轨道时按时间轴丢弃。
             let mut sampler = if config.polish {
                 match cursor_sampler::Sampler::start() {
@@ -399,8 +399,8 @@ pub fn collect(
                     } else {
                         waiting_since = None;
                     }
-                    if running && config.polish_keys && !key_listener_failed {
-                        collect_keys(id, &config, &mut key_listener, &mut key_listener_failed, &mut keys);
+                    if running && config.polish && !input_listener_failed {
+                        collect_input(id, &config, &mut input_listener, &mut input_listener_failed, &mut inputs);
                     }
                     // 帧事件唤醒采集；超时使静态桌面也能检查停止和设备状态。
                     if running {
@@ -447,10 +447,10 @@ pub fn collect(
             // 无论停止、取消或异常，封装前都释放设备；队列保留冻结前的有效代次。
             drop(listener);
             // 停止前最后按下的快捷键也要收下（暂停期间的由写文件时按时间轴丢弃）。
-            if key_listener.is_some() {
-                collect_keys(id, &config, &mut key_listener, &mut key_listener_failed, &mut keys);
+            if input_listener.is_some() {
+                collect_input(id, &config, &mut input_listener, &mut input_listener_failed, &mut inputs);
             }
-            drop(key_listener);
+            drop(input_listener);
             cursor = sampler.take().map(cursor_sampler::Sampler::finish);
             compositor.clear();
             clear_base(&mut base, &pool);
@@ -518,8 +518,8 @@ pub fn collect(
         }
     }
     if let Some((path, clock)) = &published {
-        if config.polish_keys {
-            write_key_track(id, &config, &keys, path, clock);
+        if config.polish {
+            write_input_track(id, &config, origin, &inputs, path, clock);
         }
     }
     if let (Some(collected), Some((path, clock))) = (cursor, published) {
@@ -530,27 +530,27 @@ pub fn collect(
     host.finished(id, &message);
 }
 
-/// 取走键盘监听里的快捷键提示；第一次调用时启动只监听键盘的监听器。
-fn collect_keys(
+/// 取走监听里的快捷键提示与滚轮；第一次调用时启动监听器（快捷键只在开启“按键提示”时监听）。
+fn collect_input(
     id: u64,
     config: &RecorderConfig,
     listener: &mut Option<input::Listener>,
     failed: &mut bool,
-    keys: &mut Vec<(i64, String)>,
+    inputs: &mut input_track::Collected,
 ) {
     if listener.is_none() {
-        let only_keys = super::config::InputEffects {
-            keyboard: true,
+        let wanted = super::config::InputEffects {
+            keyboard: config.polish_keys,
             clicks: false,
             movement: false,
             drag: false,
-            wheel: false,
+            wheel: true,
             ..config.input_effects
         };
-        match input::Listener::start(only_keys) {
+        match input::Listener::start(wanted) {
             Ok(started) => *listener = Some(started),
             Err(_) => {
-                log::warn!("event=recording.key_listener_failed module=recording op=rec-{id}");
+                log::warn!("event=recording.input_listener_failed module=recording op=rec-{id}");
                 *failed = true;
                 return;
             }
@@ -558,24 +558,44 @@ fn collect_keys(
     }
     let Some(active) = listener.as_ref() else { return };
     match active.drain() {
-        Ok(events) => keys.extend(events.into_iter().filter_map(|event| match event.kind {
-            input::InputKind::Key(label) => Some((event.source_time, label)),
-            _ => None,
-        })),
+        Ok(events) => {
+            for event in events {
+                match event.kind {
+                    input::InputKind::Key(label) => inputs.keys.push((event.source_time, label)),
+                    input::InputKind::Wheel { x, y, delta } => inputs.wheels.push((event.source_time, (x, y), delta)),
+                    _ => {}
+                }
+            }
+        }
         Err(_) => {
-            log::warn!("event=recording.key_listener_failed module=recording op=rec-{id}");
+            log::warn!("event=recording.input_listener_failed module=recording op=rec-{id}");
             *listener = None;
             *failed = true;
         }
     }
 }
 
-/// 把快捷键提示写成视频旁的按键文件。失败只记日志：美化窗口没有按键文件时不显示按键提示。
-fn write_key_track(id: u64, config: &RecorderConfig, keys: &[(i64, String)], video: &str, clock: &timeline::Timeline) {
-    let track = key_track::KeyTrack::build(keys, &config.input_effects, |source| clock.project_audio(source));
-    match track.write(&key_track::sidecar_path(std::path::Path::new(video))) {
-        Ok(()) => log::info!("event=recording.key_track_saved module=recording op=rec-{id} keys={}", track.keys.len()),
-        Err(_) => log::warn!("event=recording.key_track_failed module=recording op=rec-{id}"),
+/// 把快捷键提示与滚轮写成视频旁的输入文件。失败只记日志：美化窗口没有它时不显示按键与滚轮提示。
+fn write_input_track(
+    id: u64,
+    config: &RecorderConfig,
+    origin: (i32, i32),
+    inputs: &input_track::Collected,
+    video: &str,
+    clock: &timeline::Timeline,
+) {
+    let region = config.region;
+    let offset = (origin.0.saturating_add(region.x as i32), origin.1.saturating_add(region.y as i32));
+    let track = input_track::InputTrack::build(
+        inputs,
+        config.input_effects.position,
+        (region.width, region.height),
+        offset,
+        |source| clock.project_audio(source),
+    );
+    match track.write(&input_track::sidecar_path(std::path::Path::new(video))) {
+        Ok(()) => log::info!("event=recording.input_track_saved module=recording op=rec-{id} keys={} wheels={}", track.keys.len(), track.wheels.len()),
+        Err(_) => log::warn!("event=recording.input_track_failed module=recording op=rec-{id}"),
     }
 }
 

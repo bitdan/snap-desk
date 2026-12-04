@@ -14,7 +14,17 @@ const SWAY_PER_SPEED: f64 = 0.012;
 const SWAY_MAX: f64 = 12.0;
 const BOUNCE_MS: f64 = 280.0;
 const BOUNCE_DEPTH: f64 = 0.22;
-pub const RIPPLE_MS: f64 = 420.0;
+/// 两次左键按下相隔不超过这么久、且位置相近，算作双击。
+const DOUBLE_MS: f64 = 500.0;
+const DOUBLE_DISTANCE: f64 = 8.0;
+
+/// 点击的种类（点击光圈按种类取色）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+}
 
 /// 某一时刻的原始状态（录制画面像素）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,23 +32,37 @@ pub struct Sample {
     pub position: (f64, f64),
     pub shape: u8,
     pub hidden: bool,
+    /// 按住左键（拖动轨迹）。
+    pub pressed: bool,
 }
 
 pub struct Sampler<'a> {
     track: &'a Track,
-    /// 每次按下（左键或右键由无到有）的时间与位置。
-    presses: Vec<(f64, (f64, f64))>,
+    /// 每次按下（左键或右键由无到有）的时间、位置与种类。
+    presses: Vec<(f64, (f64, f64), Click)>,
 }
 
 impl<'a> Sampler<'a> {
     /// 只记画面内的按下；画面外（控制条、其他屏幕）的点击不画波纹也不回弹。
     pub fn new(track: &'a Track) -> Self {
-        let mut presses = Vec::new();
+        let mut presses: Vec<(f64, (f64, f64), Click)> = Vec::new();
         let mut down = false;
+        let mut last_left: Option<(f64, (f64, f64))> = None;
         for record in &track.records {
             let pressed = record.buttons & (BUTTON_LEFT | BUTTON_RIGHT) != 0;
             if pressed && !down && track.contains(record.x, record.y) {
-                presses.push((f64::from(record.t_ms), (f64::from(record.x), f64::from(record.y))));
+                let (t, at) = (f64::from(record.t_ms), (f64::from(record.x), f64::from(record.y)));
+                let click = if record.buttons & BUTTON_LEFT == 0 {
+                    Click::Right
+                } else {
+                    let double = last_left.is_some_and(|(previous, near)| {
+                        t - previous <= DOUBLE_MS && (at.0 - near.0).hypot(at.1 - near.1) <= DOUBLE_DISTANCE
+                    });
+                    // 双击之后的第三次按下重新算单击。
+                    last_left = if double { None } else { Some((t, at)) };
+                    if double { Click::Double } else { Click::Left }
+                };
+                presses.push((t, at, click));
             }
             down = pressed;
         }
@@ -60,14 +84,24 @@ impl<'a> Sampler<'a> {
                 position.1 += (f64::from(following.y) - position.1) * u;
             }
         }
-        Some(Sample { position, shape: previous.shape, hidden: previous.buttons & HIDDEN != 0 })
+        Some(Sample {
+            position,
+            shape: previous.shape,
+            hidden: previous.buttons & HIDDEN != 0,
+            pressed: previous.buttons & BUTTON_LEFT != 0,
+        })
     }
 
     /// 最近一次按下（不晚于 `t_ms`）距今的毫秒数与位置。
     pub fn last_press(&self, t_ms: f64) -> Option<(f64, (f64, f64))> {
-        let index = self.presses.partition_point(|(t, _)| *t <= t_ms);
-        let (t, at) = *self.presses.get(index.checked_sub(1)?)?;
-        Some((t_ms - t, at))
+        self.last_click(t_ms).map(|(since, at, _)| (since, at))
+    }
+
+    /// 最近一次按下距今的毫秒数、位置与种类。
+    pub fn last_click(&self, t_ms: f64) -> Option<(f64, (f64, f64), Click)> {
+        let index = self.presses.partition_point(|(t, _, _)| *t <= t_ms);
+        let (t, at, click) = *self.presses.get(index.checked_sub(1)?)?;
+        Some((t_ms - t, at, click))
     }
 }
 
@@ -143,7 +177,7 @@ mod tests {
             width: 100,
             height: 100,
             shapes: Vec::new(),
-            keys: None,
+            input: None,
             breaks: vec![3],
             records: vec![
                 record(0, 0, 0, 0),
@@ -153,6 +187,39 @@ mod tests {
                 record(250, 90, 90, 0),
             ],
         }
+    }
+
+    #[test]
+    fn clicks_are_told_apart_and_left_hold_is_reported() {
+        let record = |t_ms, x, y, buttons| Record { t_ms, x, y, buttons, shape: 0 };
+        let track = Track {
+            width: 100,
+            height: 100,
+            shapes: Vec::new(),
+            input: None,
+            breaks: Vec::new(),
+            records: vec![
+                record(0, 10, 10, BUTTON_LEFT),
+                record(100, 10, 10, 0),
+                // 0.3 秒内同一处再按：双击。
+                record(300, 12, 11, BUTTON_LEFT),
+                record(400, 12, 11, 0),
+                // 紧接着第三次按下重新算单击。
+                record(600, 12, 11, BUTTON_LEFT),
+                record(700, 12, 11, 0),
+                record(900, 50, 50, BUTTON_RIGHT),
+                record(1000, 50, 50, 0),
+            ],
+        };
+        let sampler = Sampler::new(&track);
+        let kind = |t| sampler.last_click(t).map(|(_, _, click)| click);
+        assert_eq!(kind(50.0), Some(Click::Left));
+        assert_eq!(kind(350.0), Some(Click::Double));
+        assert_eq!(kind(650.0), Some(Click::Left));
+        assert_eq!(kind(950.0), Some(Click::Right));
+        assert!(sampler.at(50.0).unwrap().pressed, "按住左键");
+        assert!(!sampler.at(150.0).unwrap().pressed);
+        assert!(!sampler.at(950.0).unwrap().pressed, "右键不算拖动");
     }
 
     #[test]

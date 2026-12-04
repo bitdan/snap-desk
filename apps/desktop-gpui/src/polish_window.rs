@@ -1,8 +1,9 @@
 //! 美化窗口：美化录制完成后打开，左侧预览任意时刻的成品画面，右侧调整缩放、背景、外框与光标效果，
 //! 确认后导出（参数随视频保存为 `原名.polish.json`，再次打开时恢复）。
 //!
-//! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；“光标”页还有按键提示
-//! （录制时开启了按键提示才有：快捷键记在视频旁的 `.keys` 文件，画在成品角落）；下方固定导出区，
+//! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；“光标”页还有键鼠特效
+//! （点击光圈、移动尾迹、拖动轨迹、滚轮与按键提示，及尺寸、时长、颜色；滚轮与快捷键记在视频旁的 `.input`
+//! 文件，按键提示画在成品角落）。第一次打开时特效沿用录屏设置里的选择；下方固定导出区，
 //! 在导出按钮旁选择 MP4 或 GIF（美化录制一律录 MP4，录制前不再区分格式）。
 //!
 //! 预览与导出共用 core 的绘制（`snap_core::recording::polish::preview`），所见即所得。预览在后台生成，
@@ -48,6 +49,8 @@ const PANEL: f32 = 268.0;
 const SCALES: [f64; 5] = [1.25, 1.5, 1.8, 2.2, 3.0];
 /// 时间轴上缩放块两端可拖动改起止的宽度。
 const EDGE_GRAB: f32 = 6.0;
+/// 键鼠特效可选的颜色（与录屏设置的色板一致，含各自的默认色）。
+const FX_COLORS: [[u8; 3]; 8] = [[64, 160, 255], [255, 112, 80], [190, 100, 255], [34, 197, 94], [250, 204, 21], [236, 72, 153], [255, 255, 255], [24, 24, 27]];
 /// 背景可选的纯色：浅灰与深色。
 const SOLIDS: [[u8; 3]; 2] = [[0xf3, 0xf4, 0xf6], [0x11, 0x18, 0x27]];
 
@@ -85,7 +88,18 @@ pub fn open(cx: &mut App, video: PathBuf) {
         ..Default::default()
     };
     let params = Params::load(&video);
-    let keys = polish::recorded_keys(&video);
+    // 第一次打开（还没有保存的美化参数）：键鼠特效沿用录屏设置里的选择。
+    let mut params = params;
+    if !Params::path(&video).exists() {
+        let fx = crate::recording::preferences().effects;
+        params.trail = fx.movement;
+        params.drag_path = fx.drag;
+        params.wheel_hint = fx.wheel;
+        params.click_colors = [fx.left_color, fx.right_color, fx.double_color];
+        params.effect_size = fx.size;
+        params.effect_duration_ms = fx.duration_ms;
+    }
+    let input = polish::recorded_input(&video).map(|input| (input.position, !input.keys.is_empty()));
     match cx.open_window(options, |_, cx| {
         cx.new(|cx| {
             let mut view = PolishWindow {
@@ -108,7 +122,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 focus_edit: false,
                 focus_drag: false,
                 tab: Tab::Zoom,
-                keys,
+                input,
             };
             view.refresh(true, cx);
             view
@@ -150,8 +164,8 @@ struct PolishWindow {
     focus_drag: bool,
     /// 右侧图标栏选中的设置类别。
     tab: Tab,
-    /// 录制时记下了按键提示：录制时的默认位置；没有时不显示按键提示选项。
-    keys: Option<KeyPosition>,
+    /// 录制时记下的输入文件：按键提示的默认位置、有没有按键；没有文件时不显示按键与滚轮提示选项。
+    input: Option<(KeyPosition, bool)>,
 }
 
 /// 右侧设置的类别：图标栏每次只展开一类。
@@ -1062,11 +1076,70 @@ impl Render for PolishWindow {
         let effects = row()
             .child(chip("smooth", self.t("平滑"), p.smooth).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.smooth = !p.smooth))))
             .child(chip("bounce", self.t("点击回弹"), p.bounce).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.bounce = !p.bounce))))
-            .child(chip("sway", self.t("随速度倾斜"), p.sway).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.sway = !p.sway))))
-            .child(chip("ripple", self.t("点击波纹"), p.ripple).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.ripple = !p.ripple))));
+            .child(chip("sway", self.t("随速度倾斜"), p.sway).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.sway = !p.sway))));
+
+        // 键鼠特效：点击光圈、移动尾迹、拖动轨迹、滚轮提示（录像带输入文件时），随镜头一起缩放。
+        let mut mouse = row()
+            .child(chip("ripple", self.t("点击光圈"), p.ripple).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.ripple = !p.ripple))))
+            .child(chip("trail", self.t("鼠标移动尾迹"), p.trail).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.trail = !p.trail))))
+            .child(chip("drag-path", self.t("按住拖动轨迹"), p.drag_path).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.drag_path = !p.drag_path))));
+        if self.input.is_some() {
+            mouse = mouse.child(
+                chip("wheel-hint", self.t("滚轮方向提示"), p.wheel_hint).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.wheel_hint = !p.wheel_hint))),
+            );
+        }
+        let keys_shown = self.input.is_some_and(|(_, keys)| keys) && p.keys;
+        let any_effect = p.ripple || p.trail || p.drag_path || (p.wheel_hint && self.input.is_some()) || keys_shown;
+        let mut style = div().flex().flex_col().gap(px(6.0));
+        if any_effect {
+            let mut sizes = row();
+            for (index, size) in [16u32, 24, 32, 48, 64].into_iter().enumerate() {
+                sizes = sizes.child(
+                    chip(("fx-size", index), format!("{size} px"), p.effect_size == size)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.effect_size = size))),
+                );
+            }
+            let mut durations = row();
+            for (index, duration) in [400u32, 800, 1200, 2000].into_iter().enumerate() {
+                durations = durations.child(
+                    chip(("fx-duration", index), format!("{duration} ms"), p.effect_duration_ms == duration)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.effect_duration_ms = duration))),
+                );
+            }
+            style = style
+                .child(div().text_xs().text_color(rgb(c.muted)).child(self.t("效果尺寸")))
+                .child(sizes)
+                .child(div().text_xs().text_color(rgb(c.muted)).child(self.t("持续时间")))
+                .child(durations);
+            // 颜色：用到哪种才显示哪一行。
+            let wheel = p.wheel_hint && self.input.is_some();
+            let rows: [(&str, bool); 3] = [("左键 / 移动 / 滚轮", p.ripple || p.trail || wheel), ("右键 / 拖动", p.ripple || p.drag_path), ("双击", p.ripple)];
+            for (field, (label, shown)) in rows.into_iter().enumerate() {
+                if !shown {
+                    continue;
+                }
+                let current = p.click_colors[field];
+                let mut swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
+                for (index, color) in FX_COLORS.into_iter().enumerate() {
+                    let value = (u32::from(color[0]) << 16) | (u32::from(color[1]) << 8) | u32::from(color[2]);
+                    swatches = swatches.child(
+                        div()
+                            .id(("fx-color", field * 16 + index))
+                            .size(px(18.0))
+                            .rounded_full()
+                            .bg(rgb(value))
+                            .border_2()
+                            .border_color(rgb(if color == current { c.active_fg } else { c.border }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.click_colors[field] = color))),
+                    );
+                }
+                style = style.child(div().text_xs().text_color(rgb(c.muted)).child(self.t(label))).child(swatches);
+            }
+        }
 
         // 按键提示：录制时记下的快捷键，画在成品角落。
-        let key_hints = self.keys.map(|recorded| {
+        let key_hints = self.input.filter(|(_, keys)| *keys).map(|(recorded, _)| {
             let mut options = row().child(chip("keys-on", self.t("显示"), p.keys).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.keys = !p.keys))));
             if p.keys {
                 let current = p.key_position.unwrap_or(recorded);
@@ -1149,8 +1222,11 @@ impl Render for PolishWindow {
                 .child(cursor_size)
                 .child(section(self.t("光标效果")))
                 .child(effects)
+                .child(section(self.t("键鼠特效")))
+                .child(mouse)
                 .children(key_hints.is_some().then(|| section(self.t("按键提示"))))
-                .children(key_hints),
+                .children(key_hints)
+                .child(div().mt(px(10.0)).child(style)),
         };
         let panel = div().w(px(PANEL)).h_full().flex().flex_col().gap(px(10.0)).child(content).child(actions);
 

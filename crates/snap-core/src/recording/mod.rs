@@ -11,7 +11,7 @@ pub mod compositor;
 pub mod config;
 pub mod cursor_sampler;
 pub mod cursor_track;
-pub mod key_track;
+pub mod input_track;
 pub mod decoder;
 pub mod encoder;
 pub mod exit;

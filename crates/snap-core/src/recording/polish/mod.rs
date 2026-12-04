@@ -15,7 +15,7 @@ use super::{
     compositor,
     config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
     cursor_track::{sidecar_path, Track},
-    key_track::{self, KeyTrack},
+    input_track::{self, InputTrack},
     decoder::{Decoder, Packet},
     encoder,
     frame::BgraImage,
@@ -86,6 +86,9 @@ pub enum Background {
     Solid([u8; 3]),
 }
 
+/// 点击光圈等键鼠特效的默认颜色（与录屏设置的默认值一致）：左键、右键、双击。
+pub const DEFAULT_CLICK_COLORS: [[u8; 3]; 3] = [[0x40, 0xa0, 0xff], [0xff, 0x70, 0x50], [0xbe, 0x64, 0xff]];
+
 /// 美化参数；由美化窗口调整，随视频保存为 `原名.polish.json`（见 [`Params::load`]）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -110,7 +113,19 @@ pub struct Params {
     pub smooth: bool,
     pub bounce: bool,
     pub sway: bool,
+    /// 点击光圈：按左键、右键、双击分色（[`Params::click_colors`]）。
     pub ripple: bool,
+    /// 点击光圈与移动尾迹、拖动轨迹、滚轮提示的颜色：左键 / 移动 / 滚轮、右键 / 拖动、双击（RGB）。
+    pub click_colors: [[u8; 3]; 3],
+    /// 鼠标移动尾迹。
+    pub trail: bool,
+    /// 按住左键拖动的轨迹。
+    pub drag_path: bool,
+    /// 滚轮方向提示（录像带输入文件时）。
+    pub wheel_hint: bool,
+    /// 键鼠特效的尺寸（录制画面像素，随镜头缩放）与停留时长（毫秒）。
+    pub effect_size: u32,
+    pub effect_duration_ms: u32,
     /// 镜头推拉平移时加运动模糊。
     pub motion_blur: bool,
     /// 画出录制时记下的快捷键提示（录像带按键文件时）。
@@ -148,6 +163,12 @@ impl Default for Params {
             bounce: true,
             sway: true,
             ripple: true,
+            click_colors: DEFAULT_CLICK_COLORS,
+            trail: false,
+            drag_path: false,
+            wheel_hint: false,
+            effect_size: 24,
+            effect_duration_ms: 400,
             motion_blur: true,
             keys: true,
             key_position: None,
@@ -191,6 +212,8 @@ impl Params {
             radius: finite(self.radius, 0.0, 0.1, defaults.radius),
             cursor_scale: finite(self.cursor_scale, 0.5, 4.0, defaults.cursor_scale),
             gif_fps: self.gif_fps.clamp(5, 30),
+            effect_size: self.effect_size.clamp(8, 96),
+            effect_duration_ms: self.effect_duration_ms.clamp(100, 5000),
             trim_start_ms: finite(self.trim_start_ms, 0.0, f64::MAX, 0.0),
             trim_end_ms: self.trim_end_ms.filter(|v| v.is_finite() && *v > 0.0),
             ..self
@@ -287,6 +310,9 @@ impl Fade {
         self.level
     }
 }
+
+/// 移动尾迹的取样间隔（毫秒）。
+const TRAIL_STEP_MS: f64 = 8.0;
 
 /// 运动模糊：视野边缘在一帧内移动超过这么多输出像素才模糊；每 2 像素一个采样，最多 8 个。
 const BLUR_THRESHOLD: f64 = 2.0;
@@ -404,14 +430,61 @@ impl<'a> Renderer<'a> {
             let at = composer.layout.to_output(&view, source, center);
             composer.draw_spotlight(&mut frame, at, radius * composer.layout.inner.2 / source.0, strength);
         }
-        if params.ripple {
-            if let Some((since, at)) = self.sampler.last_press(t_ms) {
-                let center = composer.layout.to_output(&view, source, at);
-                composer.draw_ripple(&mut frame, center, since / cursor::RIPPLE_MS, 22.0 * zoom);
-            }
-        }
         // 光标移出录制画面（去点控制条、其他屏幕）时不画，不压在外框背景上。
         let inside = |s: &cursor::Sample| (0.0..source.0).contains(&s.position.0) && (0.0..source.1).contains(&s.position.1);
+        // 键鼠特效画在录制画面坐标上，随镜头一起缩放平移；尺寸单位为录制画面像素。
+        let span = f64::from(params.effect_duration_ms.max(1));
+        let size = f64::from(params.effect_size);
+        let [left_color, right_color, double_color] = params.click_colors;
+        let output = |point: (f64, f64)| composer.layout.to_output(&view, source, point);
+        if params.trail || params.drag_path {
+            // 最近一段停留时长内的光标路径，越旧越淡；按住左键的部分画成拖动轨迹。
+            let steps = (span / TRAIL_STEP_MS).ceil().max(1.0) as usize;
+            let mut previous: Option<((f64, f64), bool)> = None;
+            for i in 0..=steps {
+                let at = t_ms - span + span * i as f64 / steps as f64;
+                let sample = (at >= 0.0).then(|| self.sampler.at(at)).flatten().filter(|s| !s.hidden && inside(s));
+                let point = sample.map(|s| (if i == steps { smoothed } else { s.position }, s.pressed));
+                if let (Some((from, held)), Some((to, pressed))) = (previous, point) {
+                    let dragging = held && pressed;
+                    if if dragging { params.drag_path } else { params.trail } {
+                        let alpha = 0.85 * (at - (t_ms - span)) / span;
+                        let (width, color) = if dragging { ((size / 6.0).max(3.0), right_color) } else { ((size / 12.0).max(1.5), left_color) };
+                        composer.draw_segment(&mut frame, output(from), output(to), width * zoom, color, alpha);
+                    }
+                }
+                previous = point;
+            }
+        }
+        if let Some(input) = self.track.input.as_ref().filter(|_| params.wheel_hint) {
+            // 滚轮：滚动处的箭头，向上滚指向上方。
+            for wheel in input.wheels.iter().filter(|w| (0.0..span).contains(&(t_ms - f64::from(w.t_ms)))) {
+                let alpha = 0.85 * (1.0 - (t_ms - f64::from(wheel.t_ms)) / span);
+                let (x, y) = output((f64::from(wheel.x), f64::from(wheel.y)));
+                let step = size / 2.0 * zoom;
+                let direction = if wheel.delta > 0 { -1.0 } else { 1.0 };
+                let tip = (x, y + direction * step);
+                let width = (size / 10.0).max(2.0) * zoom;
+                composer.draw_segment(&mut frame, (x, y - direction * step), tip, width, left_color, alpha);
+                composer.draw_segment(&mut frame, tip, (x - step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
+                composer.draw_segment(&mut frame, tip, (x + step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
+            }
+        }
+        if params.ripple {
+            if let Some((since, at, click)) = self.sampler.last_click(t_ms) {
+                let center = output(at);
+                let progress = since / span;
+                let color = match click {
+                    cursor::Click::Left => left_color,
+                    cursor::Click::Right => right_color,
+                    cursor::Click::Double => double_color,
+                };
+                composer.draw_ripple(&mut frame, center, progress, size * zoom, color);
+                if click == cursor::Click::Double {
+                    composer.draw_ripple(&mut frame, center, progress, size * 0.65 * zoom, color);
+                }
+            }
+        }
         if let Some(state) = state.filter(|s| !s.hidden && inside(s)) {
             if let Some(shape) = self.track.shapes.get(usize::from(state.shape)) {
                 let press = self.sampler.last_press(t_ms).map(|(since, _)| since);
@@ -421,12 +494,12 @@ impl<'a> Renderer<'a> {
             }
         }
         // 按键提示画在整幅成品的角落，不随镜头缩放；尺寸按成品与录制画面的宽度比例换算。
-        if let Some(keys) = self.track.keys.as_ref().filter(|_| params.keys) {
-            let mut style = keys.effects(params.key_position);
-            style.size = ((f64::from(style.size) * f64::from(width) / source.0).round() as u32).max(1);
+        if let Some(input) = self.track.input.as_ref().filter(|_| params.keys) {
+            let scaled = ((size * f64::from(width) / source.0).round() as u32).max(1);
+            let style = InputTrack::key_style(scaled, params.effect_duration_ms, params.key_position.unwrap_or(input.position));
             let pts = (t_ms * 10_000.0) as i64;
             let window = i64::from(style.duration_ms) * 10_000;
-            let visible = keys
+            let visible = input
                 .keys
                 .iter()
                 .map(|k| (i64::from(k.t_ms) * 10_000, k.label.as_str()))
@@ -601,13 +674,13 @@ fn render_at(track: &Track, decoder: &mut Decoder, params: &Params, t_ms: f64, m
 /// 读取光标轨道，并载入同名的按键文件（没有或损坏时不画按键提示）。
 fn read_track(video: &Path) -> Result<Track, String> {
     let mut track = Track::read(&sidecar_path(video)).map_err(|_| "这段录像没有光标轨道，请开启“美化录制”后重新录制。".to_string())?;
-    track.keys = KeyTrack::read(&key_track::sidecar_path(video)).ok();
+    track.input = InputTrack::read(&input_track::sidecar_path(video)).ok();
     Ok(track)
 }
 
-/// 这段录像记下的按键提示的默认位置；没有记录按键时为 None（美化窗口据此显示按键提示选项）。
-pub fn recorded_keys(video: &Path) -> Option<KeyPosition> {
-    KeyTrack::read(&key_track::sidecar_path(video)).ok().filter(|keys| !keys.keys.is_empty()).map(|keys| keys.position)
+/// 这段录像记下的按键与滚轮；没有输入文件时为 None（美化窗口据此显示按键与滚轮提示选项）。
+pub fn recorded_input(video: &Path) -> Option<InputTrack> {
+    InputTrack::read(&input_track::sidecar_path(video)).ok()
 }
 
 /// 失败或取消时删除未完成的输出。
@@ -1183,14 +1256,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn recorded_keys_draw_in_the_output_corner_and_can_be_hidden() {
-        use crate::recording::config::InputEffects;
         let dir = tempfile::tempdir().unwrap();
         let video = sample_recording(dir.path(), (320, 240), 30, 1);
-        assert_eq!(recorded_keys(&video), None, "没有按键文件");
-        let effects = InputEffects { size: 24, duration_ms: 800, position: KeyPosition::BottomRight, ..InputEffects::default() };
-        KeyTrack::build(&[(1_000_000, "CTRL+S".into())], &effects, Some).write(&key_track::sidecar_path(&video)).unwrap();
-        assert_eq!(recorded_keys(&video), Some(KeyPosition::BottomRight));
-        let params = Params { zoom: false, padding: 0.0, ..Params::default() };
+        assert_eq!(recorded_input(&video), None, "没有输入文件");
+        let raw = input_track::Collected { keys: vec![(1_000_000, "CTRL+S".into())], wheels: vec![(1_000_000, (100, 120), 120)] };
+        InputTrack::build(&raw, KeyPosition::BottomRight, (320, 240), (0, 0), Some).write(&input_track::sidecar_path(&video)).unwrap();
+        assert_eq!(recorded_input(&video).map(|input| input.position), Some(KeyPosition::BottomRight));
+        let params = Params { zoom: false, padding: 0.0, effect_duration_ms: 800, ..Params::default() };
         let shown = preview(&video, &params, 500.0).unwrap();
         let hidden = preview(&video, &Params { keys: false, ..params.clone() }, 500.0).unwrap();
         let changed = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
@@ -1206,8 +1278,22 @@ mod tests {
         let moved = preview(&video, &Params { key_position: Some(KeyPosition::TopLeft), ..params.clone() }, 500.0).unwrap();
         assert_ne!(moved.data[..moved.data.len() / 4], hidden.data[..hidden.data.len() / 4]);
         let later = preview(&video, &params, 950.0).unwrap();
-        let after = preview(&video, &Params { keys: false, ..params }, 950.0).unwrap();
+        let after = preview(&video, &Params { keys: false, ..params.clone() }, 950.0).unwrap();
         assert_eq!(later.data, after.data);
+        // 滚轮提示画在滚动处（画面左半边中部），移动尾迹画在光标走过的路径上。
+        let plain = Params { keys: false, ripple: false, ..params };
+        let base = preview(&video, &plain, 500.0).unwrap();
+        let differs = |image: &BgraImage, x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            y.clone().flat_map(|py| x.clone().map(move |px| (px, py))).any(|(px, py)| {
+                let i = ((py * image.width + px) * 4) as usize;
+                image.data[i..i + 3] != base.data[i..i + 3]
+            })
+        };
+        let wheel = preview(&video, &Params { wheel_hint: true, ..plain.clone() }, 500.0).unwrap();
+        assert!(differs(&wheel, 80..120, 95..145), "滚轮箭头");
+        assert!(!differs(&wheel, 200..320, 0..90), "别处不受影响");
+        let trail = preview(&video, &Params { trail: true, ..plain }, 500.0).unwrap();
+        assert!(differs(&trail, 0..w, 0..h), "移动尾迹");
     }
 
     #[test]

@@ -13,7 +13,6 @@ pub const GRADIENTS: [([u8; 3], [u8; 3]); 4] = [
     ([0x22, 0xc5, 0x5e], [0x14, 0xb8, 0xa6]),
 ];
 const SHADOW_ALPHA: f64 = 0.45;
-const RIPPLE_COLOR: [u8; 3] = [0x3b, 0x82, 0xf6];
 /// 聚光外圈的最大压暗比例。
 const SPOTLIGHT_DIM: f64 = 0.55;
 
@@ -283,7 +282,7 @@ impl Composer {
     }
 
     /// 点击波纹：从按下位置扩散的圆环，`progress` 0–1，`size` 为最大半径（输出像素）。
-    pub fn draw_ripple(&self, out: &mut BgraImage, center: (f64, f64), progress: f64, size: f64) {
+    pub fn draw_ripple(&self, out: &mut BgraImage, center: (f64, f64), progress: f64, size: f64, color: [u8; 3]) {
         if !(0.0..1.0).contains(&progress) {
             return;
         }
@@ -301,13 +300,43 @@ impl Composer {
                 if cover <= 0.0 {
                     continue;
                 }
-                let index = (y as usize * out.width as usize + x as usize) * 4;
-                let pixel = &mut out.data[index..index + 4];
-                for (c, value) in [(0, RIPPLE_COLOR[2]), (1, RIPPLE_COLOR[1]), (2, RIPPLE_COLOR[0])] {
-                    pixel[c] = (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8;
+                blend_rgb(out, x, y, color, cover);
+            }
+        }
+    }
+
+    /// 抗锯齿线段（移动尾迹、拖动轨迹、滚轮箭头）：只画在录制画面范围内。
+    pub fn draw_segment(&self, out: &mut BgraImage, from: (f64, f64), to: (f64, f64), width: f64, color: [u8; 3], alpha: f64) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let half = (width / 2.0).max(0.5);
+        let reach = half + 1.0;
+        let (cx0, cy0, cx1, cy1) = self.clip(out);
+        let (x0, x1) = ((from.0.min(to.0) - reach).floor().max(cx0) as i64, (from.0.max(to.0) + reach).ceil().min(cx1) as i64);
+        let (y0, y1) = ((from.1.min(to.1) - reach).floor().max(cy0) as i64, (from.1.max(to.1) + reach).ceil().min(cy1) as i64);
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length2 = dx * dx + dy * dy;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let u = if length2 > 0.0 { (((px - from.0) * dx + (py - from.1) * dy) / length2).clamp(0.0, 1.0) } else { 0.0 };
+                let d = ((px - from.0 - u * dx).powi(2) + (py - from.1 - u * dy).powi(2)).sqrt();
+                let cover = (half + 0.5 - d).clamp(0.0, 1.0) * alpha;
+                if cover > 0.0 {
+                    blend_rgb(out, x, y, color, cover);
                 }
             }
         }
+    }
+}
+
+/// 按覆盖率把 RGB 颜色混进 BGRA 像素。
+fn blend_rgb(out: &mut BgraImage, x: i64, y: i64, color: [u8; 3], cover: f64) {
+    let index = (y as usize * out.width as usize + x as usize) * 4;
+    let pixel = &mut out.data[index..index + 4];
+    for (c, value) in [(0, color[2]), (1, color[1]), (2, color[0])] {
+        pixel[c] = (f64::from(value) * cover + f64::from(pixel[c]) * (1.0 - cover)).round() as u8;
     }
 }
 
@@ -491,7 +520,7 @@ mod tests {
         assert_eq!(at(11, 11), [0, 0, 255], "热点右下方是光标（红，BGRA）；(10,10) 为抗锯齿边缘");
         assert_eq!(at(9, 9), [0, 0, 0], "热点左上方不画");
         let mut ripple = BgraImage::new(50, 50);
-        composer.draw_ripple(&mut ripple, (25.0, 25.0), 1.0, 10.0);
+        composer.draw_ripple(&mut ripple, (25.0, 25.0), 1.0, 10.0, [0x3b, 0x82, 0xf6]);
         assert!(ripple.data.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]), "结束时不画");
     }
 }
