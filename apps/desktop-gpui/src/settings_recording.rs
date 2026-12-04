@@ -59,22 +59,18 @@ impl SettingsView {
                 ),
             ));
         }
-        let behavior = vec![
-            row(
-                t("倒计时"),
-                None,
-                self.rec_segmented("rec-countdown", p.countdown, vec![(0, t("无延时")), (3, t("{0} 秒").replace("{0}", "3")), (5, t("{0} 秒").replace("{0}", "5"))], cx, |p, v| p.countdown = v),
-            ),
-            row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)),
-        ];
-        let mut behavior = behavior;
-        // 美化录制：只在支持的平台显示；说明它会接管光标与点击效果。
+        let mut behavior = vec![row(
+            t("倒计时"),
+            None,
+            self.rec_segmented("rec-countdown", p.countdown, vec![(0, t("无延时")), (3, t("{0} 秒").replace("{0}", "3")), (5, t("{0} 秒").replace("{0}", "5"))], cx, |p, v| p.countdown = v),
+        )];
+        // 美化录制时光标由美化窗口重画（可在那里隐藏），这里不再显示“录制光标”。
+        if !polish_on {
+            behavior.push(row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)));
+        }
+        // 美化录制：只在支持的平台显示。
         if snap_core::recording::cursor_sampler::supported() {
-            behavior.push(row(
-                t("美化录制"),
-                Some(t("画面不带光标，另存光标轨道，录完在美化窗口里调整并选择 MP4 或 GIF 导出（不含窗口录制）")),
-                self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v),
-            ));
+            behavior.push(row(t("美化录制"), None, self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v)));
         }
         // 键鼠特效。
         let fx = &p.effects;
@@ -167,17 +163,6 @@ impl SettingsView {
                 swatches.child(div().min_w(px(56.0)).text_xs().text_color(rgb(col::muted())).child(hex)),
             ));
         }
-        // 美化录制：键鼠特效不画进画面，改在美化窗口里调整；这里只决定录制时要不要记下快捷键。
-        if polish_on {
-            effects = vec![
-                row(
-                    t("按键提示"),
-                    Some(t("美化录制时只记下快捷键，样式在美化窗口里调整；不记录普通文字输入")),
-                    self.rec_toggle("fx-keyboard", fx.keyboard, cx, |p, v| p.effects.keyboard = v),
-                ),
-                row(t("点击光圈、尾迹与滚轮提示"), Some(t("美化录制时在美化窗口的“光标”页里调整，录完也能随时改")), div()),
-            ];
-        }
         let reset = div()
             .id("fx-reset")
             .text_xs()
@@ -220,7 +205,7 @@ impl SettingsView {
                 actions
             }
         };
-        vec![
+        let mut page = vec![
             hero(
                 icons::VIDEO,
                 t("录屏"),
@@ -233,8 +218,13 @@ impl SettingsView {
             card(video).into_any_element(),
             heading(t("录制行为")).into_any_element(),
             card(behavior).into_any_element(),
-            heading(t("键鼠特效")).child(reset).into_any_element(),
-            card(effects).into_any_element(),
+        ];
+        // 美化录制：键鼠特效不画进画面，全部在美化窗口里调整（快捷键与滚轮总会记下，在那里决定显示与否）。
+        if !polish_on {
+            page.push(heading(t("键鼠特效")).child(reset).into_any_element());
+            page.push(card(effects).into_any_element());
+        }
+        page.extend([
             heading(t("文件")).into_any_element(),
             card(vec![
                 row(t("文件名前缀"), None, self.text_input(&self.recording_prefix, 180.0)),
@@ -250,6 +240,7 @@ impl SettingsView {
                 ),
             ])
             .into_any_element(),
-        ]
+        ]);
+        page
     }
 }

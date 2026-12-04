@@ -141,7 +141,7 @@ pub struct RecorderConfig {
     /// 供渲染导出重画光标与自动缩放（见 `cursor_track`）。旧配置默认关闭。
     #[serde(default)]
     pub polish: bool,
-    /// 美化录制时记录快捷键提示（录屏设置开启“按键提示”时），与滚轮一起写进视频旁的 `.input` 文件，
+    /// 美化录制时记录快捷键提示（只有快捷键，不含普通文字输入），与滚轮一起写进视频旁的 `.input` 文件，
     /// 由美化导出绘制（见 `input_track`）。
     #[serde(default)]
     pub polish_keys: bool,

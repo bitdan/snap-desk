@@ -232,8 +232,9 @@ impl Preferences {
             && format == OutputFormat::Mp4
             && !matches!(config.source, super::config::CaptureSource::SelectedWindow)
             && super::cursor_sampler::supported();
-        // 按键提示不画进画面（镜头推近会把角落裁掉），改为记录下来由美化导出绘制。
-        config.polish_keys = config.polish && self.effects.keyboard && !super::wayland_session();
+        // 按键提示不画进画面（镜头推近会把角落裁掉）：美化录制总是记下快捷键（只有快捷键，不含普通文字输入），
+        // 是否显示在美化窗口里决定。
+        config.polish_keys = config.polish && !super::wayland_session();
         if config.polish {
             config.capture_cursor = false;
             config.input_effects = InputEffects { keyboard: false, clicks: false, movement: false, drag: false, wheel: false, ..self.effects };
