@@ -2663,7 +2663,11 @@ impl Render for Pin {
                     .bg(rgba(background))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(annotate::text_input_font(
-                        Textarea::new(state).appearance(false).text_size(px(font)).text_color(rgb(color)),
+                        Textarea::new(state)
+                            .appearance(false)
+                            .text_size(px(font))
+                            .line_height(annotate::text_input_line_height(font))
+                            .text_color(rgb(color)),
                         &text.shape,
                     )),
             );

@@ -831,6 +831,7 @@ impl Render for Annotator {
                         Textarea::new(state)
                             .appearance(false)
                             .text_size(px(font))
+                            .line_height(annotate::text_input_line_height(font))
                             .text_color(rgb(color)),
                         &text.shape,
                     )),

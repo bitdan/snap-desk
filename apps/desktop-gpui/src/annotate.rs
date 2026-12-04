@@ -402,7 +402,8 @@ impl Default for Style {
             width: 3.0,
             opacity: 1.0,
             magnification: 2.0,
-            font_size: 24.0,
+            // 默认 20：多数截图里的正文字号相近，24 显得偏大。
+            font_size: 20.0,
             font_family: "sans".into(),
             line_style: LineStyle::Solid,
             arrow_heads: ArrowHeads::End,
@@ -490,6 +491,12 @@ pub fn text_input_width(value: &str, font: f32, available: f32) -> f32 {
     let wanted = widest * font * 1.15 + font * 2.0 + 6.0;
     let floor = (font * 3.0).max(40.0);
     wanted.max(floor).min(available.max(floor))
+}
+
+/// 文字输入框的行高（与 `font` 同一单位）：与成图排版同为 1.3 倍字号，输入时的换行与间距和最终效果一致。
+/// 输入组件默认固定 1.25 rem（20 px），大字号换行后会上下重叠，必须由宿主按字号覆盖。
+pub fn text_input_line_height(font: f32) -> Pixels {
+    px(font * 1.3)
 }
 
 /// 文字输入框跟随草稿的粗体、斜体，输入时就能看出效果；导出用合成字形，粗细与倾斜略有差别。
