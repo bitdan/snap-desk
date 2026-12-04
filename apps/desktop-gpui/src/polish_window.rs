@@ -98,6 +98,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
         params.click_colors = [fx.left_color, fx.right_color, fx.double_color];
         params.effect_size = fx.size;
         params.effect_duration_ms = fx.duration_ms;
+        params.keys = fx.keyboard;
     }
     let input = polish::recorded_input(&video).map(|input| (input.position, !input.keys.is_empty()));
     match cx.open_window(options, |_, cx| {
@@ -1066,7 +1067,7 @@ impl Render for PolishWindow {
         corners = corners.child(chip("shadow", self.t("阴影"), p.shadow).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.shadow = !p.shadow))));
 
         // 光标。
-        let mut cursor_size = row();
+        let mut cursor_size = row().child(chip("cursor-on", self.t("显示光标"), p.cursor).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.cursor = !p.cursor))));
         for (index, scale) in [1.0, 1.5, 2.0].into_iter().enumerate() {
             cursor_size = cursor_size.child(
                 chip(("cursor-scale", index), format!("{scale}×"), (p.cursor_scale - scale).abs() < 1e-9)
@@ -1218,7 +1219,7 @@ impl Render for PolishWindow {
                 .child(section(self.t("圆角")))
                 .child(corners),
             Tab::Cursor => content
-                .child(section(self.t("光标大小")).mt(px(0.0)))
+                .child(section(self.t("光标")).mt(px(0.0)))
                 .child(cursor_size)
                 .child(section(self.t("光标效果")))
                 .child(effects)

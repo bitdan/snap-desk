@@ -108,6 +108,8 @@ pub struct Params {
     /// 圆角占画布短边的比例（0–0.1）。
     pub radius: f64,
     pub shadow: bool,
+    /// 画出光标（关闭后成品里没有光标，点击光圈等效果照常）。
+    pub cursor: bool,
     /// 光标相对原始大小的倍率。
     pub cursor_scale: f64,
     pub smooth: bool,
@@ -158,6 +160,7 @@ impl Default for Params {
             padding: 0.06,
             radius: 0.015,
             shadow: true,
+            cursor: true,
             cursor_scale: 1.5,
             smooth: true,
             bounce: true,
@@ -485,7 +488,7 @@ impl<'a> Renderer<'a> {
                 }
             }
         }
-        if let Some(state) = state.filter(|s| !s.hidden && inside(s)) {
+        if let Some(state) = state.filter(|s| params.cursor && !s.hidden && inside(s)) {
             if let Some(shape) = self.track.shapes.get(usize::from(state.shape)) {
                 let press = self.sampler.last_press(t_ms).map(|(since, _)| since);
                 let bounce = if params.bounce { press.map_or(1.0, cursor::bounce) } else { 1.0 };
@@ -1292,8 +1295,11 @@ mod tests {
         let wheel = preview(&video, &Params { wheel_hint: true, ..plain.clone() }, 500.0).unwrap();
         assert!(differs(&wheel, 80..120, 95..145), "滚轮箭头");
         assert!(!differs(&wheel, 200..320, 0..90), "别处不受影响");
-        let trail = preview(&video, &Params { trail: true, ..plain }, 500.0).unwrap();
+        let trail = preview(&video, &Params { trail: true, ..plain.clone() }, 500.0).unwrap();
         assert!(differs(&trail, 0..w, 0..h), "移动尾迹");
+        // 隐藏光标：光标附近（500 ms 时平滑后的位置在 (60, 40) 附近）不再画光标。
+        let no_cursor = preview(&video, &Params { cursor: false, ..plain }, 500.0).unwrap();
+        assert!(differs(&no_cursor, 20..90, 10..70), "光标被隐藏");
     }
 
     #[test]
