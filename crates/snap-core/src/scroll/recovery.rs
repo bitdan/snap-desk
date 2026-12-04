@@ -16,15 +16,22 @@ pub struct Recovery {
     // 快速滚动时的中间帧桥接副本；只在下一张静止帧于副本上通过全部检查后整体提交。
     bridge: Option<Box<Bridge>>,
     bridged: u32,
+    promoted: u32,
 }
 
 /// 中间帧可能尚在重绘，不能直接写入可信画布。副本与可信画布共享图块 Arc，
 /// 只在新增区写时复制；可信画布版本变化后整份作废，避免基于旧状态提交。
+///
+/// 连续滚动时等不到静止帧。中间帧 N 在副本上通过定位、固定栏、遮挡、接缝和画布一致性检查后，
+/// 它与上一张中间帧的整段新增区重叠（向前滚动时上一帧的新增区完全落在 N 内），
+/// 因此 N 之前的副本状态（`confirmed`）里每一段新增区都已被后一帧逐点复核，可以提升为可信画布；
+/// 最新一帧的新增区仍要等下一帧或静止帧复核。
 #[derive(Clone)]
 struct Bridge {
     stitch: Stitch,
     base_revision: u64,
     linked: bool,
+    confirmed: Option<Stitch>,
 }
 
 impl Recovery {
@@ -40,17 +47,67 @@ impl Recovery {
                 stitch: stitch.clone(),
                 base_revision: revision,
                 linked: false,
+                confirmed: None,
             }));
         }
         let Some(bridge) = self.bridge.as_mut() else {
             return;
         };
-        match bridge.stitch.consider_recoverable(image) {
-            Ok((Match::Aligned(_), _)) => bridge.linked = true,
+        let image = image.into();
+        let before = bridge.linked.then(|| bridge.stitch.clone());
+        match bridge.stitch.consider_recoverable(image.clone()) {
+            Ok((Match::Aligned(_), _)) => {
+                bridge.linked = true;
+                if before.is_some() {
+                    bridge.confirmed = before;
+                }
+            }
+            Ok((Match::Uncertain, _)) => {
+                // 最新一帧可能是重绘中的画面（未栅格化的空白、半帧），它的新增区会让后续帧
+                // 都与副本冲突。退回已复核的状态重试：成功则丢弃那一帧未复核的新增区。
+                if let Some(mut retry) = bridge.confirmed.clone() {
+                    if let Ok((Match::Aligned(_), _)) = retry.consider_recoverable(image) {
+                        bridge.stitch = retry;
+                    }
+                }
+            }
             Ok(_) => {}
             // 容量或尺寸错误只放弃桥接，静止帧仍按原流程处理并报告错误。
             Err(_) => self.bridge = None,
         }
+    }
+
+    /// 把已被后一帧复核的副本状态提升为可信画布；返回可信画布是否前进。
+    /// 提升后副本以新的可信版本为基础继续接收中间帧，不必等待静止帧，预览也随之更新。
+    pub fn promote(&mut self, stitch: &mut Stitch) -> bool {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return false;
+        };
+        if bridge.base_revision != stitch.match_revision() {
+            return false;
+        }
+        let Some(confirmed) = bridge
+            .confirmed
+            .as_ref()
+            .filter(|c| c.match_revision() != stitch.match_revision())
+        else {
+            return false;
+        };
+        *stitch = confirmed.clone();
+        bridge.base_revision = stitch.match_revision();
+        // 可信端点经由逐帧复核的链条前进，等同一次可信匹配：解除恢复状态。
+        // 失败帧缓存基于旧端点，作废后由新端点重新判断。
+        self.failures = 0;
+        self.failed_revision = None;
+        self.rejection = "none";
+        self.recent = FrameCache::default();
+        self.promoted = self.promoted.saturating_add(1);
+        log::debug!(
+            "event=scroll.promoted module=scroll promoted={} height={}",
+            self.promoted,
+            stitch.height
+        );
+        true
     }
 
     pub fn consider(
@@ -633,5 +690,75 @@ mod resume_tests {
         assert_eq!(recovery.recoveries, 1);
         assert!(!stitch.has_holes());
         assert!(!recovery.is_recovering());
+    }
+
+    fn noise(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let mut v = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)).wrapping_mul(83492791);
+            v ^= v >> 13;
+            Rgba([v as u8, (v >> 8) as u8, (v >> 16) as u8, 255])
+        })
+    }
+
+    /// 连续滚动没有静止帧：运动帧被下一帧复核后即提升为可信画布，可信端点只落后一帧，
+    /// 已提交像素逐点等于真值。
+    #[test]
+    fn continuous_motion_promotes_frames_confirmed_by_their_successor() {
+        let doc = noise(200, 2000);
+        let crop = |y: u32| image::imageops::crop_imm(&doc, 0, y, 200, 240).to_image();
+        let mut stitch = Stitch::with_mode(crop(0), super::super::matcher::ScrollMode::Vertical).unwrap();
+        let mut recovery = Recovery::default();
+        assert!(!recovery.promote(&mut stitch));
+        let mut promotions = 0;
+        for step in 1..=20u32 {
+            recovery.observe_transit(&stitch, crop(step * 30));
+            if recovery.promote(&mut stitch) {
+                promotions += 1;
+                // 只有被后一帧复核过的帧进入可信画布。
+                assert_eq!(stitch.viewport().y, i64::from((step - 1) * 30));
+            }
+        }
+        assert_eq!(promotions, 19);
+        assert_eq!(stitch.height, 19 * 30 + 240);
+        let output = stitch.compose();
+        for (x, y, pixel) in output.enumerate_pixels() {
+            assert_eq!(pixel, doc.get_pixel(x, y));
+        }
+        // 停下后的静止帧照常接上（与副本的最新帧重叠）。
+        let result = recovery.consider(&mut stitch, crop(620)).unwrap();
+        assert!(matches!(result, Match::Aligned(_)));
+        assert_eq!(stitch.height, 620 + 240);
+    }
+
+    /// 重绘中的运动帧（新增区还是空白）不会被提升；下一帧退回已复核状态重试后继续跟随，
+    /// 成图里不出现那段空白。
+    #[test]
+    fn half_painted_motion_frame_is_never_promoted() {
+        let doc = noise(200, 2000);
+        let crop = |y: u32| image::imageops::crop_imm(&doc, 0, y, 200, 240).to_image();
+        let mut stitch = Stitch::with_mode(crop(0), super::super::matcher::ScrollMode::Vertical).unwrap();
+        let mut recovery = Recovery::default();
+        for step in 1..=3u32 {
+            recovery.observe_transit(&stitch, crop(step * 30));
+            recovery.promote(&mut stitch);
+        }
+        // 第 4 帧：底部 60 行尚未栅格化。
+        let mut blank = crop(120);
+        for y in 180..240 {
+            for x in 0..200 {
+                blank.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        recovery.observe_transit(&stitch, blank);
+        recovery.promote(&mut stitch);
+        for step in 5..=8u32 {
+            recovery.observe_transit(&stitch, crop(step * 30));
+            recovery.promote(&mut stitch);
+        }
+        assert!(stitch.height >= 7 * 30 + 240, "height={}", stitch.height);
+        let output = stitch.compose();
+        for (x, y, pixel) in output.enumerate_pixels() {
+            assert_eq!(pixel, doc.get_pixel(x, y), "像素 ({x},{y})");
+        }
     }
 }

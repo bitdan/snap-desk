@@ -31,7 +31,8 @@ use std::{
 #[path = "scroll_result.rs"]
 mod result;
 
-const POLL: Duration = Duration::from_millis(100);
+// 采集线程在连续滚动时约每 0.1 秒发布一次画布；50 ms 轮询让预览不再额外落后一拍。
+const POLL: Duration = Duration::from_millis(50);
 const ACCENT: u32 = 0x7c3aed;
 const BAR_WIDTH: f32 = 400.0;
 const BAR_HEIGHT: f32 = 44.0;

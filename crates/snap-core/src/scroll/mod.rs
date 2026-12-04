@@ -10,6 +10,7 @@ mod stability;
 mod stitcher;
 pub mod trim;
 
+pub use capture::Grabber;
 pub use matcher::Bounds;
 pub use session::{
     abort, cancel, current, finish, install, launch, new_session, stop, write_png,
