@@ -58,6 +58,8 @@ struct Recorder {
     annotator: Option<WindowHandle<crate::live_annotate::Annotator>>,
     /// 录屏中截图时红框、控制条与标注窗已临时隐藏，截图会话结束后恢复。
     hidden_for_capture: bool,
+    /// 倒计时期间选区中央的大数字提示窗。
+    countdown: Option<WindowHandle<CountdownBadge>>,
 }
 
 impl Global for Recorder {}
@@ -593,6 +595,70 @@ fn open_border(cx: &mut App, region: Bounds<Pixels>) -> Option<AnyWindowHandle> 
     }
 }
 
+/// 倒计时提示：选区中央一个大数字（参照 Recordly 的倒计时），鼠标穿透、不进入录像；倒计时结束即关闭。
+pub(crate) struct CountdownBadge {
+    remaining: u8,
+}
+
+impl Render for CountdownBadge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().items_center().justify_center().child(
+            div()
+                .size(px(COUNTDOWN_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(rgba(0x18181bcc))
+                .text_color(rgb(0xffffff))
+                .text_size(px(COUNTDOWN_SIZE * 0.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.remaining.to_string()),
+        )
+    }
+}
+
+/// 倒计时数字底圆的直径（逻辑像素）。
+const COUNTDOWN_SIZE: f32 = 120.0;
+
+/// `remaining` 为 Some 时显示（或更新）倒计时提示，为 None 时关闭。
+fn show_countdown(cx: &mut App, remaining: Option<u8>) {
+    let Some(recorder) = cx.try_global::<Recorder>() else { return };
+    let existing = recorder.countdown;
+    let Some(seconds) = remaining.filter(|&s| s > 0) else {
+        if let Some(handle) = existing {
+            cx.global_mut::<Recorder>().countdown = None;
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        return;
+    };
+    if let Some(handle) = existing {
+        let _ = handle.update(cx, |badge, _, cx| {
+            if badge.remaining != seconds {
+                badge.remaining = seconds;
+                cx.notify();
+            }
+        });
+        return;
+    }
+    // 居中在选区里；窗口录制没有固定选区，放在主屏中央。
+    let side = px(COUNTDOWN_SIZE + 20.0);
+    let bounds = match recorder.annotation.as_ref().filter(|t| t.follow.is_none()) {
+        Some(target) => Bounds::centered_at(target.region.center(), size(side, side)),
+        None => Bounds::centered(None, size(side, side), cx),
+    };
+    match cx.open_window(popup(bounds), |window, cx| {
+        if let Err(error) = crate::native::set_click_through(window, true) {
+            crate::logging::event("gpui.recording_countdown_click_through_failed").message(&error).warn();
+        }
+        protect(window);
+        cx.new(|_| CountdownBadge { remaining: seconds })
+    }) {
+        Ok(handle) => cx.global_mut::<Recorder>().countdown = Some(handle),
+        Err(error) => crate::logging::event("gpui.recording_countdown_failed").message(&error).warn(),
+    }
+}
+
 /// 控制条“标注”：打开实时标注窗口或切换编辑状态；控制条随后重新置顶，保持在标注窗口之上。
 pub fn toggle_annotations(cx: &mut App) {
     let Some(recorder) = cx.try_global::<Recorder>() else {
@@ -832,7 +898,9 @@ impl Controls {
             .flatten()
             .filter(|v| v.id == self.id);
         let terminal = view.as_ref().is_some_and(|v| !v.phase.active());
+        let counting = view.as_ref().filter(|v| v.phase == Phase::Countdown).map(|v| v.countdown_remaining);
         self.view = view;
+        cx.defer(move |cx| show_countdown(cx, counting));
         if terminal && !self.finished {
             self.finished = true;
             let phase = self.view.as_ref().map(|v| v.phase);
@@ -867,6 +935,7 @@ impl Controls {
         match self.state.control(Some(self.id), action, |_| Ok(())) {
             Ok(ControlOutcome::Closed) => {
                 cx.global_mut::<Recorder>().controls = None;
+                cx.defer(|cx| show_countdown(cx, None));
                 window.remove_window();
                 return;
             }
