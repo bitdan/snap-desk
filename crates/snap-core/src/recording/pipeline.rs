@@ -1,7 +1,7 @@
 //! 录屏流水线：帧采集、有界编码队列、音频提交和最终发布。
 use super::{
     audio, capture, compositor, config::RecorderConfig, cursor_sampler, cursor_track, encoder, err, frame, frame::QueuedFrame,
-    input, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
+    input, key_track, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
 };
 use std::{
     fs,
@@ -63,6 +63,8 @@ pub fn collect(
         });
     // 美化录制的光标采样结果；成品发布后才写成轨道文件。
     let mut cursor: Option<cursor_sampler::Collected> = None;
+    // 美化录制记下的快捷键提示（源时刻，文字）；成品发布后写成按键文件。
+    let mut keys: Vec<(i64, String)> = Vec::new();
     let result = match writer {
         Err(e) => {
             log_step_failure(id, "encoder_thread_start");
@@ -76,6 +78,9 @@ pub fn collect(
             let mut check_screen = Instant::now();
             let mut waiting_since = None;
             let mut listener: Option<input::Listener> = None;
+            // 美化录制只监听键盘；启动失败或读取出错只记日志，不影响录制本身。
+            let mut key_listener: Option<input::Listener> = None;
+            let mut key_listener_failed = false;
             // 采样线程自己按时钟取样；暂停与倒计时期间的样本在写轨道时按时间轴丢弃。
             let mut sampler = if config.polish {
                 match cursor_sampler::Sampler::start() {
@@ -394,6 +399,9 @@ pub fn collect(
                     } else {
                         waiting_since = None;
                     }
+                    if running && config.polish_keys && !key_listener_failed {
+                        collect_keys(id, &config, &mut key_listener, &mut key_listener_failed, &mut keys);
+                    }
                     // 帧事件唤醒采集；超时使静态桌面也能检查停止和设备状态。
                     if running {
                         // Raw Input 独立消息线程不会触发 WGC；特效模式按帧率限制最长等待，
@@ -438,6 +446,11 @@ pub fn collect(
             }
             // 无论停止、取消或异常，封装前都释放设备；队列保留冻结前的有效代次。
             drop(listener);
+            // 停止前最后按下的快捷键也要收下（暂停期间的由写文件时按时间轴丢弃）。
+            if key_listener.is_some() {
+                collect_keys(id, &config, &mut key_listener, &mut key_listener_failed, &mut keys);
+            }
+            drop(key_listener);
             cursor = sampler.take().map(cursor_sampler::Sampler::finish);
             compositor.clear();
             clear_base(&mut base, &pool);
@@ -504,12 +517,66 @@ pub fn collect(
             s.view.revision += 1;
         }
     }
+    if let Some((path, clock)) = &published {
+        if config.polish_keys {
+            write_key_track(id, &config, &keys, path, clock);
+        }
+    }
     if let (Some(collected), Some((path, clock))) = (cursor, published) {
         write_cursor_track(id, &config, origin, collected, &path, &clock);
     }
     host.changed();
     // 成功后直接保留已经发布的成品；外壳收起录制交互窗口并发布结果消息。
     host.finished(id, &message);
+}
+
+/// 取走键盘监听里的快捷键提示；第一次调用时启动只监听键盘的监听器。
+fn collect_keys(
+    id: u64,
+    config: &RecorderConfig,
+    listener: &mut Option<input::Listener>,
+    failed: &mut bool,
+    keys: &mut Vec<(i64, String)>,
+) {
+    if listener.is_none() {
+        let only_keys = super::config::InputEffects {
+            keyboard: true,
+            clicks: false,
+            movement: false,
+            drag: false,
+            wheel: false,
+            ..config.input_effects
+        };
+        match input::Listener::start(only_keys) {
+            Ok(started) => *listener = Some(started),
+            Err(_) => {
+                log::warn!("event=recording.key_listener_failed module=recording op=rec-{id}");
+                *failed = true;
+                return;
+            }
+        }
+    }
+    let Some(active) = listener.as_ref() else { return };
+    match active.drain() {
+        Ok(events) => keys.extend(events.into_iter().filter_map(|event| match event.kind {
+            input::InputKind::Key(label) => Some((event.source_time, label)),
+            _ => None,
+        })),
+        Err(_) => {
+            log::warn!("event=recording.key_listener_failed module=recording op=rec-{id}");
+            *listener = None;
+            *failed = true;
+        }
+    }
+}
+
+/// 把快捷键提示写成视频旁的按键文件。失败只记日志：美化窗口没有按键文件时不显示按键提示。
+fn write_key_track(id: u64, config: &RecorderConfig, keys: &[(i64, String)], video: &str, clock: &timeline::Timeline) {
+    let track = key_track::KeyTrack::build(keys, &config.input_effects, |source| clock.project_audio(source));
+    match track.write(&key_track::sidecar_path(std::path::Path::new(video))) {
+        Ok(()) => log::info!("event=recording.key_track_saved module=recording op=rec-{id} keys={}", track.keys.len()),
+        Err(_) => log::warn!("event=recording.key_track_failed module=recording op=rec-{id}"),
+    }
 }
 
 /// 把光标样本写成视频旁的轨道文件。失败只记日志：视频已经发布，美化导出时再提示缺少轨道。

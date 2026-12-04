@@ -232,6 +232,8 @@ impl Preferences {
             && format == OutputFormat::Mp4
             && !matches!(config.source, super::config::CaptureSource::SelectedWindow)
             && super::cursor_sampler::supported();
+        // 按键提示不画进画面（镜头推近会把角落裁掉），改为记录下来由美化导出绘制。
+        config.polish_keys = config.polish && self.effects.keyboard && !super::wayland_session();
         if config.polish {
             config.capture_cursor = false;
             config.input_effects = InputEffects { keyboard: false, clicks: false, movement: false, drag: false, wheel: false, ..self.effects };
@@ -293,6 +295,8 @@ mod tests {
         assert_eq!(config.polish, supported);
         assert_eq!(config.capture_cursor, !supported, "美化录制时画面不带光标");
         assert_eq!(config.input_effects.clicks, !supported, "点击效果改由导出阶段绘制");
+        assert_eq!(config.polish_keys, supported && !crate::recording::wayland_session(), "按键提示改为记录、导出时绘制");
+        assert!(!config.input_effects.keyboard);
         // 窗口录制与 GIF 不启用美化，光标与特效保持用户设置。
         let mut window = RecorderConfig::for_region(region);
         window.source = crate::recording::config::CaptureSource::SelectedWindow;

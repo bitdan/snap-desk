@@ -141,6 +141,10 @@ pub struct RecorderConfig {
     /// 供渲染导出重画光标与自动缩放（见 `cursor_track`）。旧配置默认关闭。
     #[serde(default)]
     pub polish: bool,
+    /// 美化录制时记录快捷键提示（录屏设置开启“按键提示”时），写进视频旁的 `.keys` 文件，
+    /// 由美化导出画在成片角落（见 `key_track`）。
+    #[serde(default)]
+    pub polish_keys: bool,
 }
 
 fn default_hide_main_window() -> bool {
@@ -164,6 +168,7 @@ impl RecorderConfig {
             microphone: false,
             hide_main_window: true,
             polish: false,
+            polish_keys: false,
         }
     }
 
