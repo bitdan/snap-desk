@@ -483,6 +483,15 @@ pub fn text_input_colors(shape: &Annotation) -> (u32, u32) {
     (text, background)
 }
 
+/// 文字输入框宽度（与 `font`、`available` 同一单位）：随最长一行增长，并留两个字的余量给光标与估算误差；
+/// 至少容纳三个字，最多到可用宽度（排版的换行宽度）后才换行。不再一开始就拉满到右边缘。
+pub fn text_input_width(value: &str, font: f32, available: f32) -> f32 {
+    let widest = value.lines().map(snap_core::recognition::overlay::estimate_width).fold(0.0, f32::max);
+    let wanted = widest * font * 1.15 + font * 2.0 + 6.0;
+    let floor = (font * 3.0).max(40.0);
+    wanted.max(floor).min(available.max(floor))
+}
+
 /// 文字输入框跟随草稿的粗体、斜体，输入时就能看出效果；导出用合成字形，粗细与倾斜略有差别。
 pub fn text_input_font<E: Styled>(element: E, shape: &Annotation) -> E {
     let element = if shape.bold { element.font_weight(FontWeight::BOLD) } else { element };
@@ -1838,10 +1847,24 @@ mod tests {
     use super::{
         ArrowHeads, ArrowTip, Bounds, EllipseForm, Editor, Fill, Handle, Kind, Layers, LineStyle, Mods, Point, RING_RATIO, ROUNDED_RADIUS,
         RgbaImage, SECTOR_START, SECTOR_SWEEP, StylePatch, Tool, UiAction, annotations, edit, options_width, prefs, raster, text_input_colors,
+        text_input_width,
     };
     use snap_core::annotations::{Blend, Caps, NumberStyle, Region};
 
     const CROP: Bounds = Bounds { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
+
+    /// 输入框随内容变宽：空时只留几个字的位置，写长了到可用宽度为止才换行。
+    #[test]
+    fn text_input_grows_with_content_up_to_available_width() {
+        let empty = text_input_width("", 24.0, 800.0);
+        assert!(empty < 120.0, "{empty}");
+        let short = text_input_width("开始定时开关机", 24.0, 800.0);
+        assert!(short > 7.0 * 24.0 && short < 300.0, "{short}");
+        assert!(text_input_width("一行\n更长的第二行文字", 24.0, 800.0) > text_input_width("一行", 24.0, 800.0));
+        assert_eq!(text_input_width(&"字".repeat(100), 24.0, 800.0), 800.0);
+        // 可用宽度很窄时仍保留最小宽度。
+        assert_eq!(text_input_width("abc", 24.0, 10.0), 72.0);
+    }
     fn p(x: f64, y: f64) -> Point {
         Point { x, y }
     }

@@ -812,9 +812,9 @@ impl Render for Annotator {
         let input = self.text_input.as_ref().filter(|(id, _)| Some(*id) == current);
         if let (Some(text), Some((_, state))) = (self.editor.text.as_ref(), input) {
             let at = self.map(text.shape.start);
-            let width = ((self.editor.crop.width - text.shape.start.x).min(2048.0) as f32 / scale)
-                .max(40.0);
+            let available = (self.editor.crop.width - text.shape.start.x).min(2048.0) as f32 / scale;
             let font = (text.shape.font_size.unwrap_or(24.0) as f32 / scale).max(8.0);
+            let width = annotate::text_input_width(&state.read(cx).value(), font, available);
             let (color, background) = annotate::text_input_colors(&text.shape);
             root = root.child(
                 div()

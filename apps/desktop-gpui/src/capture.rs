@@ -2973,13 +2973,14 @@ impl Render for Overlay {
                 );
             }
         }
-        // 文字输入框：放在文字起点，宽度到选区右边缘，与最终排版的换行宽度一致。
+        // 文字输入框：放在文字起点，宽度随内容增长，到选区右边缘（最终排版的换行宽度）为止。
         if let (Some(text), Some((owner, id, state))) = (s.editor.text.as_ref(), s.text_input.as_ref()) {
             if *owner == self.index && *id == text.id {
                 let at = map(text.shape.start);
                 let crop = s.editor.crop;
-                let width = ((crop.x + crop.width - text.shape.start.x).min(2048.0) as f32 / scale).max(40.0);
+                let available = (crop.x + crop.width - text.shape.start.x).min(2048.0) as f32 / scale;
                 let font = text.shape.font_size.unwrap_or(24.0) as f32 / scale;
+                let width = annotate::text_input_width(&state.read(cx).value(), font, available);
                 let (color, background) = annotate::text_input_colors(&text.shape);
                 root = root.child(
                     div()
