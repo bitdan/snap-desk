@@ -49,7 +49,7 @@ const PANEL: f32 = 268.0;
 const SCALES: [f64; 5] = [1.25, 1.5, 1.8, 2.2, 3.0];
 /// 时间轴上缩放块两端可拖动改起止的宽度。
 const EDGE_GRAB: f32 = 6.0;
-/// 键鼠特效可选的颜色（与录屏设置的色板一致，含各自的默认色）。
+/// 键鼠特效可选的颜色（含各自的默认色）。
 const FX_COLORS: [[u8; 3]; 8] = [[64, 160, 255], [255, 112, 80], [190, 100, 255], [34, 197, 94], [250, 204, 21], [236, 72, 153], [255, 255, 255], [24, 24, 27]];
 /// 背景可选的纯色：浅灰与深色。
 const SOLIDS: [[u8; 3]; 2] = [[0xf3, 0xf4, 0xf6], [0x11, 0x18, 0x27]];
@@ -87,19 +87,8 @@ pub fn open(cx: &mut App, video: PathBuf) {
         window_min_size: Some(size(px(720.0), px(480.0))),
         ..Default::default()
     };
+    // 第一次打开（还没有保存的美化参数）用默认值；键鼠特效只在这里调整。
     let params = Params::load(&video);
-    // 第一次打开（还没有保存的美化参数）：键鼠特效沿用录屏设置里的选择。
-    let mut params = params;
-    if !Params::path(&video).exists() {
-        let fx = crate::recording::preferences().effects;
-        params.trail = fx.movement;
-        params.drag_path = fx.drag;
-        params.wheel_hint = fx.wheel;
-        params.click_colors = [fx.left_color, fx.right_color, fx.double_color];
-        params.effect_size = fx.size;
-        params.effect_duration_ms = fx.duration_ms;
-        params.keys = fx.keyboard;
-    }
     let input = polish::recorded_input(&video).map(|input| (input.position, !input.keys.is_empty()));
     match cx.open_window(options, |_, cx| {
         cx.new(|cx| {

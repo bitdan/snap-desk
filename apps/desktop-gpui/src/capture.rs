@@ -2541,7 +2541,7 @@ fn export_button(
         .into_any_element()
 }
 
-/// 录屏框选时工具栏上方的录制选项：格式、帧率、倒计时、光标、键鼠特效、声音。
+/// 录屏框选时工具栏上方的录制选项：格式、帧率、倒计时、光标、美化录制、声音。
 fn record_options(
     session: &Entity<Session>,
     p: &snap_core::recording::preferences::Preferences,
@@ -2624,18 +2624,13 @@ fn record_options(
         row = row.child(chip(id, label, p.countdown == seconds, Box::new(move |p| p.countdown = seconds)));
     }
     let cursor = p.capture_cursor;
-    let effects = p.effects.keyboard || p.effects.clicks;
-    // 美化录制只支持显示器 / 区域的 MP4；开启后光标与点击效果在导出时重画，录制本身不带。
+    // 美化录制只支持显示器 / 区域的 MP4；开启后光标在导出时重画，录制本身不带。
+    // 键鼠特效不画进画面，只在美化窗口里调整。
     let polish_available = snap_core::recording::cursor_sampler::supported() && window != Some(true);
     let polish = polish_available && p.polish;
     row = row.child(annotate::divider());
     if !polish {
-        row = row
-            .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)))
-            .child(chip("rec-effects", text("按键与点击"), effects, Box::new(move |p| {
-                p.effects.keyboard = !effects;
-                p.effects.clicks = !effects;
-            })));
+        row = row.child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)));
     }
     if polish_available {
         row = row.child(chip("rec-polish", text("美化录制"), polish, Box::new(move |p| p.polish = !polish)));
