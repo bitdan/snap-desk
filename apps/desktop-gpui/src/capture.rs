@@ -140,6 +140,8 @@ pub struct Session {
     layout_key: String,
     /// 由“截图识字”快捷键发起：框选完成后直接识别，不执行“截图后动作”。
     purpose: Option<RecognitionMode>,
+    /// 工具栏下方的进行中提示（截图翻译时显示进度）；与编辑器错误分开。
+    notice: Option<String>,
     /// 录屏框选：工具栏换成录制选项与“开始录屏”，框选完成不执行“截图后动作”。
     recording: bool,
     /// 录制偏好（格式、帧率、倒计时、光标、键鼠、声音），修改即保存。
@@ -844,6 +846,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         recent: None,
                         layout_key: String::new(),
                         purpose,
+                        notice: None,
                         recording,
                         record: crate::recording::preferences(),
                         window_targets: grabbed.windows,
@@ -1964,7 +1967,7 @@ impl Overlay {
             Some("save") => save(cx),
             Some("pin") => pin(cx),
             Some("ocr") => recognize(cx, RecognitionMode::Ocr),
-            Some("translate") => recognize(cx, RecognitionMode::Translate),
+            Some("translate") => translate(cx),
             Some("qr") => recognize(cx, RecognitionMode::Qr),
             _ => {}
         }
@@ -3074,7 +3077,7 @@ impl Render for Overlay {
             actions.extend([
                 export_button("capture-pin", annotate::icons::PIN, s.text("贴图 Ctrl/⌘+P"), false, |cx, _| pin(cx)),
                 export_button("capture-ocr", annotate::icons::SCAN_TEXT, s.text("识别文字"), false, |cx, _| recognize(cx, RecognitionMode::Ocr)),
-                export_button("capture-translate", annotate::icons::LANGUAGES, s.text("截图翻译"), false, |cx, _| recognize(cx, RecognitionMode::Translate)),
+                export_button("capture-translate", annotate::icons::LANGUAGES, s.text("截图翻译"), false, |cx, _| translate(cx)),
                 export_button("capture-qr", annotate::icons::QR_CODE, s.text("识别二维码 / 条形码"), false, |cx, _| recognize(cx, RecognitionMode::Qr)),
                 // 按住 Shift 单击为快速保存（与 Snipaste、PixPin 一致）。
                 annotate::icon_button("capture-save", annotate::icons::SAVE, s.text("保存图片 Ctrl/⌘+S · 快速保存 Shift+单击 或 Ctrl/⌘+Shift+S"), false, false)
@@ -3088,12 +3091,14 @@ impl Render for Overlay {
         let tools = annotate::tool_row(&props, leading, trailing, &host);
         let options = annotate::options_row(&props, &host);
         let error = s.editor.error.clone();
+        let notice = s.notice.clone();
         let window_choice = s.selected_window().map(|_| s.record_window);
         let record_row = s.recording.then(|| record_options(&self.session, &s.record, window_choice, &text));
         let height = annotate::ROW_HEIGHT
             + record_row.as_ref().map_or(0.0, |_| annotate::OPTIONS_HEIGHT + 6.0)
             + options.as_ref().map_or(0.0, |_| annotate::OPTIONS_HEIGHT + 6.0)
-            + error.as_ref().map_or(0.0, |_| 30.0);
+            + error.as_ref().map_or(0.0, |_| 30.0)
+            + notice.as_ref().map_or(0.0, |_| 30.0);
         let right = b.origin.x + b.size.width;
         let bottom = b.origin.y + b.size.height;
         let top = if bottom + px(height + 8.0) <= viewport.height {
@@ -3120,7 +3125,8 @@ impl Render for Overlay {
             .children(record_row)
             .child(tools)
             .children(options)
-            .children(error.map(annotate::error_row));
+            .children(error.map(annotate::error_row))
+            .children(notice.map(annotate::notice_row));
         let dx = px(s.toolbar_offset.0);
         // 工具栏的大致范围（宽度按最小排布宽度估算），供尺寸条避让。
         let toolbar_left = if right >= px(min_width) {

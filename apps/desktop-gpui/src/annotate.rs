@@ -541,6 +541,8 @@ enum Target {
     Restyle(usize),
     /// 删除第 `removed` 项序号并补号：`indices` 依次是 `shape` 与 `extra` 在原数组中的下标。
     Renumber { removed: usize, indices: Vec<usize> },
+    /// 原地翻译：先追加这些遮住原文的底色块，再追加栅格化好的译文（`shape` 与 `extra`），一步历史。
+    Overlay(Vec<Annotation>),
 }
 
 /// 交给宿主在后台执行的栅格化任务。
@@ -552,7 +554,18 @@ pub struct Job {
     /// 同一步里一起栅格化的其他标注（删除后补号的各个序号），与 `shape` 用同一组字体。
     pub extra: Vec<Annotation>,
     pub crop: Bounds,
+    /// 各自的排版范围：依次对应 `shape` 与 `extra`；为空时都用 `crop`（原地翻译每段按原文宽度换行）。
+    pub crops: Vec<Bounds>,
     pub preserve: bool,
+}
+
+/// 原地翻译的一段：原文段落框（编辑器坐标）、译文、字号与取样的前景 / 背景色。
+pub struct OverlayBlock {
+    pub bounds: Bounds,
+    pub text: String,
+    pub font_size: f64,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
 }
 
 /// 栅格化结果：`shape` 与 `extra` 一一对应。
@@ -588,11 +601,13 @@ impl Job {
                 bold: None,
             },
         };
-        let shape = raster::rasterize(&self.shape, source, self.crop, &fonts, self.preserve)?;
+        let crop = |i: usize| self.crops.get(i).copied().unwrap_or(self.crop);
+        let shape = raster::rasterize(&self.shape, source, crop(0), &fonts, self.preserve)?;
         let extra = self
             .extra
             .iter()
-            .map(|s| raster::rasterize(s, source, self.crop, &fonts, self.preserve))
+            .enumerate()
+            .map(|(i, s)| raster::rasterize(s, source, crop(i + 1), &fonts, self.preserve))
             .collect::<Result<_, _>>()?;
         Ok(Done { shape, extra })
     }
@@ -1032,21 +1047,13 @@ impl Editor {
         None
     }
 
-    /// 放置空输入框；靠近右/下边缘时让出可输入的空间。
-    fn start_text(&mut self, p: Point, arrow: Option<Annotation>) {
-        let c = self.crop;
-        let line = (self.style.font_size * 1.3 + 4.0).ceil();
-        let start = Point {
-            x: p.x.min(c.x + (c.width - 120.0).max(0.0)),
-            y: p.y.min(c.y + (c.height - line).max(0.0)),
-        };
-        self.text_serial += 1;
-        let color = arrow.as_ref().map_or(self.style.color.clone(), |a| a.color.clone());
-        let mut shape = Annotation {
-            kind: Kind::Text,
+    /// 按当前样式新建一个标注（起止点相同）；文字的字号、字体取自当前样式。
+    fn blank(&self, kind: Kind, start: Point, color: &str) -> Annotation {
+        Annotation {
+            kind,
             start,
             end: start,
-            color: color.clone(),
+            color: color.to_owned(),
             width: self.style.width,
             opacity: self.style.opacity,
             magnification: None,
@@ -1077,7 +1084,69 @@ impl Editor {
             caps: Default::default(),
             number_style: Default::default(),
             badge: Default::default(),
+        }
+    }
+
+    /// 原地翻译：每段先铺取样底色遮住原文，再按原文段落宽度排版译文（字号已按框高拟合）。
+    /// 返回一次栅格化任务；完成后底色块与译文作为一步历史追加，可以撤销、移动或改字。
+    pub fn translation_overlay(&mut self, blocks: Vec<OverlayBlock>) -> Option<Job> {
+        if self.locked() || self.interacting() || blocks.is_empty() {
+            return None;
+        }
+        let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
+        let c = self.crop;
+        let mut covers = Vec::new();
+        let mut texts = Vec::new();
+        let mut crops = Vec::new();
+        for block in blocks {
+            let b = block.bounds;
+            // 底色块略大于段落框，盖住字形的抗锯齿边缘；裁在选区内。
+            let pad = (block.font_size * 0.15).max(1.0);
+            let (x, y) = ((b.x - pad).max(c.x), (b.y - pad).max(c.y));
+            let (right, bottom) = ((b.right() + pad).min(c.right()), (b.bottom() + pad).min(c.bottom()));
+            if right - x < 1.0 || bottom - y < 1.0 {
+                continue;
+            }
+            let mut cover = self.blank(Kind::Rectangle, Point { x, y }, &hex(block.background));
+            cover.end = Point { x: right, y: bottom };
+            cover.fill = Fill::Solid;
+            (cover.text, cover.font_size, cover.font_family) = (None, None, None);
+            cover.width = 1.0;
+            cover.opacity = 1.0;
+            covers.push(cover);
+            let size = block.font_size.clamp(8.0, 128.0);
+            let mut text = self.blank(Kind::Text, Point { x: b.x, y: b.y }, &hex(block.foreground));
+            text.text = Some(block.text);
+            text.font_size = Some(size);
+            text.opacity = 1.0;
+            texts.push(text);
+            // 按原文段落宽度换行；高度放宽到选区底边，实际字形比估算宽时宁可多占一行也不失败。
+            crops.push(Bounds {
+                x: b.x,
+                y: b.y,
+                width: b.width.max(size * 2.0).min(c.right() - b.x).min(2048.0),
+                height: c.bottom() - b.y,
+            });
+        }
+        let mut texts = texts.into_iter();
+        let first = texts.next()?;
+        let mut job = self.job(first, c, false, Target::Overlay(covers));
+        job.extra = texts.collect();
+        job.crops = crops;
+        Some(job)
+    }
+
+    /// 放置空输入框；靠近右/下边缘时让出可输入的空间。
+    fn start_text(&mut self, p: Point, arrow: Option<Annotation>) {
+        let c = self.crop;
+        let line = (self.style.font_size * 1.3 + 4.0).ceil();
+        let start = Point {
+            x: p.x.min(c.x + (c.width - 120.0).max(0.0)),
+            y: p.y.min(c.y + (c.height - line).max(0.0)),
         };
+        self.text_serial += 1;
+        let color = arrow.as_ref().map_or(self.style.color.clone(), |a| a.color.clone());
+        let mut shape = self.blank(Kind::Text, start, &color);
         paint_text(&mut shape, &color, self.style.text_background, self.style.text_outline);
         (shape.bold, shape.italic) = (self.style.bold, self.style.italic);
         if arrow.is_none() {
@@ -1284,6 +1353,7 @@ impl Editor {
             shape,
             extra: Vec::new(),
             crop,
+            crops: Vec::new(),
             preserve,
         }
     }
@@ -1312,7 +1382,7 @@ impl Editor {
                     }
                 }
             }
-            Target::Restyle(_) | Target::Renumber { .. } => return,
+            Target::Restyle(_) | Target::Renumber { .. } | Target::Overlay(_) => return,
         }
         self.commit(next);
     }
@@ -1337,6 +1407,16 @@ impl Editor {
                         next.remove(*removed);
                         self.commit(next);
                     }
+                    self.selected = None;
+                    self.abort();
+                    return;
+                }
+                if let Target::Overlay(covers) = job.target {
+                    let mut next = self.shapes().to_vec();
+                    next.extend(covers);
+                    next.push(shape);
+                    next.extend(extra);
+                    self.commit(next);
                     self.selected = None;
                     self.abort();
                     return;
@@ -1847,7 +1927,7 @@ mod tests {
     use super::{
         ArrowHeads, ArrowTip, Bounds, EllipseForm, Editor, Fill, Handle, Kind, Layers, LineStyle, Mods, Point, RING_RATIO, ROUNDED_RADIUS,
         RgbaImage, SECTOR_START, SECTOR_SWEEP, StylePatch, Tool, UiAction, annotations, edit, options_width, prefs, raster, text_input_colors,
-        text_input_width,
+        text_input_width, Done, OverlayBlock,
     };
     use snap_core::annotations::{Blend, Caps, NumberStyle, Region};
 
@@ -1864,6 +1944,35 @@ mod tests {
         assert_eq!(text_input_width(&"字".repeat(100), 24.0, 800.0), 800.0);
         // 可用宽度很窄时仍保留最小宽度。
         assert_eq!(text_input_width("abc", 24.0, 10.0), 72.0);
+    }
+
+    /// 原地翻译：底色块在前、译文在后，一次栅格化、一步撤销；每段按原文段落宽度排版。
+    #[test]
+    fn translation_overlay_appends_covers_then_texts_in_one_step() {
+        let mut editor = Editor::new(CROP, Vec::new());
+        let block = |x: f64, text: &str| OverlayBlock {
+            bounds: Bounds { x, y: 10.0, width: 60.0, height: 20.0 },
+            text: text.into(),
+            font_size: 14.0,
+            foreground: [17, 17, 17],
+            background: [250, 250, 250],
+        };
+        let job = editor.translation_overlay(vec![block(10.0, "你好"), block(100.0, "世界")]).unwrap();
+        assert_eq!(job.extra.len(), 1);
+        assert_eq!(job.crops.len(), 2);
+        assert_eq!((job.crops[1].x, job.crops[1].width, job.crops[1].height), (100.0, 60.0, 90.0));
+        assert_eq!(job.shape.color, "#111111");
+        let done = Done { shape: job.shape.clone(), extra: job.extra.clone() };
+        editor.complete(job, Ok(done));
+        let shapes = editor.shapes();
+        assert_eq!(shapes.len(), 4);
+        assert!(shapes[..2].iter().all(|s| s.kind == Kind::Rectangle && s.fill == Fill::Solid && s.color == "#fafafa"));
+        assert_eq!(shapes[2].text.as_deref(), Some("你好"));
+        assert_eq!(shapes[3].text.as_deref(), Some("世界"));
+        // 底色块略大于段落框以盖住字形边缘。
+        assert!(shapes[0].start.x < 10.0 && shapes[0].end.x > 70.0);
+        editor.undo();
+        assert!(editor.shapes().is_empty());
     }
     fn p(x: f64, y: f64) -> Point {
         Point { x, y }
