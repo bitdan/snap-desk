@@ -136,7 +136,7 @@ crates/snap-core/      # 与界面无关的业务核心
   src/settings/        # 设置模型、校验、落盘与快捷键事务
   src/recognition/     # 服务目录、OCR、贴图文字层（选择文字）、翻译与凭据
   src/clipboard/       # 历史模型、分类、SQLite 仓库与 Windows 图片剪贴板
-  src/recording/       # 录屏采集、编码与输入事件
+  src/recording/       # 录屏采集、编码与输入事件；美化录制的光标轨道与美化导出（polish/：自动缩放、镜头、光标重画与外框合成）
   src/pins/            # 贴图布局、像素预算、缩放步进、变换、图片文件解码与文字贴图
   src/updates/         # 更新清单、下载与签名校验
   src/export.rs · annotations.rs · text_image.rs  # 导出、标注渲染与文字转图片

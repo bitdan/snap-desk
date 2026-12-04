@@ -13,6 +13,11 @@ mod avfoundation;
 #[cfg(target_os = "linux")]
 mod linux;
 mod pixels;
+/// 解码器测试用编码侧的 NV12 转换验证逆变换。
+#[cfg(test)]
+pub(crate) mod pixels_for_tests {
+    pub(crate) use super::pixels::nv12_into;
+}
 
 /// 只有读取到硬件转换器标识才报告硬件；系统未公开信息时保留未知。
 #[derive(Clone, Copy, Serialize)]

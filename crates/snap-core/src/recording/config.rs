@@ -137,6 +137,14 @@ pub struct RecorderConfig {
     /// 本次会话开始/恢复时是否隐藏主界面；旧配置保持原有的自动收起行为。
     #[serde(default = "default_hide_main_window")]
     pub hide_main_window: bool,
+    /// 美化录制：画面不带光标、不烧入键鼠特效，另把光标轨道写进视频旁的 `.cursor` 文件，
+    /// 供渲染导出重画光标与自动缩放（见 `cursor_track`）。旧配置默认关闭。
+    #[serde(default)]
+    pub polish: bool,
+    /// 美化录制时记录快捷键提示（只有快捷键，不含普通文字输入），与滚轮一起写进视频旁的 `.input` 文件，
+    /// 由美化导出绘制（见 `input_track`）。
+    #[serde(default)]
+    pub polish_keys: bool,
 }
 
 fn default_hide_main_window() -> bool {
@@ -159,6 +167,8 @@ impl RecorderConfig {
             system_audio: false,
             microphone: false,
             hide_main_window: true,
+            polish: false,
+            polish_keys: false,
         }
     }
 

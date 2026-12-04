@@ -1,7 +1,7 @@
 //! 录屏流水线：帧采集、有界编码队列、音频提交和最终发布。
 use super::{
-    audio, capture, compositor, config::RecorderConfig, encoder, err, frame, frame::QueuedFrame,
-    input, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
+    audio, capture, compositor, config::RecorderConfig, cursor_sampler, cursor_track, encoder, err, frame, frame::QueuedFrame,
+    input, input_track, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
 };
 use std::{
     fs,
@@ -61,6 +61,10 @@ pub fn collect(
                 writer_pool,
             )
         });
+    // 美化录制的光标采样结果；成品发布后才写成轨道文件。
+    let mut cursor: Option<cursor_sampler::Collected> = None;
+    // 美化录制记下的快捷键提示与滚轮；成品发布后写成输入文件。
+    let mut inputs = input_track::Collected::default();
     let result = match writer {
         Err(e) => {
             log_step_failure(id, "encoder_thread_start");
@@ -74,6 +78,21 @@ pub fn collect(
             let mut check_screen = Instant::now();
             let mut waiting_since = None;
             let mut listener: Option<input::Listener> = None;
+            // 美化录制只监听键盘与滚轮；启动失败或读取出错只记日志，不影响录制本身。
+            let mut input_listener: Option<input::Listener> = None;
+            let mut input_listener_failed = false;
+            // 采样线程自己按时钟取样；暂停与倒计时期间的样本在写轨道时按时间轴丢弃。
+            let mut sampler = if config.polish {
+                match cursor_sampler::Sampler::start() {
+                    Ok(sampler) => Some(sampler),
+                    Err(_) => {
+                        log::warn!("event=recording.cursor_sampler_failed module=recording op=rec-{id}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut effects_generation = None;
             let mut compositor = compositor::Compositor::new(config.input_effects, config.region);
             compositor.set_origin(origin);
@@ -380,6 +399,9 @@ pub fn collect(
                     } else {
                         waiting_since = None;
                     }
+                    if running && config.polish && !input_listener_failed {
+                        collect_input(id, &config, &mut input_listener, &mut input_listener_failed, &mut inputs);
+                    }
                     // 帧事件唤醒采集；超时使静态桌面也能检查停止和设备状态。
                     if running {
                         // Raw Input 独立消息线程不会触发 WGC；特效模式按帧率限制最长等待，
@@ -424,6 +446,12 @@ pub fn collect(
             }
             // 无论停止、取消或异常，封装前都释放设备；队列保留冻结前的有效代次。
             drop(listener);
+            // 停止前最后按下的快捷键也要收下（暂停期间的由写文件时按时间轴丢弃）。
+            if input_listener.is_some() {
+                collect_input(id, &config, &mut input_listener, &mut input_listener_failed, &mut inputs);
+            }
+            drop(input_listener);
+            cursor = sampler.take().map(cursor_sampler::Sampler::finish);
             compositor.clear();
             clear_base(&mut base, &pool);
             drop(backend);
@@ -440,6 +468,8 @@ pub fn collect(
     };
     host.release_annotations(id);
     let mut message = String::new();
+    // 成品路径与冻结后的时间轴，用于把光标样本投影到媒体时间。
+    let mut published: Option<(String, timeline::Timeline)> = None;
     if let Ok(mut guard) = state.0.lock() {
         if let Some(s) = guard.as_mut().filter(|s| s.view.id == id) {
             s.freeze();
@@ -478,15 +508,130 @@ pub fn collect(
                 s.view.stats.queued_frames, s.view.stats.queue_dropped_frames, s.view.stats.queue_peak, s.view.stats.queue_backpressure_skips, s.view.stats.throttled_samples,
                 s.view.stats.rejected_capture_frames, s.view.stats.stale_queued_frames);
             message = text.clone();
+            if let (Phase::Completed, Some(path)) = (phase, path.as_ref()) {
+                published = Some((path.clone(), s.timeline.clone()));
+            }
             s.view.phase = phase;
             s.view.message = text;
             s.view.path = path;
             s.view.revision += 1;
         }
     }
+    if let Some((path, clock)) = &published {
+        if config.polish {
+            write_input_track(id, &config, origin, &inputs, path, clock);
+        }
+    }
+    if let (Some(collected), Some((path, clock))) = (cursor, published) {
+        write_cursor_track(id, &config, origin, collected, &path, &clock);
+    }
     host.changed();
     // 成功后直接保留已经发布的成品；外壳收起录制交互窗口并发布结果消息。
     host.finished(id, &message);
+}
+
+/// 取走监听里的快捷键提示与滚轮；第一次调用时启动监听器（快捷键只在开启“按键提示”时监听）。
+fn collect_input(
+    id: u64,
+    config: &RecorderConfig,
+    listener: &mut Option<input::Listener>,
+    failed: &mut bool,
+    inputs: &mut input_track::Collected,
+) {
+    if listener.is_none() {
+        let wanted = super::config::InputEffects {
+            keyboard: config.polish_keys,
+            clicks: false,
+            movement: false,
+            drag: false,
+            wheel: true,
+            ..config.input_effects
+        };
+        match input::Listener::start(wanted) {
+            Ok(started) => *listener = Some(started),
+            Err(_) => {
+                log::warn!("event=recording.input_listener_failed module=recording op=rec-{id}");
+                *failed = true;
+                return;
+            }
+        }
+    }
+    let Some(active) = listener.as_ref() else { return };
+    match active.drain() {
+        Ok(events) => {
+            for event in events {
+                match event.kind {
+                    input::InputKind::Key(label) => inputs.keys.push((event.source_time, label)),
+                    input::InputKind::Wheel { x, y, delta } => inputs.wheels.push((event.source_time, (x, y), delta)),
+                    _ => {}
+                }
+            }
+        }
+        Err(_) => {
+            log::warn!("event=recording.input_listener_failed module=recording op=rec-{id}");
+            *listener = None;
+            *failed = true;
+        }
+    }
+}
+
+/// 把快捷键提示与滚轮写成视频旁的输入文件。失败只记日志：美化窗口没有它时不显示按键与滚轮提示。
+fn write_input_track(
+    id: u64,
+    config: &RecorderConfig,
+    origin: (i32, i32),
+    inputs: &input_track::Collected,
+    video: &str,
+    clock: &timeline::Timeline,
+) {
+    let region = config.region;
+    let offset = (origin.0.saturating_add(region.x as i32), origin.1.saturating_add(region.y as i32));
+    let track = input_track::InputTrack::build(
+        inputs,
+        config.input_effects.position,
+        (region.width, region.height),
+        offset,
+        |source| clock.project_audio(source),
+    );
+    match track.write(&input_track::sidecar_path(std::path::Path::new(video))) {
+        Ok(()) => log::info!("event=recording.input_track_saved module=recording op=rec-{id} keys={} wheels={}", track.keys.len(), track.wheels.len()),
+        Err(_) => log::warn!("event=recording.input_track_failed module=recording op=rec-{id}"),
+    }
+}
+
+/// 把光标样本写成视频旁的轨道文件。失败只记日志：视频已经发布，美化导出时再提示缺少轨道。
+fn write_cursor_track(
+    id: u64,
+    config: &RecorderConfig,
+    origin: (i32, i32),
+    collected: cursor_sampler::Collected,
+    video: &str,
+    clock: &timeline::Timeline,
+) {
+    let region = config.region;
+    // 区域坐标不超过来源尺寸（validate 已校验），换算不会溢出 i32。
+    let offset = (
+        origin.0.saturating_add(region.x as i32),
+        origin.1.saturating_add(region.y as i32),
+    );
+    let track = cursor_track::Track::build(
+        &collected.samples,
+        collected.shapes,
+        (region.width, region.height),
+        offset,
+        |source| clock.project_audio(source),
+    );
+    let path = cursor_track::sidecar_path(std::path::Path::new(video));
+    match track.write(&path) {
+        Ok(()) => log::info!(
+            "event=recording.cursor_track_saved module=recording op=rec-{id} samples={} records={} shapes={} breaks={}",
+            collected.samples.len(),
+            track.records.len(),
+            track.shapes.len(),
+            track.breaks.len()
+        ),
+        Err(_) => log::warn!("event=recording.cursor_track_failed module=recording op=rec-{id}"),
+    }
 }
 
 /// 编码故障优先展示原生错误；采集异常始终失败，不把片段路径作为成功结果返回。

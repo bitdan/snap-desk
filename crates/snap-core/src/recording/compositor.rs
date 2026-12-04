@@ -179,9 +179,15 @@ impl Compositor {
     }
 
     pub fn render(&mut self, base: &BgraImage, pts: i64) -> BgraImage {
+        let mut image = base.clone();
+        self.paint(&mut image, pts);
+        image
+    }
+
+    /// 在 `image` 上直接画出 `pts` 时刻仍可见的效果。
+    fn paint(&mut self, image: &mut BgraImage, pts: i64) {
         let duration = i64::from(self.config.duration_ms) * 10_000;
         self.visuals.retain(|(time, _)| pts - *time < duration);
-        let mut image = base.clone();
         let mut key_row = 0;
         for (time, visual) in &self.visuals {
             if pts < *time {
@@ -197,13 +203,13 @@ impl Compositor {
                     double,
                 } => {
                     let radius = self.config.size as f32 * (0.35 + 0.65 * progress);
-                    ring(&mut image, *x, *y, radius, 2.5, *color, alpha);
+                    ring(image, *x, *y, radius, 2.5, *color, alpha);
                     if *double {
-                        ring(&mut image, *x, *y, radius * 0.65, 2.0, *color, alpha);
+                        ring(image, *x, *y, radius * 0.65, 2.0, *color, alpha);
                     }
                 }
                 Visual::Trail { from, to, drag } => line(
-                    &mut image,
+                    image,
                     *from,
                     *to,
                     if *drag { 3 } else { 1 },
@@ -219,7 +225,7 @@ impl Compositor {
                     let direction = if *delta > 0 { -1 } else { 1 };
                     let tip = (*x, *y + direction * step);
                     line(
-                        &mut image,
+                        image,
                         (*x, *y - direction * step),
                         tip,
                         2,
@@ -227,7 +233,7 @@ impl Compositor {
                         alpha,
                     );
                     line(
-                        &mut image,
+                        image,
                         tip,
                         (*x - step / 2, tip.1 - direction * step / 2),
                         2,
@@ -235,7 +241,7 @@ impl Compositor {
                         alpha,
                     );
                     line(
-                        &mut image,
+                        image,
                         tip,
                         (*x + step / 2, tip.1 - direction * step / 2),
                         2,
@@ -244,14 +250,27 @@ impl Compositor {
                     );
                 }
                 Visual::Key(label) => {
-                    draw_label(&mut image, label, key_row, self.config, alpha);
+                    draw_label(image, label, key_row, self.config, alpha);
                     key_row += 1;
                 }
             }
         }
         self.dirty = false;
-        image
     }
+}
+
+/// 在成品画面上画出 `pts`（100 ns）时刻的按键提示（美化导出用）：只取停留时长内的按键，
+/// 去重与最多三条的规则与录制时相同，位置相对整幅画面。
+pub fn draw_keys<'a>(image: &mut BgraImage, keys: impl IntoIterator<Item = (i64, &'a str)>, pts: i64, config: InputEffects) {
+    let duration = i64::from(config.duration_ms) * 10_000;
+    let region = Rect { x: 0, y: 0, width: image.width, height: image.height };
+    let mut compositor = Compositor::new(config, region);
+    for (time, label) in keys {
+        if time <= pts && pts - time < duration {
+            compositor.ingest(time, InputKind::Key(label.to_string()));
+        }
+    }
+    compositor.paint(image, pts);
 }
 
 fn blend(image: &mut BgraImage, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
@@ -554,6 +573,22 @@ mod tests {
         assert_eq!(compositor.render(&base, 7_000_000).data, base.data);
         assert!(!compositor.needs_frame());
     }
+    #[test]
+    fn draw_keys_shows_recent_keys_in_the_chosen_corner_only() {
+        let config = InputEffects { keyboard: true, size: 16, duration_ms: 800, position: KeyPosition::BottomRight, ..InputEffects::default() };
+        let painted = |image: &BgraImage, x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            y.clone().any(|py| x.clone().any(|px| image.data[((py * image.width + px) * 4) as usize..][..3] != [0, 0, 0]))
+        };
+        let mut image = BgraImage::new(200, 120);
+        draw_keys(&mut image, [(0, "CTRL+S")], 4_000_000, config);
+        assert!(painted(&image, 100..200, 60..120), "右下角画出提示");
+        assert!(!painted(&image, 0..100, 0..60), "左上角不画");
+        // 超过停留时长、或还没按下的按键不画。
+        let mut late = BgraImage::new(200, 120);
+        draw_keys(&mut late, [(0, "CTRL+S"), (9_000_000, "CTRL+Z")], 8_500_000, config);
+        assert!(!painted(&late, 0..200, 0..120));
+    }
+
     #[test]
     fn pause_clear_removes_keys_and_trails_and_tiny_frames_are_safe() {
         let mut config = InputEffects::default();

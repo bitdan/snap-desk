@@ -11,15 +11,19 @@ impl SettingsView {
         use snap_core::recording::config::{EncodingPreference, KeyPosition, OutputFormat, RecordingQuality};
         let e = &s.recording_export;
         let p = crate::recording::preferences();
-        let mp4 = p.format == OutputFormat::Mp4;
+        let mp4 = p.recording_format() == OutputFormat::Mp4;
+        // 美化录制一律录 MP4，导出时在美化窗口里再选 MP4 或 GIF，这里不显示保存格式。
+        let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
         // 视频与导出、录制行为。
-        let mut video = vec![
-            row(
+        let mut video = Vec::new();
+        if !polish_on {
+            video.push(row(
                 t("保存格式"),
                 None,
                 self.rec_segmented("rec-format", p.format, vec![(OutputFormat::Mp4, "MP4".into()), (OutputFormat::Gif, "GIF".into())], cx, |p, v| p.format = v),
-            ),
-            row(
+            ));
+        }
+        video.push(row(
                 t("帧率"),
                 None,
                 if mp4 {
@@ -27,8 +31,7 @@ impl SettingsView {
                 } else {
                     self.rec_segmented("rec-fps", p.gif_fps, vec![(10, "10 FPS".into()), (20, "20 FPS".into())], cx, |p, v| p.gif_fps = v)
                 },
-            ),
-        ];
+        ));
         if mp4 {
             video.push(row(
                 t("画质"),
@@ -56,14 +59,19 @@ impl SettingsView {
                 ),
             ));
         }
-        let behavior = vec![
-            row(
-                t("倒计时"),
-                None,
-                self.rec_segmented("rec-countdown", p.countdown, vec![(0, t("无延时")), (3, t("{0} 秒").replace("{0}", "3")), (5, t("{0} 秒").replace("{0}", "5"))], cx, |p, v| p.countdown = v),
-            ),
-            row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)),
-        ];
+        let mut behavior = vec![row(
+            t("倒计时"),
+            None,
+            self.rec_segmented("rec-countdown", p.countdown, vec![(0, t("无延时")), (3, t("{0} 秒").replace("{0}", "3")), (5, t("{0} 秒").replace("{0}", "5"))], cx, |p, v| p.countdown = v),
+        )];
+        // 美化录制时光标由美化窗口重画（可在那里隐藏），这里不再显示“录制光标”。
+        if !polish_on {
+            behavior.push(row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)));
+        }
+        // 美化录制：只在支持的平台显示。
+        if snap_core::recording::cursor_sampler::supported() {
+            behavior.push(row(t("美化录制"), None, self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v)));
+        }
         // 键鼠特效。
         let fx = &p.effects;
         let mut effects = Vec::new();
@@ -197,7 +205,7 @@ impl SettingsView {
                 actions
             }
         };
-        vec![
+        let mut page = vec![
             hero(
                 icons::VIDEO,
                 t("录屏"),
@@ -210,8 +218,13 @@ impl SettingsView {
             card(video).into_any_element(),
             heading(t("录制行为")).into_any_element(),
             card(behavior).into_any_element(),
-            heading(t("键鼠特效")).child(reset).into_any_element(),
-            card(effects).into_any_element(),
+        ];
+        // 美化录制：键鼠特效不画进画面，全部在美化窗口里调整（快捷键与滚轮总会记下，在那里决定显示与否）。
+        if !polish_on {
+            page.push(heading(t("键鼠特效")).child(reset).into_any_element());
+            page.push(card(effects).into_any_element());
+        }
+        page.extend([
             heading(t("文件")).into_any_element(),
             card(vec![
                 row(t("文件名前缀"), None, self.text_input(&self.recording_prefix, 180.0)),
@@ -227,6 +240,7 @@ impl SettingsView {
                 ),
             ])
             .into_any_element(),
-        ]
+        ]);
+        page
     }
 }

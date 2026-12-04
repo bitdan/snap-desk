@@ -1,0 +1,1312 @@
+//! 美化导出：读取美化录制的视频与光标轨道，重新合成为带自动缩放、重画光标和外框背景的新视频。
+//!
+//! 流程：解码一帧 → 光标轨道插值与平滑 → 镜头推进到该帧时间 → 合成（背景、阴影、圆角画面）→
+//! 画光标与点击波纹 → 交给录制同款编码器。音频解码为 PCM 后按样本数连续重新封装。
+//! 原片不改动；结果先写同目录临时文件，完成后才改名为 `原名-polished.mp4`，失败或取消时删除。
+pub mod camera;
+pub mod compose;
+pub mod cursor;
+pub mod playback;
+pub mod scrub;
+pub mod zoom;
+
+use super::{
+    audio::{sample_time, AudioPacket, CHANNELS},
+    compositor,
+    config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
+    cursor_track::{sidecar_path, Track},
+    input_track::{self, InputTrack},
+    decoder::{Decoder, Packet},
+    encoder,
+    frame::BgraImage,
+};
+use crate::capture::Rect;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// 输出画面比例；非原始比例时录制画面居中，两侧或上下露出背景。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Aspect {
+    #[default]
+    Source,
+    Wide,
+    Square,
+    Portrait,
+    Classic,
+}
+
+impl Aspect {
+    /// 宽 : 高；原始比例为 None。
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Aspect::Source => None,
+            Aspect::Wide => Some((16, 9)),
+            Aspect::Square => Some((1, 1)),
+            Aspect::Portrait => Some((9, 16)),
+            Aspect::Classic => Some((4, 3)),
+        }
+    }
+}
+
+/// 点击时刻的强调方式：推近镜头，或镜头不动、只把光标附近照亮、其余压暗（保留整体画面，
+/// 适合讲解按钮等小目标；竖屏 / 手机观看时推近更清楚）。两种方式共用同一组缩放片段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Emphasis {
+    #[default]
+    Zoom,
+    Spotlight,
+}
+
+/// 导出格式：MP4（含声音）或 GIF（无声，降帧并限制宽度）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Format {
+    #[default]
+    Mp4,
+    Gif,
+}
+
+/// 裁剪后至少保留这么长（毫秒）。
+pub const MIN_TRIMMED_MS: f64 = 500.0;
+
+/// GIF 最大宽度：再大文件体积与编码时间都不划算。
+pub const GIF_MAX_WIDTH: u32 = 960;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Background {
+    /// [`compose::GRADIENTS`] 的下标。
+    Gradient(usize),
+    /// RGB。
+    Solid([u8; 3]),
+}
+
+/// 点击光圈等键鼠特效的默认颜色（与录屏设置的默认值一致）：左键、右键、双击。
+pub const DEFAULT_CLICK_COLORS: [[u8; 3]; 3] = [[0x40, 0xa0, 0xff], [0xff, 0x70, 0x50], [0xbe, 0x64, 0xff]];
+
+/// 美化参数；由美化窗口调整，随视频保存为 `原名.polish.json`（见 [`Params::load`]）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Params {
+    pub zoom: bool,
+    /// 自动缩放倍率上限（全屏等效：录制区域短边小于 1080 时按比例减弱）。
+    pub zoom_scale: f64,
+    /// 镜头推拉与平移的速度倍率（0.3–2，1 为默认）。
+    pub zoom_speed: f64,
+    /// 片段期间推近镜头还是聚光。
+    pub emphasis: Emphasis,
+    /// 放大时镜头跟随光标。
+    pub follow: bool,
+    pub background: Background,
+    /// 留白占画布短边的比例（0–0.25）。
+    pub padding: f64,
+    /// 圆角占画布短边的比例（0–0.1）。
+    pub radius: f64,
+    pub shadow: bool,
+    /// 画出光标（关闭后成品里没有光标，点击光圈等效果照常）。
+    pub cursor: bool,
+    /// 光标相对原始大小的倍率。
+    pub cursor_scale: f64,
+    pub smooth: bool,
+    pub bounce: bool,
+    pub sway: bool,
+    /// 点击光圈：按左键、右键、双击分色（[`Params::click_colors`]）。
+    pub ripple: bool,
+    /// 点击光圈与移动尾迹、拖动轨迹、滚轮提示的颜色：左键 / 移动 / 滚轮、右键 / 拖动、双击（RGB）。
+    pub click_colors: [[u8; 3]; 3],
+    /// 鼠标移动尾迹。
+    pub trail: bool,
+    /// 按住左键拖动的轨迹。
+    pub drag_path: bool,
+    /// 滚轮方向提示（录像带输入文件时）。
+    pub wheel_hint: bool,
+    /// 键鼠特效的尺寸（录制画面像素，随镜头缩放）与停留时长（毫秒）。
+    pub effect_size: u32,
+    pub effect_duration_ms: u32,
+    /// 镜头推拉平移时加运动模糊。
+    pub motion_blur: bool,
+    /// 画出录制时记下的快捷键提示（录像带按键文件时）。
+    pub keys: bool,
+    /// 按键提示的位置；None 沿用录制时的设置。
+    pub key_position: Option<KeyPosition>,
+    pub aspect: Aspect,
+    pub format: Format,
+    /// GIF 帧率（10 / 15 / 20）。
+    pub gif_fps: u32,
+    /// 剪掉开头：从这一刻（毫秒）开始输出。
+    pub trim_start_ms: f64,
+    /// 剪掉结尾：到这一刻（毫秒）为止；None 表示到结束。
+    pub trim_end_ms: Option<f64>,
+    /// 手动编辑过的缩放片段；None 表示按点击自动生成。
+    pub regions: Option<Vec<zoom::Region>>,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            zoom: true,
+            // 用户反馈 1.8× 仍嫌放得太大。按全屏等效理解（小区域录制会再减弱，见 zoom::effective_scale），
+            // 取 Recordly 自动片段常见的 1.5×。
+            zoom_scale: 1.5,
+            zoom_speed: 1.0,
+            emphasis: Emphasis::Zoom,
+            follow: true,
+            background: Background::Gradient(0),
+            padding: 0.06,
+            radius: 0.015,
+            shadow: true,
+            cursor: true,
+            cursor_scale: 1.5,
+            smooth: true,
+            bounce: true,
+            sway: true,
+            ripple: true,
+            click_colors: DEFAULT_CLICK_COLORS,
+            trail: false,
+            drag_path: false,
+            wheel_hint: false,
+            effect_size: 24,
+            effect_duration_ms: 400,
+            motion_blur: true,
+            keys: true,
+            key_position: None,
+            aspect: Aspect::Source,
+            format: Format::Mp4,
+            gif_fps: 15,
+            trim_start_ms: 0.0,
+            trim_end_ms: None,
+            regions: None,
+        }
+    }
+}
+
+impl Params {
+    /// 视频旁的参数文件：`录屏.mp4` → `录屏.polish.json`。
+    pub fn path(video: &Path) -> PathBuf {
+        video.with_extension("polish.json")
+    }
+
+    /// 读取保存的参数；不存在或损坏时用默认值。数值逐项夹到合法范围。
+    pub fn load(video: &Path) -> Self {
+        std::fs::read(Self::path(video))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Params>(&bytes).ok())
+            .map(Params::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, video: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(Self::path(video), bytes).map_err(|_| "无法保存美化参数。".to_string())
+    }
+
+    fn sanitized(self) -> Self {
+        let finite = |v: f64, lo: f64, hi: f64, fallback: f64| if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+        let defaults = Self::default();
+        Self {
+            zoom_scale: finite(self.zoom_scale, 1.0, 4.0, defaults.zoom_scale),
+            zoom_speed: finite(self.zoom_speed, 0.3, 2.0, defaults.zoom_speed),
+            padding: finite(self.padding, 0.0, 0.25, defaults.padding),
+            radius: finite(self.radius, 0.0, 0.1, defaults.radius),
+            cursor_scale: finite(self.cursor_scale, 0.5, 4.0, defaults.cursor_scale),
+            gif_fps: self.gif_fps.clamp(5, 30),
+            effect_size: self.effect_size.clamp(8, 96),
+            effect_duration_ms: self.effect_duration_ms.clamp(100, 5000),
+            trim_start_ms: finite(self.trim_start_ms, 0.0, f64::MAX, 0.0),
+            trim_end_ms: self.trim_end_ms.filter(|v| v.is_finite() && *v > 0.0),
+            ..self
+        }
+    }
+
+    /// 实际保留的时段（毫秒）：结尾不早于开头 + [`MIN_TRIMMED_MS`]，否则忽略结尾裁剪。
+    pub fn trim(&self, duration_ms: f64) -> (f64, f64) {
+        let start = self.trim_start_ms.clamp(0.0, (duration_ms - MIN_TRIMMED_MS).max(0.0));
+        let end = self.trim_end_ms.filter(|end| *end >= start + MIN_TRIMMED_MS).map_or(duration_ms, |end| end.min(duration_ms));
+        (start, end.max(start))
+    }
+
+    /// 输出画布尺寸（偶数）：按比例扩展录制画面的一边，GIF 再等比缩到不超过 [`GIF_MAX_WIDTH`]。
+    pub fn canvas(&self, source: (u32, u32)) -> (u32, u32) {
+        let (sw, sh) = (f64::from(source.0.max(2)), f64::from(source.1.max(2)));
+        let (mut w, mut h) = match self.aspect.ratio() {
+            None => (sw, sh),
+            Some((a, b)) => {
+                let ratio = f64::from(a) / f64::from(b);
+                if sw / sh > ratio { (sw, sw / ratio) } else { (sh * ratio, sh) }
+            }
+        };
+        if self.format == Format::Gif && w > f64::from(GIF_MAX_WIDTH) {
+            h *= f64::from(GIF_MAX_WIDTH) / w;
+            w = f64::from(GIF_MAX_WIDTH);
+        }
+        let even = |v: f64| ((v.round() as u32).max(2) + 1) & !1;
+        (even(w), even(h))
+    }
+
+    /// 实际使用的缩放片段：关闭缩放时为空；手动编辑过就用编辑结果（整理后），否则按点击自动生成。
+    pub fn zoom_regions(&self, track: &Track, duration_ms: f64) -> Vec<zoom::Region> {
+        if !self.zoom {
+            return Vec::new();
+        }
+        match &self.regions {
+            Some(edited) => {
+                let mut regions = edited.clone();
+                zoom::normalize(&mut regions, (f64::from(track.width), f64::from(track.height)), duration_ms);
+                regions
+            }
+            None => zoom::suggest(track, self.zoom_scale),
+        }
+    }
+}
+
+/// 逐帧绘制美化画面：镜头、光标平滑与倾斜都是按时间推进的状态，必须按时间顺序调用。
+/// 导出与预览共用，保证预览与成品一致。
+pub struct Renderer<'a> {
+    params: Params,
+    track: &'a Track,
+    regions: Vec<zoom::Region>,
+    composer: compose::Composer,
+    sampler: cursor::Sampler<'a>,
+    camera: camera::Camera,
+    motion: cursor::Motion,
+    source: (f64, f64),
+    /// 上一帧的视野，用于运动模糊。
+    last_view: Option<camera::View>,
+    /// 聚光模式的淡入淡出程度与当前半径（录制画面像素）。
+    spotlight: Fade,
+    spotlight_radius: f64,
+}
+
+/// 按参数与宽度上限准备背景、阴影与画面位置。
+fn composer_for(track: &Track, params: &Params, max_width: u32) -> compose::Composer {
+    let size = (track.width, track.height);
+    let (mut w, mut h) = params.canvas(size);
+    if w > max_width.max(2) {
+        h = ((u64::from(h) * u64::from(max_width) / u64::from(w)) as u32 + 1) & !1;
+        w = (max_width + 1) & !1;
+    }
+    compose::Composer::fit((w, h.max(2)), size, params)
+}
+
+/// 聚光淡入淡出：临界阻尼弹簧，约 0.5 秒到位（乘缩放速度）。
+struct Fade {
+    level: f64,
+    velocity: f64,
+    t_ms: f64,
+}
+
+impl Fade {
+    fn advance(&mut self, t_ms: f64, target: f64, speed: f64) -> f64 {
+        let omega = 9.0 * speed.clamp(0.3, 2.0);
+        let steps = (t_ms - self.t_ms).max(0.0).floor() as u64;
+        for _ in 0..steps.min(600_000) {
+            let a = omega * omega * (target - self.level) - 2.0 * omega * self.velocity;
+            self.velocity += a * 0.001;
+            self.level = (self.level + self.velocity * 0.001).clamp(0.0, 1.0);
+        }
+        self.t_ms += steps as f64;
+        self.level
+    }
+}
+
+/// 移动尾迹的取样间隔（毫秒）。
+const TRAIL_STEP_MS: f64 = 8.0;
+
+/// 运动模糊：视野边缘在一帧内移动超过这么多输出像素才模糊；每 2 像素一个采样，最多 8 个。
+const BLUR_THRESHOLD: f64 = 2.0;
+const BLUR_SAMPLES: usize = 8;
+
+/// 快门打开半帧：在上一帧与本帧视野的中点到本帧之间均匀取样。
+fn shutter_views(previous: camera::View, current: camera::View, size: (f64, f64), inner_width: f64) -> Vec<camera::View> {
+    let (a, b) = (previous.rect(size), current.rect(size));
+    let k = inner_width / b.2;
+    let moved = [(a.0 - b.0), (a.1 - b.1), (a.0 + a.2 - b.0 - b.2), (a.1 + a.3 - b.1 - b.3)]
+        .iter()
+        .fold(0.0f64, |m, d| m.max(d.abs()))
+        * k
+        / 2.0;
+    if moved < BLUR_THRESHOLD {
+        return vec![current];
+    }
+    let n = ((moved / BLUR_THRESHOLD).ceil() as usize).clamp(2, BLUR_SAMPLES);
+    (0..n)
+        .map(|i| {
+            let u = 0.5 + 0.5 * i as f64 / (n - 1) as f64;
+            let lerp = |x: f64, y: f64| x + (y - x) * u;
+            camera::View {
+                center: (lerp(previous.center.0, current.center.0), lerp(previous.center.1, current.center.1)),
+                scale: lerp(previous.scale, current.scale),
+            }
+        })
+        .collect()
+}
+
+/// 推进到某一时刻后的镜头与光标状态。
+struct Moment {
+    state: Option<cursor::Sample>,
+    smoothed: (f64, f64),
+    tilt: f64,
+    view: camera::View,
+    /// 聚光：（圆心，半径，强度），录制画面像素；推近模式为 None。
+    spotlight: Option<((f64, f64), f64, f64)>,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(track: &'a Track, params: &Params) -> Self {
+        Self::with_max_width(track, params, u32::MAX)
+    }
+
+    /// 输出宽度超过 `max_width` 时等比缩小（实时播放用较小的画面保持流畅）。
+    pub fn with_max_width(track: &'a Track, params: &Params, max_width: u32) -> Self {
+        Self::with_composer(track, params, composer_for(track, params, max_width))
+    }
+
+    /// 使用已经准备好的背景与阴影（拖动时连续取帧，设置不变就不必每帧重算）。
+    fn with_composer(track: &'a Track, params: &Params, composer: compose::Composer) -> Self {
+        let size = (track.width, track.height);
+        let end = track.records.last().map_or(f64::MAX, |r| f64::from(r.t_ms));
+        Self {
+            params: params.clone(),
+            track,
+            regions: params.zoom_regions(track, end.max(1.0)),
+            composer,
+            sampler: cursor::Sampler::new(track),
+            camera: camera::Camera::with_speed(size.0, size.1, params.zoom_speed),
+            motion: cursor::Motion::new(),
+            source: (f64::from(size.0), f64::from(size.1)),
+            last_view: None,
+            spotlight: Fade { level: 0.0, velocity: 0.0, t_ms: 0.0 },
+            spotlight_radius: 0.0,
+        }
+    }
+
+    pub fn regions(&self) -> &[zoom::Region] {
+        &self.regions
+    }
+
+    fn advance(&mut self, t_ms: f64) -> Moment {
+        let state = self.sampler.at(t_ms);
+        let (smoothed, tilt) = match state {
+            Some(s) => self.motion.advance(t_ms, s.position, self.params.smooth, self.params.sway),
+            None => (self.source, 0.0),
+        };
+        let spotlight_mode = self.params.emphasis == Emphasis::Spotlight;
+        // 聚光模式镜头不动；片段只决定何时照亮、照多大。
+        let camera_regions: &[zoom::Region] = if spotlight_mode { &[] } else { &self.regions };
+        let view = self.camera.advance(t_ms, camera_regions, state.map(|_| smoothed), self.params.follow);
+        let spotlight = spotlight_mode.then(|| {
+            let active = self.regions.iter().find(|r| (r.start_ms..r.end_ms).contains(&t_ms));
+            if let Some(region) = active {
+                // 半径取该片段推近时视野的一半左右：倍率越大，照亮的范围越小。
+                self.spotlight_radius = self.source.0.min(self.source.1) / (2.0 * region.scale) * 0.75;
+            }
+            let level = self.spotlight.advance(t_ms, if active.is_some() { 1.0 } else { 0.0 }, self.params.zoom_speed);
+            let center = active.filter(|_| state.is_none()).map_or(smoothed, |r| r.focus);
+            (center, self.spotlight_radius, level)
+        });
+        Moment { state, smoothed, tilt, view, spotlight }
+    }
+
+    /// 只推进状态不绘制（预览跳到某一时刻前，按帧间隔追上镜头与光标）。
+    pub fn skip_to(&mut self, t_ms: f64) {
+        self.last_view = Some(self.advance(t_ms).view);
+    }
+
+    /// 绘制 `t_ms` 时刻的一帧，`image` 为该时刻的录制画面。
+    pub fn render(&mut self, t_ms: f64, image: &BgraImage) -> BgraImage {
+        let Moment { state, smoothed, tilt, view, spotlight } = self.advance(t_ms);
+        let previous = self.last_view.replace(view);
+        let (source, composer, params) = (self.source, &self.composer, &self.params);
+        let (width, height) = composer.layout.canvas;
+        let mut frame = BgraImage::new(width, height);
+        match previous.filter(|_| params.motion_blur) {
+            Some(previous) => composer.render_views(image, &shutter_views(previous, view, source, composer.layout.inner.2), &mut frame),
+            None => composer.render(image, &view, &mut frame),
+        }
+        let zoom = composer.layout.inner.2 / view.rect(source).2;
+        if let Some((center, radius, strength)) = spotlight {
+            let at = composer.layout.to_output(&view, source, center);
+            composer.draw_spotlight(&mut frame, at, radius * composer.layout.inner.2 / source.0, strength);
+        }
+        // 光标移出录制画面（去点控制条、其他屏幕）时不画，不压在外框背景上。
+        let inside = |s: &cursor::Sample| (0.0..source.0).contains(&s.position.0) && (0.0..source.1).contains(&s.position.1);
+        // 键鼠特效画在录制画面坐标上，随镜头一起缩放平移；尺寸单位为录制画面像素。
+        let span = f64::from(params.effect_duration_ms.max(1));
+        let size = f64::from(params.effect_size);
+        let [left_color, right_color, double_color] = params.click_colors;
+        let output = |point: (f64, f64)| composer.layout.to_output(&view, source, point);
+        if params.trail || params.drag_path {
+            // 最近一段停留时长内的光标路径，越旧越淡；按住左键的部分画成拖动轨迹。
+            let steps = (span / TRAIL_STEP_MS).ceil().max(1.0) as usize;
+            let mut previous: Option<((f64, f64), bool)> = None;
+            for i in 0..=steps {
+                let at = t_ms - span + span * i as f64 / steps as f64;
+                let sample = (at >= 0.0).then(|| self.sampler.at(at)).flatten().filter(|s| !s.hidden && inside(s));
+                let point = sample.map(|s| (if i == steps { smoothed } else { s.position }, s.pressed));
+                if let (Some((from, held)), Some((to, pressed))) = (previous, point) {
+                    let dragging = held && pressed;
+                    if if dragging { params.drag_path } else { params.trail } {
+                        let alpha = 0.85 * (at - (t_ms - span)) / span;
+                        let (width, color) = if dragging { ((size / 6.0).max(3.0), right_color) } else { ((size / 12.0).max(1.5), left_color) };
+                        composer.draw_segment(&mut frame, output(from), output(to), width * zoom, color, alpha);
+                    }
+                }
+                previous = point;
+            }
+        }
+        if let Some(input) = self.track.input.as_ref().filter(|_| params.wheel_hint) {
+            // 滚轮：滚动处的箭头，向上滚指向上方。
+            for wheel in input.wheels.iter().filter(|w| (0.0..span).contains(&(t_ms - f64::from(w.t_ms)))) {
+                let alpha = 0.85 * (1.0 - (t_ms - f64::from(wheel.t_ms)) / span);
+                let (x, y) = output((f64::from(wheel.x), f64::from(wheel.y)));
+                let step = size / 2.0 * zoom;
+                let direction = if wheel.delta > 0 { -1.0 } else { 1.0 };
+                let tip = (x, y + direction * step);
+                let width = (size / 10.0).max(2.0) * zoom;
+                composer.draw_segment(&mut frame, (x, y - direction * step), tip, width, left_color, alpha);
+                composer.draw_segment(&mut frame, tip, (x - step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
+                composer.draw_segment(&mut frame, tip, (x + step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
+            }
+        }
+        if params.ripple {
+            if let Some((since, at, click)) = self.sampler.last_click(t_ms) {
+                let center = output(at);
+                let progress = since / span;
+                let color = match click {
+                    cursor::Click::Left => left_color,
+                    cursor::Click::Right => right_color,
+                    cursor::Click::Double => double_color,
+                };
+                composer.draw_ripple(&mut frame, center, progress, size * zoom, color);
+                if click == cursor::Click::Double {
+                    composer.draw_ripple(&mut frame, center, progress, size * 0.65 * zoom, color);
+                }
+            }
+        }
+        if let Some(state) = state.filter(|s| params.cursor && !s.hidden && inside(s)) {
+            if let Some(shape) = self.track.shapes.get(usize::from(state.shape)) {
+                let press = self.sampler.last_press(t_ms).map(|(since, _)| since);
+                let bounce = if params.bounce { press.map_or(1.0, cursor::bounce) } else { 1.0 };
+                let at = composer.layout.to_output(&view, source, smoothed);
+                composer.draw_cursor(&mut frame, shape, at, params.cursor_scale * zoom * bounce, tilt);
+            }
+        }
+        // 按键提示画在整幅成品的角落，不随镜头缩放；尺寸按成品与录制画面的宽度比例换算。
+        if let Some(input) = self.track.input.as_ref().filter(|_| params.keys) {
+            let scaled = ((size * f64::from(width) / source.0).round() as u32).max(1);
+            let style = InputTrack::key_style(scaled, params.effect_duration_ms, params.key_position.unwrap_or(input.position));
+            let pts = (t_ms * 10_000.0) as i64;
+            let window = i64::from(style.duration_ms) * 10_000;
+            let visible = input
+                .keys
+                .iter()
+                .map(|k| (i64::from(k.t_ms) * 10_000, k.label.as_str()))
+                .filter(|(at, _)| *at <= pts && pts - at < window);
+            compositor::draw_keys(&mut frame, visible, pts, style);
+        }
+        frame
+    }
+}
+
+/// 美化窗口需要的概要：时长（毫秒）、录制画面尺寸与按当前参数实际使用的缩放片段。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub duration_ms: f64,
+    pub size: (u32, u32),
+    pub regions: Vec<zoom::Region>,
+}
+
+/// 读取时长与缩放区间，不解码画面。
+pub fn summary(video: &Path, params: &Params) -> Result<Summary, String> {
+    let track = read_track(video)?;
+    let decoder = Decoder::open(video, (track.width, track.height))?;
+    let duration_ms = decoder
+        .duration()
+        .map(|d| d as f64 / 10_000.0)
+        .or_else(|| track.records.last().map(|r| f64::from(r.t_ms)))
+        .unwrap_or(0.0);
+    let regions = params.zoom_regions(&track, duration_ms);
+    Ok(Summary { duration_ms, size: (track.width, track.height), regions })
+}
+
+/// `t_ms` 时刻光标在录制画面中的位置（在当前时刻添加缩放时作为焦点）；没有数据时为画面中心。
+pub fn cursor_at(video: &Path, t_ms: f64) -> Result<(f64, f64), String> {
+    let track = read_track(video)?;
+    let center = (f64::from(track.width) / 2.0, f64::from(track.height) / 2.0);
+    let sample = cursor::Sampler::new(&track).at(t_ms);
+    Ok(sample.map_or(center, |s| {
+        (s.position.0.clamp(0.0, f64::from(track.width)), s.position.1.clamp(0.0, f64::from(track.height)))
+    }))
+}
+
+/// 预览 `t_ms` 时刻的美化画面：按 60 帧间隔推进镜头与光标到该时刻（与导出一致），
+/// 再定位解码这一帧绘制。只解码目标附近的画面，长录像也能很快出图。
+pub fn preview(video: &Path, params: &Params, t_ms: f64) -> Result<BgraImage, String> {
+    let track = read_track(video)?;
+    let mut decoder = Decoder::open(video, (track.width, track.height))?;
+    render_at(&track, &mut decoder, params, t_ms, u32::MAX)
+}
+
+/// 拖动时间条时连续取画面：光标轨道与解码器只打开一次，画面按播放尺寸（[`playback::MAX_WIDTH`]）绘制。
+///
+/// 向后拖动不远时接着当前位置往下解码，不再定位；需要定位时先把落到的关键帧画出来（立刻有反馈），
+/// 再解码到目标帧。新的位置到来时放弃手头的解码（`cancelled` 返回 true），从已解码到的位置继续。
+pub struct Scrubber {
+    track: Track,
+    decoder: Decoder,
+    /// 解码器最后交出的画面时刻；None 表示必须重新定位。
+    position: Option<f64>,
+    /// 上次的参数与对应的背景、阴影：参数不变时直接复用。
+    composer: Option<(Params, compose::Composer)>,
+}
+
+/// 不定位、直接往下解码的最大距离（毫秒）：约一个关键帧间隔。
+const SCRUB_FORWARD_MS: f64 = 1500.0;
+
+impl Scrubber {
+    pub fn open(video: &Path) -> Result<Self, String> {
+        let track = read_track(video)?;
+        let decoder = Decoder::open(video, (track.width, track.height))?;
+        Ok(Self { track, decoder, position: None, composer: None })
+    }
+
+    /// 取 `t_ms` 时刻的画面。`interim` 收到定位后的第一帧（关键帧）；`cancelled` 为 true 时放弃并返回 None。
+    pub fn frame(
+        &mut self,
+        params: &Params,
+        t_ms: f64,
+        mut interim: impl FnMut(f64, BgraImage),
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<(f64, BgraImage)>, String> {
+        let step = 1000.0 / f64::from(self.decoder.fps().unwrap_or(60));
+        let end = self.decoder.duration().map_or(f64::MAX, |d| d as f64 / 10_000.0 - step);
+        let target = t_ms.min(end).max(0.0);
+        if self.composer.as_ref().is_none_or(|(cached, _)| cached != params) {
+            self.composer = Some((params.clone(), composer_for(&self.track, params, playback::MAX_WIDTH)));
+        }
+        let Some((_, composer)) = self.composer.as_ref() else { unreachable!("刚准备好") };
+        let render = |track: &Track, at: f64, image: &BgraImage| {
+            let mut renderer = Renderer::with_composer(track, params, composer.clone());
+            let mut t = 0.0;
+            while t + step < at {
+                renderer.skip_to(t);
+                t += step;
+            }
+            renderer.render(at, image)
+        };
+        let seeking = !self.position.is_some_and(|p| target + step / 2.0 >= p && target - p <= SCRUB_FORWARD_MS);
+        let skip_before = ((target - 1.5 * step) * 10_000.0) as i64;
+        if seeking {
+            // 定位后的第一帧（关键帧）要画出来，之后再跳过。
+            self.decoder.seek((target * 10_000.0) as i64)?;
+            self.decoder.skip_video_before(i64::MIN);
+            self.position = None;
+        } else {
+            self.decoder.skip_video_before(skip_before);
+        }
+        let mut first = seeking;
+        let mut last: Option<(f64, BgraImage)> = None;
+        loop {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Some(packet) = self.decoder.next()? else {
+                // 到结尾：用最后一帧，下次重新定位。
+                self.position = None;
+                return Ok(last.map(|(at, image)| (at, render(&self.track, at, &image))));
+            };
+            let Packet::Video { pts, image } = packet else { continue };
+            let at = pts as f64 / 10_000.0;
+            self.position = Some(at);
+            if at + step / 2.0 >= target {
+                return Ok(Some((at, render(&self.track, at, &image))));
+            }
+            if first {
+                first = false;
+                interim(at, render(&self.track, at, &image));
+                // 关键帧之后到目标前一帧半以前的画面不做颜色转换。
+                self.decoder.skip_video_before(skip_before);
+            }
+            last = Some((at, image));
+        }
+    }
+}
+
+/// 绘制 `t_ms` 时刻的一帧，宽度不超过 `max_width`。定位落在目标之前的关键帧，向后解码到不早于目标前半帧的
+/// 第一帧；目标前一帧半以前的画面不做颜色转换。越过结尾时用最后一帧。
+fn render_at(track: &Track, decoder: &mut Decoder, params: &Params, t_ms: f64, max_width: u32) -> Result<BgraImage, String> {
+    let mut renderer = Renderer::with_max_width(track, params, max_width);
+    let step = 1000.0 / f64::from(decoder.fps().unwrap_or(60));
+    // 不能定位到结尾之后：夹到最后一帧。
+    let end = decoder.duration().map_or(f64::MAX, |d| d as f64 / 10_000.0 - step);
+    let target = t_ms.min(end).max(0.0);
+    let mut t = 0.0;
+    while t + step < target {
+        renderer.skip_to(t);
+        t += step;
+    }
+    let mut decode = |skip_before: f64| -> Result<Option<(f64, BgraImage)>, String> {
+        decoder.seek((target * 10_000.0) as i64)?;
+        decoder.skip_video_before((skip_before * 10_000.0) as i64);
+        let mut last = None;
+        while let Some(packet) = decoder.next()? {
+            if let Packet::Video { pts, image } = packet {
+                let at = pts as f64 / 10_000.0;
+                if at + step / 2.0 >= target {
+                    return Ok(Some((at, image)));
+                }
+                last = Some((at, image));
+            }
+        }
+        Ok(last)
+    };
+    // 帧时间不规则时可能全被跳过，再不跳过地解码一次。
+    let found = match decode(target - 1.5 * step)? {
+        Some(found) => Some(found),
+        None => decode(f64::MIN)?,
+    };
+    let (at, image) = found.ok_or("录屏文件没有可用的视频帧。")?;
+    Ok(renderer.render(at, &image))
+}
+
+/// 读取光标轨道，并载入同名的按键文件（没有或损坏时不画按键提示）。
+fn read_track(video: &Path) -> Result<Track, String> {
+    let mut track = Track::read(&sidecar_path(video)).map_err(|_| "这段录像没有光标轨道，请开启“美化录制”后重新录制。".to_string())?;
+    track.input = InputTrack::read(&input_track::sidecar_path(video)).ok();
+    Ok(track)
+}
+
+/// 这段录像记下的按键与滚轮；没有输入文件时为 None（美化窗口据此显示按键与滚轮提示选项）。
+pub fn recorded_input(video: &Path) -> Option<InputTrack> {
+    InputTrack::read(&input_track::sidecar_path(video)).ok()
+}
+
+/// 失败或取消时删除未完成的输出。
+struct Partial(Option<PathBuf>);
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 编码线程收到的工作，按解码顺序排列。
+enum Job {
+    Video { pts: i64, image: BgraImage },
+    Audio(AudioPacket),
+}
+
+/// 美化导出 `video`，返回成品路径。`progress` 收到 0–1 的进度；`cancel` 置位后尽快停止并清理。
+///
+/// 解码、合成、编码分三个线程流水线进行，彼此之间各有两三帧的有界队列：最慢的一段决定整体速度，
+/// 内存占用恒定。解码器与编码器的 COM 对象各自只在创建它们的线程上使用。
+pub fn export(
+    video: &Path,
+    params: &Params,
+    preference: EncodingPreference,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f64),
+) -> Result<PathBuf, String> {
+    let track = read_track(video)?;
+    let size = (track.width, track.height);
+    let canvas = params.canvas(size);
+    let gif = params.format == Format::Gif;
+    let extension = if gif { "gif" } else { "mp4" };
+    let output = available_output(video, extension);
+    let partial_path = output.with_file_name(format!(
+        ".{}.{}.partial.{extension}",
+        output.file_stem().and_then(|s| s.to_str()).unwrap_or("polished"),
+        std::process::id()
+    ));
+    let mut partial = Partial(Some(partial_path.clone()));
+    let (meta_tx, meta_rx) = std::sync::mpsc::sync_channel::<Result<(u32, Option<i64>, bool), String>>(1);
+    let (packet_tx, packet_rx) = std::sync::mpsc::sync_channel::<Result<Packet, String>>(3);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(2);
+    let (encoder_meta_tx, encoder_meta_rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
+    let result = std::thread::scope(|scope| -> Result<(), String> {
+        // 解码线程：先报告帧率、时长与是否有音轨，再逐段送出数据；接收端放弃时结束。
+        scope.spawn(move || {
+            let mut decoder = match Decoder::open(video, size) {
+                Ok(decoder) => decoder,
+                Err(error) => {
+                    let _ = meta_tx.send(Err(error));
+                    return;
+                }
+            };
+            if meta_tx.send(Ok((decoder.fps().unwrap_or(60), decoder.duration(), decoder.has_audio()))).is_err() {
+                return;
+            }
+            while let Some(next) = decoder.next().transpose() {
+                let failed = next.is_err();
+                if packet_tx.send(next).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        // 编码线程：收到帧率与音轨信息后创建编码器，按顺序写入；返回封装结果。
+        let target = partial_path.as_path();
+        let encoding = scope.spawn(move || -> Result<(), String> {
+            let Ok((fps, audio)) = encoder_meta_rx.recv() else {
+                return Ok(());
+            };
+            let fps = if gif { params.gif_fps } else { fps };
+            let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: canvas.0, height: canvas.1 });
+            config.fps = fps;
+            // 重新编码会再损失一次画质，按“高”档码率输出。
+            config.quality = RecordingQuality::High;
+            let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
+            let create = |preference| {
+                encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), preference, format, audio && !gif)
+            };
+            let mut encoder = match create(preference) {
+                Err(_) if preference == EncodingPreference::Auto => create(EncodingPreference::Software)?,
+                result => result?,
+            };
+            let frame_duration = 10_000_000 / i64::from(fps.max(1));
+            let mut end = 0i64;
+            for job in job_rx {
+                match job {
+                    Job::Video { pts, image } => {
+                        encoder.push(&image, pts)?;
+                        end = end.max(pts + frame_duration);
+                    }
+                    Job::Audio(packet) => encoder.push_audio(&packet)?,
+                }
+            }
+            if end == 0 {
+                return Err("录屏文件没有可用的视频帧。".into());
+            }
+            encoder.finish(end)
+        });
+
+        let composed = (|| -> Result<(), String> {
+            let (fps, total, audio) = meta_rx.recv().map_err(|_| "无法读取录屏文件。".to_string())??;
+            let total = total.or_else(|| track.records.last().map(|r| i64::from(r.t_ms) * 10_000)).filter(|d| *d > 0);
+            // 裁剪：开头之前的帧只推进镜头与光标；到结尾即停止读取。音视频统一减去开头时间。
+            let (trim_start, trim_end) = params.trim(total.map_or(f64::MAX / 4.0, |d| d as f64 / 10_000.0));
+            let offset = (trim_start * 10_000.0) as i64;
+            let end_pts = (trim_end * 10_000.0) as i64;
+            let total = total.map(|d| d.min(end_pts) - offset).filter(|d| *d > 0);
+            let rate = i64::from(crate::recording::audio::RATE);
+            let (audio_from, audio_to) = (offset * rate / 10_000_000, end_pts.saturating_mul(rate) / 10_000_000);
+            // 已解码的音频样本帧数（原片时间轴）。
+            let mut decoded_frames = 0i64;
+            let _ = encoder_meta_tx.send((fps, audio));
+            let mut renderer = Renderer::new(&track, params);
+            let mut audio_frames = 0i64;
+            // GIF 按目标帧率分时段取帧；跳过的帧只推进镜头与光标状态。
+            let mut last_slot: Option<i64> = None;
+            for packet in &packet_rx {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消美化导出。".into());
+                }
+                let job = match packet? {
+                    Packet::Audio { samples } => {
+                        if gif || samples.is_empty() || samples.len() % CHANNELS != 0 {
+                            continue;
+                        }
+                        // 只保留裁剪时段内的样本。
+                        let frames = (samples.len() / CHANNELS) as i64;
+                        let (first, last) = (decoded_frames, decoded_frames + frames);
+                        decoded_frames = last;
+                        let (keep_from, keep_to) = (first.max(audio_from), last.min(audio_to));
+                        if keep_to <= keep_from {
+                            continue;
+                        }
+                        let samples = samples[((keep_from - first) as usize) * CHANNELS..((keep_to - first) as usize) * CHANNELS].to_vec();
+                        let count = (samples.len() / CHANNELS) as i64;
+                        let pts = sample_time(audio_frames);
+                        let duration = sample_time(audio_frames + count) - pts;
+                        audio_frames += count;
+                        Job::Audio(AudioPacket { pts, duration, samples })
+                    }
+                    Packet::Video { pts, image } => {
+                        let t_ms = pts as f64 / 10_000.0;
+                        if pts >= end_pts {
+                            break;
+                        }
+                        if pts < offset {
+                            renderer.skip_to(t_ms);
+                            continue;
+                        }
+                        let source_pts = pts;
+                        let pts = pts - offset;
+                        if gif {
+                            let slot = pts * i64::from(params.gif_fps) / 10_000_000;
+                            if last_slot.is_some_and(|last| slot <= last) {
+                                renderer.skip_to(t_ms);
+                                continue;
+                            }
+                            last_slot = Some(slot);
+                        }
+                        let frame = renderer.render(source_pts as f64 / 10_000.0, &image);
+                        if let Some(total) = total {
+                            progress((pts as f64 / total as f64).clamp(0.0, 1.0));
+                        }
+                        Job::Video { pts, image: frame }
+                    }
+                };
+                // 编码线程提前失败时发送会失败，下面取它的错误。
+                if job_tx.send(job).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        // 关闭队列让编码线程收尾（未收到帧率时直接退出）；取消或出错时也先等它释放文件，再由 Partial 删除。
+        drop(encoder_meta_tx);
+        drop(job_tx);
+        drop(packet_rx);
+        let encoded = encoding.join().map_err(|_| "美化导出编码线程异常退出。".to_string())?;
+        composed?;
+        encoded
+    });
+    result?;
+    std::fs::rename(&partial_path, &output).map_err(|_| "无法保存美化后的视频。".to_string())?;
+    partial.0 = None;
+    progress(1.0);
+    Ok(output)
+}
+
+/// `录屏.mp4` → `录屏-polished.mp4`；已存在时依次尝试 `录屏-polished (2).mp4`……
+pub fn available_path(video: &Path) -> PathBuf {
+    available_output(video, "mp4")
+}
+
+/// 同 [`available_path`]，扩展名可为 `mp4` 或 `gif`。
+pub fn available_output(video: &Path, extension: &str) -> PathBuf {
+    let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
+    let candidate = |n: u32| {
+        let name = if n == 1 { format!("{stem}-polished.{extension}") } else { format!("{stem}-polished ({n}).{extension}") };
+        video.with_file_name(name)
+    };
+    (1..1000).map(candidate).find(|p| !p.exists()).unwrap_or_else(|| candidate(1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_name_avoids_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("录屏.mp4");
+        assert_eq!(available_path(&video).file_name().unwrap(), "录屏-polished.mp4");
+        std::fs::write(dir.path().join("录屏-polished.mp4"), b"").unwrap();
+        assert_eq!(available_path(&video).file_name().unwrap(), "录屏-polished (2).mp4");
+    }
+
+    #[test]
+    fn missing_track_explains_how_to_record_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = export(&dir.path().join("a.mp4"), &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {})
+            .unwrap_err();
+        assert!(error.contains("美化录制"));
+    }
+
+    /// 用录制编码器生成带声音的测试视频与光标轨道（含两次点击）。
+    #[cfg(windows)]
+    fn sample_recording(dir: &Path, size: (u32, u32), fps: u32, seconds: u32) -> PathBuf {
+        use crate::recording::cursor_track::{CursorShape, RawSample, BUTTON_LEFT};
+        let video = dir.join("录屏.mp4");
+        let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: size.0, height: size.1 });
+        config.fps = fps;
+        let mut encoder = encoder::create(&video, size.0, size.1, fps, config.target_bitrate(), EncodingPreference::Auto, OutputFormat::Mp4, true).unwrap();
+        let frames = i64::from(fps * seconds);
+        let step = 10_000_000 / i64::from(fps);
+        let mut image = BgraImage::new(size.0, size.1);
+        for i in 0..frames {
+            for (n, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+                let x = (n as u32 % size.0) as i64;
+                let v = ((x + i * 4) % 256) as u8;
+                pixel.copy_from_slice(&[v, 255 - v, 128, 255]);
+            }
+            encoder.push(&image, i * step).unwrap();
+            // 每帧配一段 PCM，保持音轨连续。
+            let (start, count) = (sample_time_frames(i, fps), sample_time_frames(i + 1, fps) - sample_time_frames(i, fps));
+            let samples = vec![0i16; count as usize * CHANNELS];
+            encoder.push_audio(&AudioPacket { pts: sample_time(start), duration: sample_time(start + count) - sample_time(start), samples }).unwrap();
+        }
+        encoder.finish(frames * step).unwrap();
+        drop(encoder);
+        let ms = |t: i64| t * 10_000;
+        let raw = |t, x, y, buttons| RawSample { source_time: ms(t), x, y, buttons, shape: 0 };
+        let samples = [
+            raw(0, 10, 10, 0),
+            raw(500, 60, 40, 0),
+            raw(600, 60, 40, BUTTON_LEFT),
+            raw(650, 60, 40, 0),
+            raw(1200, 200, 150, 0),
+            raw(1300, 200, 150, BUTTON_LEFT),
+            raw(1350, 200, 150, 0),
+            // 真实轨道每 100 ms 至少一条心跳，一直记到停止录制。
+            raw(i64::from(seconds) * 1000 - 20, 200, 150, 0),
+        ];
+        let arrow = CursorShape { width: 8, height: 8, hotspot: (0, 0), rgba: [255, 255, 255, 255].repeat(64) };
+        Track::build(&samples, vec![arrow], size, (0, 0), Some).write(&sidecar_path(&video)).unwrap();
+        video
+    }
+
+    #[cfg(windows)]
+    fn sample_time_frames(frame: i64, fps: u32) -> i64 {
+        frame * i64::from(crate::recording::audio::RATE) / i64::from(fps)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exports_polished_video_with_same_frames_and_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        let mut last = 0.0;
+        let output = export(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |p| {
+            assert!(p >= last, "进度只增不减");
+            last = p;
+        })
+        .unwrap();
+        assert_eq!(output.file_name().unwrap(), "录屏-polished.mp4");
+        assert_eq!(last, 1.0);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("partial")).collect();
+        assert!(leftovers.is_empty(), "不留临时文件");
+        let mut decoder = Decoder::open(&output, (320, 240)).unwrap();
+        assert!(decoder.has_audio());
+        let (mut frames, mut audio) = (0, 0usize);
+        while let Some(packet) = decoder.next().unwrap() {
+            match packet {
+                Packet::Video { image, .. } => {
+                    assert_eq!(image.dimensions(), (320, 240));
+                    frames += 1;
+                }
+                Packet::Audio { samples } => audio += samples.len(),
+            }
+        }
+        assert!((58..=61).contains(&frames), "帧数与原片一致：{frames}");
+        let seconds = audio as f64 / CHANNELS as f64 / f64::from(crate::recording::audio::RATE);
+        assert!((seconds - 2.0).abs() < 0.1, "音频时长与原片一致：{seconds}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn playback_streams_scaled_frames_in_order_and_stops_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (1280, 720), 30, 2);
+        let playback = playback::Playback::start(&video, &Params::default(), 500.0, 1500.0);
+        let started = std::time::Instant::now();
+        let mut times = Vec::new();
+        loop {
+            match playback.next(std::time::Duration::from_secs(10)) {
+                playback::Poll::Frame(at, image) => {
+                    assert_eq!(image.width, playback::MAX_WIDTH, "播放画面限宽");
+                    times.push(at);
+                }
+                playback::Poll::Failed(error) => panic!("{error}"),
+                playback::Poll::Waiting => panic!("等待超时"),
+                playback::Poll::Finished => break,
+            }
+        }
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "按时间顺序");
+        assert!(times.first().is_some_and(|t| (*t - 500.0).abs() < 50.0) && times.iter().all(|t| *t < 1500.0));
+        // 1 秒内容按真实时间节奏播放（调试版绘制慢时会跳帧，但不会比实时快）。
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        // 中途丢弃立即停止。
+        let early = playback::Playback::start(&video, &Params::default(), 0.0, 2000.0);
+        let _ = early.next(std::time::Duration::from_secs(10));
+        drop(early);
+    }
+
+    #[test]
+    fn trim_keeps_a_valid_range() {
+        let params = |start, end| Params { trim_start_ms: start, trim_end_ms: end, ..Params::default() };
+        assert_eq!(params(0.0, None).trim(10_000.0), (0.0, 10_000.0));
+        assert_eq!(params(1000.0, Some(8000.0)).trim(10_000.0), (1000.0, 8000.0));
+        assert_eq!(params(1000.0, Some(1200.0)).trim(10_000.0), (1000.0, 10_000.0), "过短的结尾裁剪忽略");
+        assert_eq!(params(99_000.0, None).trim(10_000.0), (9500.0, 10_000.0), "开头不能越过结尾");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trimmed_export_keeps_only_the_chosen_span_with_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (160, 120), 30, 3);
+        let params = Params { trim_start_ms: 500.0, trim_end_ms: Some(2000.0), ..Params::default() };
+        let output = export(&video, &params, EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        let mut decoder = Decoder::open(&output, (160, 120)).unwrap();
+        let (mut frames, mut first, mut audio) = (0, None, 0usize);
+        while let Some(packet) = decoder.next().unwrap() {
+            match packet {
+                Packet::Video { pts, .. } => {
+                    first.get_or_insert(pts);
+                    frames += 1;
+                }
+                Packet::Audio { samples } => audio += samples.len(),
+            }
+        }
+        assert!((44..=46).contains(&frames), "1.5 秒 × 30 帧：{frames}");
+        assert!(first.unwrap() < 400_000, "从 0 附近开始：{first:?}");
+        let seconds = audio as f64 / CHANNELS as f64 / f64::from(crate::recording::audio::RATE);
+        assert!((seconds - 1.5).abs() < 0.1, "音频随画面裁剪：{seconds}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_stops_and_leaves_no_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (160, 120), 30, 1);
+        let cancel = AtomicBool::new(true);
+        assert!(export(&video, &Params::default(), EncodingPreference::Auto, &cancel, |_| {}).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 2, "只剩原片与轨道：{names:?}");
+    }
+
+    /// 性能：1080p60 导出速度（`cargo test --release -- --ignored polish_speed --nocapture`）。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn polish_speed_1080p60() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (1920, 1080), 60, 5);
+        let started = std::time::Instant::now();
+        export(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        let elapsed = started.elapsed().as_secs_f64();
+        println!("5 s of 1080p60 exported in {elapsed:.2} s ({:.1}x realtime)", 5.0 / elapsed);
+        // 分解：只解码、只合成各需多久。
+        let started = std::time::Instant::now();
+        let mut decoder = Decoder::open(&video, (1920, 1080)).unwrap();
+        let mut frames = Vec::new();
+        while let Some(packet) = decoder.next().unwrap() {
+            if let Packet::Video { image, .. } = packet {
+                if frames.len() < 30 {
+                    frames.push(image);
+                }
+            }
+        }
+        println!("decode only: {:.2} s", started.elapsed().as_secs_f64());
+        let composer = compose::Composer::new((1920, 1080), &Params::default());
+        let mut out = BgraImage::new(1920, 1080);
+        let view = camera::View { center: (900.0, 500.0), scale: 1.7 };
+        let started = std::time::Instant::now();
+        for frame in &frames {
+            composer.render(frame, &view, &mut out);
+        }
+        println!("compose: {:.1} ms/frame", started.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64);
+    }
+
+    /// 手动验证：导出 `SNAP_DESK_POLISH_VIDEO` 指定的录屏（`cargo test -- --ignored polish_file`）。
+    #[test]
+    #[ignore]
+    fn polish_file_from_env() {
+        let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        for region in summary(&video, &Params::default()).unwrap().regions {
+            println!("zoom {:>6.0}–{:>6.0} ms at ({:.0}, {:.0}) × {:.2}", region.start_ms, region.end_ms, region.focus.0, region.focus.1, region.scale);
+        }
+        if std::env::var_os("SNAP_DESK_POLISH_REGIONS_ONLY").is_some() {
+            return;
+        }
+        // 使用视频旁保存的参数（没有时为默认值），便于对比不同设置。
+        let output = export(&video, &Params::load(&video), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        println!("polished: {}", output.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scrubber_jumps_steps_forward_and_gives_up_on_newer_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        let params = Params::default();
+        let mut scrubber = Scrubber::open(&video).unwrap();
+        let near = |at: f64, target: f64| (at - target).abs() <= 1000.0 / 30.0;
+        // 往回跳：重新定位，落到的关键帧先作为过渡画面交出。
+        let (at, image) = scrubber.frame(&params, 1500.0, |_, _| {}, || false).unwrap().unwrap();
+        assert!(near(at, 1500.0) && image.width == 320, "{at}");
+        let mut interim = Vec::new();
+        let (at, _) = scrubber.frame(&params, 600.0, |at, _| interim.push(at), || false).unwrap().unwrap();
+        assert!(near(at, 600.0), "{at}");
+        assert!(interim.iter().all(|t| *t < 600.0), "过渡画面早于目标：{interim:?}");
+        // 小步往后：接着解码，不再出过渡画面。
+        let mut interim = Vec::new();
+        let (at, _) = scrubber.frame(&params, 700.0, |at, _| interim.push(at), || false).unwrap().unwrap();
+        assert!(near(at, 700.0) && interim.is_empty(), "{at} {interim:?}");
+        // 有新位置时放弃。
+        assert!(scrubber.frame(&params, 1900.0, |_, _| {}, || true).unwrap().is_none());
+        // 越过结尾时给最后一帧。
+        let (at, _) = scrubber.frame(&params, 60_000.0, |_, _| {}, || false).unwrap().unwrap();
+        assert!(at > 1900.0, "{at}");
+    }
+
+    /// 手动验证拖动取帧耗时（Release）：`SNAP_DESK_POLISH_VIDEO=<录屏> cargo test --release -p snap-core scrub_timing -- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn scrub_timing_from_env() {
+        let video = PathBuf::from(std::env::var("SNAP_DESK_POLISH_VIDEO").expect("设置 SNAP_DESK_POLISH_VIDEO"));
+        let params = Params::load(&video);
+        let duration = summary(&video, &params).unwrap().duration_ms;
+        let mut scrubber = Scrubber::open(&video).unwrap();
+        let mut times = Vec::new();
+        for i in 0..20 {
+            let t = duration * f64::from(i) / 20.0;
+            let started = std::time::Instant::now();
+            scrubber.frame(&params, t, |_, _| {}, || false).unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let started = std::time::Instant::now();
+        preview(&video, &params, duration / 2.0).unwrap();
+        // 拖动常见的小步前进：每次往后 1/30 秒。
+        let mut forward = Vec::new();
+        for i in 0..20 {
+            let started = std::time::Instant::now();
+            scrubber.frame(&params, duration / 2.0 + f64::from(i) * 33.0, |_, _| {}, || false).unwrap();
+            forward.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("scrub jump ms: {:?}", times.iter().map(|t| t.round()).collect::<Vec<_>>());
+        println!("scrub forward ms: {:?}", forward.iter().map(|t| t.round()).collect::<Vec<_>>());
+        println!("full preview ms: {:.0}", started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn canvas_follows_aspect_ratio_and_caps_gif_width() {
+        let source = (1047, 642);
+        assert_eq!(Params::default().canvas(source), (1048, 642), "原始比例，取偶数");
+        let wide = Params { aspect: Aspect::Wide, ..Params::default() };
+        assert_eq!(wide.canvas(source), (1142, 642), "按高度扩宽到 16:9");
+        let portrait = Params { aspect: Aspect::Portrait, ..Params::default() };
+        assert_eq!(portrait.canvas(source), (1048, 1862), "按宽度加高到 9:16");
+        let gif = Params { format: Format::Gif, ..Params::default() };
+        let (w, h) = gif.canvas((1920, 1080));
+        assert_eq!((w, h), (960, 540));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exports_gif_at_the_chosen_frame_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 2);
+        let params = Params { format: Format::Gif, gif_fps: 10, aspect: Aspect::Square, ..Params::default() };
+        let output = export(&video, &params, EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(output.file_name().unwrap(), "录屏-polished.gif");
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&output).unwrap())).unwrap();
+        use image::AnimationDecoder;
+        let frames = decoder.into_frames().collect_frames().unwrap();
+        assert!((19..=21).contains(&frames.len()), "2 秒 × 10 帧：{}", frames.len());
+        assert_eq!(frames[0].buffer().dimensions(), (320, 320), "1:1 画布");
+    }
+
+    #[test]
+    fn shutter_samples_only_when_the_camera_moves() {
+        let size = (1000.0, 500.0);
+        let still = camera::View { center: (500.0, 250.0), scale: 2.0 };
+        assert_eq!(shutter_views(still, still, size, 1000.0), vec![still]);
+        let moved = camera::View { center: (540.0, 250.0), ..still };
+        let views = shutter_views(still, moved, size, 1000.0);
+        // 视野左移 40 px，输出放大 2×，半帧快门 → 40 px 位移，8 个采样（上限）。
+        assert_eq!(views.len(), BLUR_SAMPLES);
+        assert_eq!(views[0].center.0, 520.0, "从中点开始");
+        assert_eq!(*views.last().unwrap(), moved, "到本帧结束");
+    }
+
+    #[test]
+    fn params_round_trip_next_to_video_and_are_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("录屏.mp4");
+        assert_eq!(Params::path(&video).file_name().unwrap(), "录屏.polish.json");
+        assert_eq!(Params::load(&video), Params::default(), "没有文件时用默认值");
+        let edited = vec![zoom::Region { start_ms: 100.0, end_ms: 900.0, focus: (10.0, 20.0), scale: 2.5 }];
+        let custom = Params { zoom_scale: 2.5, background: Background::Solid([1, 2, 3]), ripple: false, regions: Some(edited), ..Params::default() };
+        custom.save(&video).unwrap();
+        assert_eq!(Params::load(&video), custom);
+        std::fs::write(Params::path(&video), r#"{"padding": 9.0, "cursorScale": -1}"#).unwrap();
+        let clamped = Params::load(&video);
+        assert_eq!((clamped.padding, clamped.cursor_scale), (0.25, 0.5));
+        std::fs::write(Params::path(&video), b"not json").unwrap();
+        assert_eq!(Params::load(&video), Params::default(), "损坏时用默认值");
+    }
+
+    /// 预览与导出共用绘制：同一时刻的预览帧与成品解码出的帧只差编码损失。
+    #[cfg(windows)]
+    #[test]
+    fn preview_matches_exported_frame_and_summary_lists_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        // 录制区域太小（短边 ≤ 480）时不自动缩放，这里用 960×720 才有缩放片段。
+        let video = sample_recording(dir.path(), (960, 720), 30, 2);
+        let params = Params::default();
+        let summary = summary(&video, &params).unwrap();
+        assert!((summary.duration_ms - 2000.0).abs() < 50.0, "{}", summary.duration_ms);
+        assert_eq!(summary.regions.len(), 1, "两次点击间隔 0.7 秒，合成一段");
+        let target = 1300.0;
+        let preview = preview(&video, &params, target).unwrap();
+        assert_eq!(preview.dimensions(), (960, 720));
+        let output = export(&video, &params, EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
+        let mut decoder = Decoder::open(&output, (960, 720)).unwrap();
+        let exported = loop {
+            match decoder.next().unwrap() {
+                Some(Packet::Video { pts, image }) if pts as f64 / 10_000.0 + 1000.0 / 60.0 >= target => break image,
+                Some(_) => {}
+                None => panic!("成品没有目标时刻的帧"),
+            }
+        };
+        let diff: u64 = preview.data.iter().zip(&exported.data).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        let mean = diff as f64 / preview.data.len() as f64;
+        assert!(mean < 6.0, "预览与成品差异过大：{mean}");
+        // 越过结尾时返回最后一帧，不报错。
+        assert!(super::preview(&video, &params, 60_000.0).is_ok());
+    }
+
+    /// 按键文件：美化窗口能读到录制时的位置，预览把提示画在成品角落，关闭后不画。
+    #[cfg(windows)]
+    #[test]
+    fn recorded_keys_draw_in_the_output_corner_and_can_be_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        assert_eq!(recorded_input(&video), None, "没有输入文件");
+        let raw = input_track::Collected { keys: vec![(1_000_000, "CTRL+S".into())], wheels: vec![(1_000_000, (100, 120), 120)] };
+        InputTrack::build(&raw, KeyPosition::BottomRight, (320, 240), (0, 0), Some).write(&input_track::sidecar_path(&video)).unwrap();
+        assert_eq!(recorded_input(&video).map(|input| input.position), Some(KeyPosition::BottomRight));
+        let params = Params { zoom: false, padding: 0.0, effect_duration_ms: 800, ..Params::default() };
+        let shown = preview(&video, &params, 500.0).unwrap();
+        let hidden = preview(&video, &Params { keys: false, ..params.clone() }, 500.0).unwrap();
+        let changed = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            y.clone().flat_map(|py| x.clone().map(move |px| (px, py))).filter(|&(px, py)| {
+                let i = ((py * shown.width + px) * 4) as usize;
+                shown.data[i..i + 3] != hidden.data[i..i + 3]
+            }).count()
+        };
+        let (w, h) = shown.dimensions();
+        assert!(changed(w / 2..w, h / 2..h) > 50, "右下角有提示");
+        assert_eq!(changed(0..w / 2, 0..h / 2), 0, "其他位置不受影响");
+        // 位置可改，按键过了停留时长后不再显示。
+        let moved = preview(&video, &Params { key_position: Some(KeyPosition::TopLeft), ..params.clone() }, 500.0).unwrap();
+        assert_ne!(moved.data[..moved.data.len() / 4], hidden.data[..hidden.data.len() / 4]);
+        let later = preview(&video, &params, 950.0).unwrap();
+        let after = preview(&video, &Params { keys: false, ..params.clone() }, 950.0).unwrap();
+        assert_eq!(later.data, after.data);
+        // 滚轮提示画在滚动处（画面左半边中部），移动尾迹画在光标走过的路径上。
+        let plain = Params { keys: false, ripple: false, ..params };
+        let base = preview(&video, &plain, 500.0).unwrap();
+        let differs = |image: &BgraImage, x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            y.clone().flat_map(|py| x.clone().map(move |px| (px, py))).any(|(px, py)| {
+                let i = ((py * image.width + px) * 4) as usize;
+                image.data[i..i + 3] != base.data[i..i + 3]
+            })
+        };
+        let wheel = preview(&video, &Params { wheel_hint: true, ..plain.clone() }, 500.0).unwrap();
+        assert!(differs(&wheel, 80..120, 95..145), "滚轮箭头");
+        assert!(!differs(&wheel, 200..320, 0..90), "别处不受影响");
+        let trail = preview(&video, &Params { trail: true, ..plain.clone() }, 500.0).unwrap();
+        assert!(differs(&trail, 0..w, 0..h), "移动尾迹");
+        // 隐藏光标：光标附近（500 ms 时平滑后的位置在 (60, 40) 附近）不再画光标。
+        let no_cursor = preview(&video, &Params { cursor: false, ..plain }, 500.0).unwrap();
+        assert!(differs(&no_cursor, 20..90, 10..70), "光标被隐藏");
+    }
+
+    #[test]
+    fn params_load_with_defaults_for_missing_fields() {
+        let params: Params = serde_json::from_str(r#"{"zoomScale": 2.5, "background": {"solid": [1, 2, 3]}}"#).unwrap();
+        assert_eq!(params.zoom_scale, 2.5);
+        assert_eq!(params.background, Background::Solid([1, 2, 3]));
+        assert!(params.zoom && params.shadow);
+    }
+}

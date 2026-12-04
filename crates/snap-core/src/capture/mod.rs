@@ -689,6 +689,92 @@ pub fn native_window(
         .map_err(|_| "原生窗口截图超时或中断，请使用区域截图。".to_string())?
 }
 
+/// 窗口贴图的镜像来源：先用 PrintWindow；画面全黑（硬件加速的全屏视频、游戏、UWP 等）时改用
+/// Windows Graphics Capture，并保留该会话逐帧取画面。贴图关闭时随之释放。
+pub struct Mirror {
+    window: NativeWindow,
+    #[cfg(windows)]
+    grabber: Option<crate::recording::capture::WindowGrabber>,
+}
+
+impl Mirror {
+    pub fn new(window: NativeWindow) -> Self {
+        Self {
+            window,
+            #[cfg(windows)]
+            grabber: None,
+        }
+    }
+
+    /// 取一帧，语义同 [`mirror_window`]。
+    pub fn frame(&mut self) -> Result<Option<RgbaImage>, String> {
+        #[cfg(windows)]
+        if self.grabber.is_some() {
+            if self.window.is_minimized().map_err(|e| e.to_string())? {
+                return Ok(None);
+            }
+            let size = (self.window.width().map_err(|e| e.to_string())?, self.window.height().map_err(|e| e.to_string())?);
+            let grabber = self.grabber.as_mut().expect("grabber");
+            return match grabber.frame(std::time::Duration::from_millis(500)) {
+                Ok(image) => Ok(Some(fit_window(image, size))),
+                // 会话失效：下一帧重新从 PrintWindow 判断。
+                Err(error) => {
+                    self.grabber = None;
+                    Err(error)
+                }
+            };
+        }
+        let image = mirror_window(&self.window)?;
+        #[cfg(windows)]
+        if image.as_ref().is_some_and(looks_blank) {
+            let (id, pid) = (self.window.id()?, self.window.pid()?);
+            if let Ok(grabber) = crate::recording::capture::WindowGrabber::new(id, pid) {
+                self.grabber = Some(grabber);
+                return self.frame();
+            }
+        }
+        Ok(image)
+    }
+}
+
+/// PrintWindow 的结果几乎全黑：硬件加速画面常见，换 WGC 重取（真是黑色窗口时结果相同）。
+#[cfg(windows)]
+fn looks_blank(image: &RgbaImage) -> bool {
+    let (w, h) = image.dimensions();
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 64).max(1);
+    let (mut total, mut lit) = (0u32, 0u32);
+    for y in (0..h).step_by(step_y as usize) {
+        for x in (0..w).step_by(step_x as usize) {
+            let p = image.get_pixel(x, y);
+            total += 1;
+            if p[0] > 8 || p[1] > 8 || p[2] > 8 {
+                lit += 1;
+            }
+        }
+    }
+    total > 0 && lit * 200 < total
+}
+
+/// WGC 帧与窗口可见尺寸对齐：更大时裁掉右下多出的部分；更小（窗口刚放大、新帧未到）时先拉伸补齐。
+#[cfg(windows)]
+fn fit_window(image: RgbaImage, (width, height): (u32, u32)) -> RgbaImage {
+    if image.dimensions() == (width, height) {
+        image
+    } else if image.width() >= width && image.height() >= height {
+        image::imageops::crop_imm(&image, 0, 0, width, height).to_image()
+    } else {
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+    }
+}
+
+/// 用 WGC 取窗口当前画面一帧（原生窗口截图在 PrintWindow 给出黑图时使用）。
+#[cfg(windows)]
+fn grab_window(window: &NativeWindow, size: (u32, u32)) -> Result<RgbaImage, String> {
+    let mut grabber = crate::recording::capture::WindowGrabber::new(window.id()?, window.pid()?)?;
+    Ok(fit_window(grabber.frame(std::time::Duration::from_millis(1500))?, size))
+}
+
 /// 窗口贴图（实时镜像）的一帧：重抓窗口内容（被遮挡的部分也能取到），不含光标。
 /// 与 [`native_window`] 不同，它由贴图自己的后台任务逐帧调用，不占用截图的全局原生任务名额；
 /// 目标无响应时只卡住这一张贴图的下一帧。窗口最小化时返回 `Ok(None)`，调用方保留上一帧。
@@ -725,13 +811,19 @@ fn native_window_inner(
         return Err("窗口超过 6400 万像素，请缩小窗口后重试。".into());
     }
     #[cfg(windows)]
-    let mut image = windows::capture_window(
-        window.id().map_err(|e| e.to_string())?,
-        x,
-        y,
-        window.width().map_err(|e| e.to_string())?,
-        window.height().map_err(|e| e.to_string())?,
-    )?;
+    let size = (window.width().map_err(|e| e.to_string())?, window.height().map_err(|e| e.to_string())?);
+    // PrintWindow 失败或只给出黑图（硬件加速的全屏画面）时，改用 WGC 取合成后的画面。
+    #[cfg(windows)]
+    let mut image = match windows::capture_window(window.id().map_err(|e| e.to_string())?, x, y, size.0, size.1) {
+        Ok(image) if !looks_blank(&image) => image,
+        printed => match grab_window(window, size) {
+            Ok(image) => image,
+            Err(error) => {
+                log::warn!("event=capture.native_wgc_failed error={error}");
+                printed?
+            }
+        },
+    };
     #[cfg(windows)]
     if image.dimensions()
         != (
@@ -785,6 +877,23 @@ fn native_window_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn black_print_window_results_switch_to_wgc_and_frames_fit_the_window() {
+        let mut image = RgbaImage::from_pixel(400, 300, image::Rgba([0, 0, 0, 255]));
+        assert!(looks_blank(&image), "全黑画面改用 WGC");
+        for x in 0..400 {
+            for y in 0..30 {
+                image.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        assert!(!looks_blank(&image), "有标题栏等内容时沿用 PrintWindow");
+        assert_eq!(fit_window(image.clone(), (400, 300)).dimensions(), (400, 300));
+        let cropped = fit_window(image.clone(), (390, 290));
+        assert_eq!((cropped.dimensions(), cropped.get_pixel(0, 0)[0]), ((390, 290), 240), "多出的右下部分裁掉");
+        assert_eq!(fit_window(image, (420, 310)).dimensions(), (420, 310), "偏小时补齐到窗口尺寸");
+    }
     #[test]
     fn cross_screen_window_placement_uses_largest_visible_intersection() {
         let displays = vec![

@@ -85,6 +85,8 @@ pub async fn run(
         };
         let mut view = None;
         let handle = cx.open_window(options, |window, cx| {
+            // 去掉系统给无边框弹窗画的边框，只显示圆角框。
+            crate::native::frameless(window);
             if let Err(error) = crate::native::set_click_through(window, true) {
                 crate::logging::event("gpui.countdown_click_through_failed").message(&error).warn();
             }

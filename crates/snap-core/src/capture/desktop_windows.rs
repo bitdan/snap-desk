@@ -541,6 +541,83 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut point) }.ok().map(|_| (point.x, point.y))
 }
 
+/// 当前光标状态：位置（全局物理像素）、句柄与是否显示；读不到时为 None。录屏光标轨道按此采样。
+pub fn cursor_state() -> Option<(i32, i32, isize, bool)> {
+    let mut cursor = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut cursor) }.ok()?;
+    Some((
+        cursor.ptScreenPos.x,
+        cursor.ptScreenPos.y,
+        cursor.hCursor.0 as isize,
+        cursor.flags == CURSOR_SHOWING,
+    ))
+}
+
+/// 取出光标图像：返回 (宽, 高, 热点, RGBA 非预乘)。
+///
+/// 分别画到黑底和白底，再由两次结果推出透明度，单色、反色（按黑色处理）与彩色光标都适用。
+/// 尺寸取自光标位图：有彩色位图时为其尺寸，单色光标的掩码位图上下两半分别为 AND / XOR，高度减半。
+pub fn cursor_image(handle: isize) -> Result<(u32, u32, (u32, u32), Vec<u8>), String> {
+    unsafe {
+        let icon = HICON(handle as *mut _);
+        let mut info = IconInfo(ICONINFO::default());
+        GetIconInfo(icon, &mut info.0).map_err(|e| e.to_string())?;
+        let mut bitmap = BITMAP::default();
+        let source = if info.0.hbmColor.0.is_null() { info.0.hbmMask } else { info.0.hbmColor };
+        if GetObjectW(source.into(), std::mem::size_of::<BITMAP>() as i32, Some((&mut bitmap as *mut BITMAP).cast())) == 0 {
+            return Err("无法读取光标位图尺寸。".into());
+        }
+        let width = bitmap.bmWidth;
+        let height = if info.0.hbmColor.0.is_null() { bitmap.bmHeight / 2 } else { bitmap.bmHeight };
+        if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+            return Err("光标尺寸无效。".into());
+        }
+        let draw = |fill: u8| -> Result<Vec<u8>, String> {
+            let dc = CreateCompatibleDC(None);
+            if dc.0.is_null() {
+                return Err("无法创建光标画布。".into());
+            }
+            let mut surface = Surface { dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default() };
+            let header = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            surface.bitmap = CreateDIBSection(Some(dc), &header, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| e.to_string())?;
+            surface.old = SelectObject(dc, surface.bitmap.into());
+            if surface.old.0.is_null() || surface.old.0 as isize == -1 || bits.is_null() {
+                surface.old = HGDIOBJ::default();
+                return Err("无法选择光标位图。".into());
+            }
+            let len = width as usize * height as usize * 4;
+            std::slice::from_raw_parts_mut(bits as *mut u8, len).fill(fill);
+            DrawIconEx(dc, 0, 0, icon, width, height, 0, None, DI_NORMAL).map_err(|e| e.to_string())?;
+            let _ = GdiFlush();
+            Ok(std::slice::from_raw_parts(bits as *const u8, len).to_vec())
+        };
+        let black = draw(0)?;
+        let white = draw(255)?;
+        let rgba = crate::recording::cursor_track::alpha_from_backgrounds(&black, &white);
+        let hotspot = (
+            info.0.xHotspot.min(width as u32 - 1),
+            info.0.yHotspot.min(height as u32 - 1),
+        );
+        Ok((width as u32, height as u32, hotspot, rgba))
+    }
+}
+
 /// 直接在已有像素的 DIB 上绘制，兼容彩色、半透明及单色 XOR 光标。
 /// 图标热点从屏幕位置扣除后再减去虚拟桌面原点；系统负责边缘裁剪。
 pub fn draw_cursor(image: &mut RgbaImage, origin_x: i32, origin_y: i32) -> Result<(), String> {
@@ -609,5 +686,21 @@ pub fn draw_cursor(image: &mut RgbaImage, origin_x: i32, origin_y: i32) -> Resul
             *pixel = image::Rgba([source[2], source[1], source[0], 255]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 需要交互桌面：读取当前光标并取出图像（`cargo test -- --ignored live_cursor`）。
+    #[test]
+    #[ignore]
+    fn live_cursor_image_has_visible_pixels() {
+        let (_, _, handle, _) = super::cursor_state().expect("读取光标");
+        let (width, height, hotspot, rgba) = super::cursor_image(handle).expect("光标图像");
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        assert!(hotspot.0 < width && hotspot.1 < height);
+        let opaque = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+        println!("cursor {width}x{height} hotspot={hotspot:?} opaque={opaque}");
+        assert!(opaque > 10, "光标应有可见像素");
     }
 }

@@ -2567,7 +2567,9 @@ fn record_options(
             .on_click(move |_, _, cx| set_record(&session, cx, |p| change(p)))
             .into_any_element()
     };
-    let gif = p.format == OutputFormat::Gif;
+    let gif = p.recording_format() == OutputFormat::Gif;
+    // 美化录制一律录 MP4，导出时再选格式，录制前不显示格式。
+    let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
     let fps = if gif { [10, 20] } else { [30, 60] };
     let current_fps = p.fps();
     let mut row = div()
@@ -2603,14 +2605,17 @@ fn record_options(
                     })
                 })
         }))
-        .children(window.map(|_| annotate::divider()))
-        .child(chip("rec-mp4", "MP4".into(), !gif, Box::new(|p| p.format = OutputFormat::Mp4)))
-        .child(chip("rec-gif", "GIF".into(), gif, Box::new(|p| p.format = OutputFormat::Gif)))
-        .child(annotate::divider());
+        .children(window.map(|_| annotate::divider()));
+    if !polish_on {
+        row = row
+            .child(chip("rec-mp4", "MP4".into(), !gif, Box::new(|p| p.format = OutputFormat::Mp4)))
+            .child(chip("rec-gif", "GIF".into(), gif, Box::new(|p| p.format = OutputFormat::Gif)))
+            .child(annotate::divider());
+    }
     for (index, value) in fps.into_iter().enumerate() {
         let id = ["rec-fps-low", "rec-fps-high"][index];
         row = row.child(chip(id, format!("{value} FPS"), current_fps == value, Box::new(move |p| {
-            if p.format == OutputFormat::Gif { p.gif_fps = value } else { p.mp4_fps = value }
+            if p.recording_format() == OutputFormat::Gif { p.gif_fps = value } else { p.mp4_fps = value }
         })));
     }
     row = row.child(annotate::divider());
@@ -2620,13 +2625,21 @@ fn record_options(
     }
     let cursor = p.capture_cursor;
     let effects = p.effects.keyboard || p.effects.clicks;
-    row = row
-        .child(annotate::divider())
-        .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)))
-        .child(chip("rec-effects", text("按键与点击"), effects, Box::new(move |p| {
-            p.effects.keyboard = !effects;
-            p.effects.clicks = !effects;
-        })));
+    // 美化录制只支持显示器 / 区域的 MP4；开启后光标与点击效果在导出时重画，录制本身不带。
+    let polish_available = snap_core::recording::cursor_sampler::supported() && window != Some(true);
+    let polish = polish_available && p.polish;
+    row = row.child(annotate::divider());
+    if !polish {
+        row = row
+            .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)))
+            .child(chip("rec-effects", text("按键与点击"), effects, Box::new(move |p| {
+                p.effects.keyboard = !effects;
+                p.effects.clicks = !effects;
+            })));
+    }
+    if polish_available {
+        row = row.child(chip("rec-polish", text("美化录制"), polish, Box::new(move |p| p.polish = !polish)));
+    }
     if p.audio_supported() {
         let (system, mic) = (p.system_audio, p.microphone);
         row = row

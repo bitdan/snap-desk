@@ -130,7 +130,8 @@ const MIRROR_FAILURES: u32 = 20;
 /// 窗口贴图：在后台逐帧重抓截图时选中的窗口，替换贴图底图。底图始终是最近一帧，复制、保存、识别都用它；
 /// 选择文字时暂停更新，保证文字层与画面一致。窗口尺寸变化、关闭或旋转等处理后停止镜像，保留最后一帧。
 struct Mirror {
-    window: snap_core::capture::NativeWindow,
+    /// 镜像来源；可能持有 WGC 会话，贴图关闭时随之释放。
+    source: Arc<std::sync::Mutex<snap_core::capture::Mirror>>,
     running: bool,
     failures: u32,
     /// 抓帧循环；替换或丢弃即取消。
@@ -323,7 +324,12 @@ fn create_with(
                 own: None,
                 toolbar_window: None,
                 animation: (!frames.is_empty()).then(|| Animation { frames, index: 0, playing: true, _tick: None }),
-                mirror: mirror.map(|window| Mirror { window, running: true, failures: 0, _task: None }),
+                mirror: mirror.map(|window| Mirror {
+                    source: Arc::new(std::sync::Mutex::new(snap_core::capture::Mirror::new(window))),
+                    running: true,
+                    failures: 0,
+                    _task: None,
+                }),
                 _bounds: None,
             }});
             // 贴图移动或缩放时，工具栏窗口跟着重新定位。
@@ -1222,14 +1228,14 @@ impl Pin {
             mirror._task = None;
             return;
         }
-        let window = mirror.window.clone();
+        let source = mirror.source.clone();
         mirror._task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let started = std::time::Instant::now();
-                let target = window.clone();
+                let target = source.clone();
                 let grabbed = cx
                     .background_executor()
-                    .spawn(async move { snap_core::capture::mirror_window(&target) })
+                    .spawn(async move { target.lock().map_err(|_| "镜像来源不可用".to_string())?.frame() })
                     .await;
                 let Ok(Some(tick)) = this.update(cx, |pin, cx| pin.mirror_frame(grabbed, cx)) else {
                     break;

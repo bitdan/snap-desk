@@ -5,6 +5,7 @@
 //! 截图浮层（框选、吸附、复制、保存、贴图）、贴图窗口与录屏控制条；动作入口统一经 `shell::run_action`。
 //!
 //! 命令行（与旧版兼容，供系统快捷键或脚本调用）：`--action <名称>`、`--action=<名称>` 或 `--<名称>`（如 `--capture`）。
+//! `--polish <录屏.mp4>` 为美化录制的录屏打开美化窗口（重新调整并导出）。
 //! 已有实例运行时，参数经单实例通道转交给它，本进程随即退出。
 mod annotate;
 mod capture;
@@ -26,6 +27,8 @@ mod selection;
 mod shell;
 mod shelf;
 mod theme;
+mod polish_export;
+mod polish_window;
 mod toast;
 mod translation_window;
 mod single_instance;
@@ -83,6 +86,9 @@ fn main() {
         // 首次启动带的动作参数与转交参数走同一入口。
         if let Some(action) = snap_core::settings::action_from_args(&args) {
             shell::run_action(cx, action, "cli");
+        }
+        if let Some(video) = polish_window::video_from_args(&args) {
+            polish_window::open(cx, video);
         }
     });
     log::info!("event=gpui.exit");
