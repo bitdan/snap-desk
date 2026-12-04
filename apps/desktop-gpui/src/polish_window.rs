@@ -7,7 +7,9 @@
 //! 播放器（参照 Recordly 编辑器的样式）：上方是时刻、上一处 / 播放 / 下一处；下方是时间刻度、视频轨（裁掉的
 //! 部分变暗）与缩放片段轨（紫色块标出倍率），一条播放头贯穿三者。在刻度或轨道上按下并拖动即可自由拖动播放：
 //! 拖动中由 core `polish::scrub` 的后台线程按播放尺寸只画最新位置，松开后补一张原尺寸预览（拖动前在播放则继续播放）。
-//! 播放头落在缩放片段内即选中该片段，可改倍率、调整起止、移动焦点或删除，也可在当前时刻添加片段。
+//! 播放头落在缩放片段内（或在时间轴上按下紫色块）即选中该片段，可改倍率、调整起止、移动焦点或删除，也可在当前时刻添加片段。
+//! 时间轴上拖紫色块两端改起止、拖中间整体平移；“在画面上调整焦点”时预览改为不缩放的整幅画面，拖动方框设置放大位置。
+//! 拖动中只改显示，松开后一次写入参数。全局倍率与片段倍率共用一套档位，新添加的片段按全局倍率折算。
 //! 编辑过的片段随参数保存，“重新自动生成”恢复按点击推算。同一时间只有一个美化窗口。
 //!
 //! 播放：从当前时刻连续播放到裁剪结尾（core `polish::playback`，限宽限帧率、只有画面）；播放中跳转、
@@ -35,6 +37,10 @@ const ZOOM_COLORS: (u32, u32, u32) = (0xf3e8ff, 0xd8b4fe, 0xc084fc);
 /// 预览防抖间隔。
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const PANEL: f32 = 268.0;
+/// 缩放倍率档位：全局上限与单个片段共用一套。
+const SCALES: [f64; 5] = [1.25, 1.5, 1.8, 2.2, 3.0];
+/// 时间轴上缩放块两端可拖动改起止的宽度。
+const EDGE_GRAB: f32 = 6.0;
 /// 背景可选的纯色：浅灰与深色。
 const SOLIDS: [[u8; 3]; 2] = [[0xf3, 0xf4, 0xf6], [0x11, 0x18, 0x27]];
 
@@ -89,6 +95,10 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 tracks: Rc::new(Cell::new(Bounds::default())),
                 scrubber: None,
                 scrub: None,
+                block: None,
+                stage: Rc::new(Cell::new(Bounds::default())),
+                focus_edit: false,
+                focus_drag: false,
             };
             view.refresh(true, cx);
             view
@@ -120,6 +130,34 @@ struct PolishWindow {
     scrubber: Option<(Arc<Scrub>, Task<()>)>,
     /// 拖动播放头中；值为拖动前是否在播放（松开后继续播放）。
     scrub: Option<bool>,
+    /// 正在时间轴上拖动的缩放块。
+    block: Option<BlockDrag>,
+    /// 预览区在窗口中的位置（绘制时记录），换算焦点方框的位置。
+    stage: Rc<Cell<Bounds<Pixels>>>,
+    /// 在预览上调整选中片段的焦点：预览改为不缩放的整幅画面，叠加放大范围的方框。
+    focus_edit: bool,
+    /// 正在拖动焦点方框。
+    focus_drag: bool,
+}
+
+/// 缩放块被拖动的部位。
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Start,
+    End,
+    Body,
+}
+
+/// 时间轴上拖动缩放块：拖动中只改显示，松开后一次写入参数。
+struct BlockDrag {
+    index: usize,
+    part: Part,
+    /// 按下处的时刻与横坐标。
+    grab_ms: f64,
+    grab_x: Pixels,
+    original: Region,
+    /// 移动超过几个像素才算拖动；否则松开按单击处理（播放头跳到这里）。
+    moved: bool,
 }
 
 impl PolishWindow {
@@ -133,6 +171,9 @@ impl PolishWindow {
         let generation = self.generation;
         self.loading = true;
         let (video, params, time) = (self.video.clone(), self.params.clone(), self.time_ms);
+        let mut frame_params = params.clone();
+        // 调整焦点时看整幅画面：不缩放，方框标出放大后的范围。
+        frame_params.zoom &= !self.focus_edit;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
             let current = this.update(cx, |view, _| view.generation == generation).unwrap_or(false);
@@ -143,7 +184,7 @@ impl PolishWindow {
                 .background_executor()
                 .spawn(async move {
                     let summary = if with_summary { Some(polish::summary(&video, &params)?) } else { None };
-                    let frame = polish::preview(&video, &params, time)?;
+                    let frame = polish::preview(&video, &frame_params, time)?;
                     let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.data).ok_or("预览画面无效。")?;
                     // RenderImage 直接使用 BGRA，解码帧本身就是 BGRA，不必换通道。
                     Ok::<_, String>((summary, Arc::new(RenderImage::new(vec![image::Frame::new(image)]))))
@@ -201,6 +242,7 @@ impl PolishWindow {
     /// 从当前时刻播放到裁剪结尾；已在结尾时从裁剪开头播放。
     fn play(&mut self, cx: &mut Context<Self>) {
         self.playing = None;
+        self.focus_edit = false;
         let Some(duration) = self.summary.as_ref().map(|s| s.duration_ms) else { return };
         let (from, until) = self.params.trim(duration);
         let start = if self.time_ms < from || self.time_ms >= until - 100.0 { from } else { self.time_ms };
@@ -265,6 +307,7 @@ impl PolishWindow {
 
     fn seek(&mut self, time_ms: f64, cx: &mut Context<Self>) {
         self.time_ms = time_ms;
+        self.focus_edit = false;
         self.selected = self.regions().iter().position(|r| (r.start_ms..r.end_ms).contains(&time_ms));
         if self.playing.is_some() {
             self.play(cx);
@@ -331,6 +374,7 @@ impl PolishWindow {
             return;
         }
         let resume = self.playing.take().is_some();
+        self.focus_edit = false;
         self.generation += 1; // 丢弃尚未返回的单帧预览
         self.loading = false;
         self.scrub = Some(resume);
@@ -382,6 +426,128 @@ impl PolishWindow {
         self.seek(target, cx);
     }
 
+    /// 在缩放块上按下：两端改起止，中间整体平移；没移动就松开时按单击处理。
+    fn block_begin(&mut self, index: usize, part: Part, x: Pixels, cx: &mut Context<Self>) {
+        let Some(original) = self.regions().get(index).copied() else { return };
+        if self.playing.take().is_some() {
+            self.refresh(false, cx);
+        }
+        self.selected = Some(index);
+        self.block = Some(BlockDrag { index, part, grab_ms: self.time_at(x), grab_x: x, original, moved: false });
+        cx.notify();
+    }
+
+    fn block_move(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let time = self.time_at(x);
+        let Some(drag) = self.block.as_mut() else { return };
+        if !drag.moved && (x - drag.grab_x).abs() < px(3.0) {
+            return;
+        }
+        drag.moved = true;
+        let (index, part, original, delta) = (drag.index, drag.part, drag.original, time - drag.grab_ms);
+        let Some(summary) = self.summary.as_mut() else { return };
+        // 不越过相邻片段与视频首尾，片段不短于可编辑的最短时长。
+        let before = if index > 0 { summary.regions.get(index - 1).map_or(0.0, |r| r.end_ms) } else { 0.0 };
+        let after = summary.regions.get(index + 1).map_or(summary.duration_ms, |r| r.start_ms);
+        let least = polish::zoom::MIN_EDITED_MS;
+        let Some(region) = summary.regions.get_mut(index) else { return };
+        match part {
+            Part::Start => region.start_ms = (original.start_ms + delta).clamp(before, (original.end_ms - least).max(before)),
+            Part::End => region.end_ms = (original.end_ms + delta).clamp((original.start_ms + least).min(after), after),
+            Part::Body => {
+                let shift = delta.clamp(before - original.start_ms, (after - original.end_ms).max(before - original.start_ms));
+                region.start_ms = original.start_ms + shift;
+                region.end_ms = original.end_ms + shift;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 松开：拖动过就保存新的起止；只是单击中间则把播放头移到这里。
+    fn block_end(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.block.take() else { return };
+        if !drag.moved {
+            if drag.part == Part::Body {
+                self.seek(self.time_at(x), cx);
+            }
+            return;
+        }
+        let edited = self.regions().to_vec();
+        self.edit_regions(cx, |regions, _| *regions = edited);
+        self.selected = Some(drag.index);
+        cx.notify();
+    }
+
+    /// 预览画面中录制画面所在的矩形（窗口坐标）与录制尺寸。
+    fn video_rect(&self) -> Option<(Bounds<Pixels>, (f64, f64))> {
+        let image = self.preview.as_ref()?;
+        let summary = self.summary.as_ref()?;
+        let stage = self.stage.get();
+        let pixels = image.size(0);
+        let (iw, ih) = (f64::from(pixels.width.0), f64::from(pixels.height.0));
+        let (sw, sh) = (f64::from(f32::from(stage.size.width)), f64::from(f32::from(stage.size.height)));
+        if iw <= 0.0 || ih <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        // 预览按 contain 居中显示。
+        let fit = (sw / iw).min(sh / ih);
+        let ox = f64::from(f32::from(stage.origin.x)) + (sw - iw * fit) / 2.0;
+        let oy = f64::from(f32::from(stage.origin.y)) + (sh - ih * fit) / 2.0;
+        let layout = polish::compose::Layout::fit((iw as u32, ih as u32), summary.size, &self.params);
+        let (x, y, w, h) = layout.inner;
+        let rect = Bounds::new(
+            point(px((ox + x * fit) as f32), px((oy + y * fit) as f32)),
+            size(px((w * fit) as f32), px((h * fit) as f32)),
+        );
+        Some((rect, (f64::from(summary.size.0), f64::from(summary.size.1))))
+    }
+
+    /// 选中片段放大后的范围（窗口坐标）。
+    fn focus_box(&self) -> Option<Bounds<Pixels>> {
+        let region = self.selected.and_then(|i| self.regions().get(i))?;
+        let (rect, source) = self.video_rect()?;
+        let scale = region.scale.max(1.0) as f32;
+        let (w, h) = (rect.size.width / scale, rect.size.height / scale);
+        let cx = rect.origin.x + rect.size.width * (region.focus.0 / source.0) as f32;
+        let cy = rect.origin.y + rect.size.height * (region.focus.1 / source.1) as f32;
+        let left = (cx - w / 2.0).clamp(rect.origin.x, rect.origin.x + rect.size.width - w);
+        let top = (cy - h / 2.0).clamp(rect.origin.y, rect.origin.y + rect.size.height - h);
+        Some(Bounds::new(point(left, top), size(w, h)))
+    }
+
+    fn toggle_focus_edit(&mut self, cx: &mut Context<Self>) {
+        let editing = !self.focus_edit;
+        if self.playing.take().is_some() {
+            cx.notify();
+        }
+        self.focus_edit = editing;
+        self.refresh(false, cx);
+    }
+
+    /// 拖动焦点方框：方框中心跟随指针，夹在画面内（与镜头的夹取一致），松开后保存。
+    fn focus_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((rect, source)) = self.video_rect() else { return };
+        let Some(index) = self.selected else { return };
+        let Some(region) = self.summary.as_mut().and_then(|s| s.regions.get_mut(index)) else { return };
+        let fraction = |offset: Pixels, extent: Pixels| f64::from((offset / extent).clamp(0.0, 1.0));
+        let half = |extent: f64| extent / region.scale.max(1.0) / 2.0;
+        let x = fraction(position.x - rect.origin.x, rect.size.width) * source.0;
+        let y = fraction(position.y - rect.origin.y, rect.size.height) * source.1;
+        region.focus = (x.clamp(half(source.0), source.0 - half(source.0)), y.clamp(half(source.1), source.1 - half(source.1)));
+        cx.notify();
+    }
+
+    fn focus_end(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.focus_drag) {
+            return;
+        }
+        let Some(index) = self.selected else { return };
+        // 显示用的片段已是规整后的结果，整体写回即可（下标与参数里的未规整列表可能不一致）。
+        let edited = self.regions().to_vec();
+        self.edit_regions(cx, |regions, _| *regions = edited);
+        self.selected = Some(index);
+    }
+
     fn regions(&self) -> &[Region] {
         self.summary.as_ref().map_or(&[], |s| s.regions.as_slice())
     }
@@ -411,10 +577,13 @@ impl PolishWindow {
                 return;
             }
         };
+        // 倍率与自动片段一致：全局上限按录制区域大小折算，但至少是最低一档。
+        let Some(size) = self.summary.as_ref().map(|s| (f64::from(s.size.0), f64::from(s.size.1))) else { return };
+        let scale = polish::zoom::effective_scale(self.params.zoom_scale, size).max(SCALES[0]);
         self.edit_regions(cx, |regions, _| {
             // 与已有片段重叠时让出位置：从当前片段结束处开始。
             let start = regions.iter().find(|r| (r.start_ms..r.end_ms).contains(&time)).map_or(time, |r| r.end_ms);
-            regions.push(Region { start_ms: start, end_ms: start + 2000.0, focus, scale: 2.0 });
+            regions.push(Region { start_ms: start, end_ms: start + 2000.0, focus, scale });
         });
     }
 
@@ -504,7 +673,26 @@ impl Render for PolishWindow {
         let regions = self.summary.as_ref().map(|s| s.regions.clone()).unwrap_or_default();
 
         // 预览区：成品画面、加载与错误提示。
-        let stage = div()
+        let stage_bounds = self.stage.clone();
+        let focus_box = self.focus_edit.then(|| self.focus_box()).flatten().map(|area| {
+            let origin = self.stage.get().origin;
+            let scale = self.selected.and_then(|i| regions.get(i)).map_or(1.0, |r| r.scale);
+            div()
+                .absolute()
+                .left(area.origin.x - origin.x)
+                .top(area.origin.y - origin.y)
+                .w(area.size.width)
+                .h(area.size.height)
+                .rounded(px(4.0))
+                .border_2()
+                .border_color(rgb(0xffffff))
+                .bg(rgba(0xffffff_22))
+                .child(div().m(px(4.0)).text_xs().text_color(rgb(0xffffff)).child(format!("{}×", (scale * 100.0).round() / 100.0)))
+        });
+        let editing_focus = self.focus_edit && self.selected.is_some();
+        let mut stage = div()
+            .id("polish-stage")
+            .relative()
             .flex_1()
             .min_h(px(0.0))
             .flex()
@@ -516,7 +704,18 @@ impl Render for PolishWindow {
             .children(self.preview.clone().map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
             .children(self.preview.is_none().then(|| {
                 div().text_sm().text_color(rgb(0xa1a1aa)).child(self.error.clone().unwrap_or_else(|| self.t("正在生成预览…")))
-            }));
+            }))
+            .child(canvas(move |area, _, _| stage_bounds.set(area), |_, _, _, _| {}).absolute().size_full())
+            .children(focus_box);
+        if editing_focus {
+            stage = stage.cursor(CursorStyle::Crosshair).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, event: &MouseDownEvent, _, cx| {
+                    v.focus_drag = true;
+                    v.focus_move(event.position, cx);
+                }),
+            );
+        }
 
         let (keep_from, keep_to) = self.params.trim(duration);
         let fraction = |ms: f64| if duration > 0.0 { (ms / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -630,9 +829,24 @@ impl Render for PolishWindow {
             .children((keep_to < duration).then(|| shade(keep_to, duration)));
 
         // 缩放片段轨：每段一个紫色块，标出倍率；播放头所在的片段为选中。
+        // 拖两端改起止，拖中间整体平移，单击中间把播放头移到这里。
+        let grab = |part: Part, index: usize| {
+            cx.listener(move |v: &mut Self, event: &MouseDownEvent, _, cx: &mut Context<Self>| {
+                cx.stop_propagation();
+                v.block_begin(index, part, event.position.x, cx);
+            })
+        };
+        let edge = |id: &'static str, index: usize, part: Part| {
+            let handle = div().id((id, index)).absolute().top_0().bottom_0().w(px(EDGE_GRAB)).cursor(CursorStyle::ResizeLeftRight);
+            let handle = if part == Part::Start { handle.left_0() } else { handle.right_0() };
+            handle.on_mouse_down(MouseButton::Left, grab(part, index))
+        };
         let blocks = regions.iter().enumerate().map(|(index, region)| {
             let selected = self.selected == Some(index);
             div()
+                .id(("zoom-block", index))
+                .cursor(CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, grab(Part::Body, index))
                 .absolute()
                 .top_0()
                 .bottom_0()
@@ -651,6 +865,8 @@ impl Render for PolishWindow {
                 .text_color(rgb(0x6b21a8))
                 .child(Icon::default().data(ZOOM_ICON).size(px(12.0)).text_color(rgb(0x7e22ce)))
                 .child(format!("{}×", (region.scale * 100.0).round() / 100.0))
+                .child(edge("zoom-start", index, Part::Start))
+                .child(edge("zoom-end", index, Part::End))
         });
         let zoom_track = div().relative().h(px(28.0)).children(blocks);
 
@@ -693,7 +909,7 @@ impl Render for PolishWindow {
             zoom = zoom
                 .child(chip("emphasis-zoom", self.t("推近"), p.emphasis == Emphasis::Zoom).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Zoom))))
                 .child(chip("emphasis-spotlight", self.t("聚光"), p.emphasis == Emphasis::Spotlight).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.emphasis = Emphasis::Spotlight))));
-            for (index, scale) in [1.25, 1.5, 1.8, 2.2].into_iter().enumerate() {
+            for (index, scale) in SCALES.into_iter().enumerate() {
                 zoom = zoom.child(
                     chip(("zoom-scale", index), format!("{scale}×"), (p.zoom_scale - scale).abs() < 1e-9)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.zoom_scale = scale))),
@@ -721,6 +937,10 @@ impl Render for PolishWindow {
                 );
             }
             spans = spans.child(global);
+            if p.regions.is_some() {
+                // 手动编辑后片段各自保存倍率，上方的全局倍率不再改动它们。
+                spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("片段已手动编辑，上方倍率在重新自动生成后生效")));
+            }
             if let Some(region) = self.selected.and_then(|i| regions.get(i)).copied() {
                 spans = spans.child(
                     div()
@@ -729,7 +949,7 @@ impl Render for PolishWindow {
                         .child(format!("{} – {}", clock_tenths(region.start_ms), clock_tenths(region.end_ms))),
                 );
                 let mut scales = row();
-                for (index, scale) in [1.25, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
+                for (index, scale) in SCALES.into_iter().enumerate() {
                     scales = scales.child(
                         chip(("span-scale", index), format!("{scale}×"), (region.scale - scale).abs() < 1e-9).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                             v.edit_regions(cx, |regions, selected| {
@@ -755,6 +975,10 @@ impl Render for PolishWindow {
                 }
                 spans = spans.child(scales).child(timing).child(
                     row()
+                        .child(
+                            chip("span-focus-edit", self.t("在画面上调整焦点"), self.focus_edit)
+                                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_focus_edit(cx))),
+                        )
                         .child(chip("span-focus", self.t("焦点移到此刻光标"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.move_focus_to_cursor(cx))))
                         .child(chip("span-delete", self.t("删除片段"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                             v.edit_regions(cx, |regions, selected| {
@@ -764,6 +988,9 @@ impl Render for PolishWindow {
                             })
                         }))),
                 );
+                if self.focus_edit {
+                    spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("拖动画面上的方框，设置这一段放大的位置")));
+                }
             } else if !regions.is_empty() {
                 spans = spans.child(div().text_xs().text_color(rgb(c.muted)).child(self.t("把播放头拖到紫色缩放片段上即可编辑")));
             }
@@ -889,6 +1116,21 @@ impl Render for PolishWindow {
             .text_color(rgb(c.text))
             // 拖动播放头：在窗口内任意位置移动都跟随，松开（或在窗口外松开后回来）结束。
             .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, _, cx| {
+                let pressed = event.pressed_button == Some(MouseButton::Left);
+                if v.block.is_some() {
+                    if pressed {
+                        v.block_move(event.position.x, cx);
+                    } else {
+                        v.block_end(event.position.x, cx);
+                    }
+                }
+                if v.focus_drag {
+                    if pressed {
+                        v.focus_move(event.position, cx);
+                    } else {
+                        v.focus_end(cx);
+                    }
+                }
                 if v.scrub.is_some() {
                     if event.pressed_button == Some(MouseButton::Left) {
                         v.scrub_move(event.position.x, cx);
@@ -897,7 +1139,14 @@ impl Render for PolishWindow {
                     }
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.scrub_end(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, event: &MouseUpEvent, _, cx| {
+                    v.block_end(event.position.x, cx);
+                    v.focus_end(cx);
+                    v.scrub_end(cx);
+                }),
+            )
             .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(player))
             .child(panel)
     }
