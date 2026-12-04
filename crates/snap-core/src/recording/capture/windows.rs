@@ -38,6 +38,9 @@ use windows::{
     },
 };
 
+mod window_grab;
+pub use window_grab::WindowGrabber;
+
 fn error(e: windows::core::Error) -> String {
     format!("Windows 屏幕采集失败：{e}。请检查显示器、图形驱动及屏幕捕获权限后重试。")
 }
