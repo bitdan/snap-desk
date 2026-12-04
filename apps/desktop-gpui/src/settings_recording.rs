@@ -167,6 +167,17 @@ impl SettingsView {
                 swatches.child(div().min_w(px(56.0)).text_xs().text_color(rgb(col::muted())).child(hex)),
             ));
         }
+        // 美化录制：键鼠特效不画进画面，改在美化窗口里调整；这里只决定录制时要不要记下快捷键。
+        if polish_on {
+            effects = vec![
+                row(
+                    t("按键提示"),
+                    Some(t("美化录制时只记下快捷键，样式在美化窗口里调整；不记录普通文字输入")),
+                    self.rec_toggle("fx-keyboard", fx.keyboard, cx, |p, v| p.effects.keyboard = v),
+                ),
+                row(t("点击光圈、尾迹与滚轮提示"), Some(t("美化录制时在美化窗口的“光标”页里调整，录完也能随时改")), div()),
+            ];
+        }
         let reset = div()
             .id("fx-reset")
             .text_xs()
