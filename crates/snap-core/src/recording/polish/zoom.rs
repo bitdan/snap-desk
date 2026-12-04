@@ -199,6 +199,7 @@ mod tests {
             width: size.0,
             height: size.1,
             shapes: Vec::new(),
+            keys: None,
             breaks: Vec::new(),
             records: events.iter().map(|&(t_ms, x, y, buttons)| Record { t_ms, x, y, buttons, shape: 0 }).collect(),
         }

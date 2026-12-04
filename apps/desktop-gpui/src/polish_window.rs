@@ -1,7 +1,8 @@
 //! 美化窗口：美化录制完成后打开，左侧预览任意时刻的成品画面，右侧调整缩放、背景、外框与光标效果，
 //! 确认后导出（参数随视频保存为 `原名.polish.json`，再次打开时恢复）。
 //!
-//! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；下方固定导出区，
+//! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；“光标”页还有按键提示
+//! （录制时开启了按键提示才有：快捷键记在视频旁的 `.keys` 文件，画在成品角落）；下方固定导出区，
 //! 在导出按钮旁选择 MP4 或 GIF（美化录制一律录 MP4，录制前不再区分格式）。
 //!
 //! 预览与导出共用 core 的绘制（`snap_core::recording::polish::preview`），所见即所得。预览在后台生成，
@@ -26,6 +27,7 @@ use snap_core::recording::polish::{
     zoom::Region,
     Aspect, Background, Emphasis, Format, Params, Summary,
 };
+use snap_core::recording::config::KeyPosition;
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 const PLAY_ICON: &[u8] = include_bytes!("../assets/icons/play.svg");
@@ -83,6 +85,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
         ..Default::default()
     };
     let params = Params::load(&video);
+    let keys = polish::recorded_keys(&video);
     match cx.open_window(options, |_, cx| {
         cx.new(|cx| {
             let mut view = PolishWindow {
@@ -105,6 +108,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 focus_edit: false,
                 focus_drag: false,
                 tab: Tab::Zoom,
+                keys,
             };
             view.refresh(true, cx);
             view
@@ -146,6 +150,8 @@ struct PolishWindow {
     focus_drag: bool,
     /// 右侧图标栏选中的设置类别。
     tab: Tab,
+    /// 录制时记下了按键提示：录制时的默认位置；没有时不显示按键提示选项。
+    keys: Option<KeyPosition>,
 }
 
 /// 右侧设置的类别：图标栏每次只展开一类。
@@ -1059,6 +1065,23 @@ impl Render for PolishWindow {
             .child(chip("sway", self.t("随速度倾斜"), p.sway).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.sway = !p.sway))))
             .child(chip("ripple", self.t("点击波纹"), p.ripple).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.ripple = !p.ripple))));
 
+        // 按键提示：录制时记下的快捷键，画在成品角落。
+        let key_hints = self.keys.map(|recorded| {
+            let mut options = row().child(chip("keys-on", self.t("显示"), p.keys).on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.keys = !p.keys))));
+            if p.keys {
+                let current = p.key_position.unwrap_or(recorded);
+                for (index, (key, position)) in
+                    [("左上角", KeyPosition::TopLeft), ("左下角", KeyPosition::BottomLeft), ("右下角", KeyPosition::BottomRight)].into_iter().enumerate()
+                {
+                    options = options.child(
+                        chip(("keys-position", index), self.t(key), current == position)
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.key_position = Some(position)))),
+                    );
+                }
+            }
+            options
+        });
+
         // 输出：画面比例、格式与 GIF 帧率。
         let mut aspects = row();
         for (index, (label, aspect)) in [
@@ -1125,7 +1148,9 @@ impl Render for PolishWindow {
                 .child(section(self.t("光标大小")).mt(px(0.0)))
                 .child(cursor_size)
                 .child(section(self.t("光标效果")))
-                .child(effects),
+                .child(effects)
+                .children(key_hints.is_some().then(|| section(self.t("按键提示"))))
+                .children(key_hints),
         };
         let panel = div().w(px(PANEL)).h_full().flex().flex_col().gap(px(10.0)).child(content).child(actions);
 

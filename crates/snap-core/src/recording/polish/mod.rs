@@ -12,8 +12,10 @@ pub mod zoom;
 
 use super::{
     audio::{sample_time, AudioPacket, CHANNELS},
-    config::{EncodingPreference, OutputFormat, RecorderConfig, RecordingQuality},
+    compositor,
+    config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
     cursor_track::{sidecar_path, Track},
+    key_track::{self, KeyTrack},
     decoder::{Decoder, Packet},
     encoder,
     frame::BgraImage,
@@ -111,6 +113,10 @@ pub struct Params {
     pub ripple: bool,
     /// 镜头推拉平移时加运动模糊。
     pub motion_blur: bool,
+    /// 画出录制时记下的快捷键提示（录像带按键文件时）。
+    pub keys: bool,
+    /// 按键提示的位置；None 沿用录制时的设置。
+    pub key_position: Option<KeyPosition>,
     pub aspect: Aspect,
     pub format: Format,
     /// GIF 帧率（10 / 15 / 20）。
@@ -143,6 +149,8 @@ impl Default for Params {
             sway: true,
             ripple: true,
             motion_blur: true,
+            keys: true,
+            key_position: None,
             aspect: Aspect::Source,
             format: Format::Mp4,
             gif_fps: 15,
@@ -412,6 +420,19 @@ impl<'a> Renderer<'a> {
                 composer.draw_cursor(&mut frame, shape, at, params.cursor_scale * zoom * bounce, tilt);
             }
         }
+        // 按键提示画在整幅成品的角落，不随镜头缩放；尺寸按成品与录制画面的宽度比例换算。
+        if let Some(keys) = self.track.keys.as_ref().filter(|_| params.keys) {
+            let mut style = keys.effects(params.key_position);
+            style.size = ((f64::from(style.size) * f64::from(width) / source.0).round() as u32).max(1);
+            let pts = (t_ms * 10_000.0) as i64;
+            let window = i64::from(style.duration_ms) * 10_000;
+            let visible = keys
+                .keys
+                .iter()
+                .map(|k| (i64::from(k.t_ms) * 10_000, k.label.as_str()))
+                .filter(|(at, _)| *at <= pts && pts - at < window);
+            compositor::draw_keys(&mut frame, visible, pts, style);
+        }
         frame
     }
 }
@@ -577,8 +598,16 @@ fn render_at(track: &Track, decoder: &mut Decoder, params: &Params, t_ms: f64, m
     Ok(renderer.render(at, &image))
 }
 
+/// 读取光标轨道，并载入同名的按键文件（没有或损坏时不画按键提示）。
 fn read_track(video: &Path) -> Result<Track, String> {
-    Track::read(&sidecar_path(video)).map_err(|_| "这段录像没有光标轨道，请开启“美化录制”后重新录制。".to_string())
+    let mut track = Track::read(&sidecar_path(video)).map_err(|_| "这段录像没有光标轨道，请开启“美化录制”后重新录制。".to_string())?;
+    track.keys = KeyTrack::read(&key_track::sidecar_path(video)).ok();
+    Ok(track)
+}
+
+/// 这段录像记下的按键提示的默认位置；没有记录按键时为 None（美化窗口据此显示按键提示选项）。
+pub fn recorded_keys(video: &Path) -> Option<KeyPosition> {
+    KeyTrack::read(&key_track::sidecar_path(video)).ok().filter(|keys| !keys.keys.is_empty()).map(|keys| keys.position)
 }
 
 /// 失败或取消时删除未完成的输出。
@@ -1148,6 +1177,37 @@ mod tests {
         assert!(mean < 6.0, "预览与成品差异过大：{mean}");
         // 越过结尾时返回最后一帧，不报错。
         assert!(super::preview(&video, &params, 60_000.0).is_ok());
+    }
+
+    /// 按键文件：美化窗口能读到录制时的位置，预览把提示画在成品角落，关闭后不画。
+    #[cfg(windows)]
+    #[test]
+    fn recorded_keys_draw_in_the_output_corner_and_can_be_hidden() {
+        use crate::recording::config::InputEffects;
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        assert_eq!(recorded_keys(&video), None, "没有按键文件");
+        let effects = InputEffects { size: 24, duration_ms: 800, position: KeyPosition::BottomRight, ..InputEffects::default() };
+        KeyTrack::build(&[(1_000_000, "CTRL+S".into())], &effects, Some).write(&key_track::sidecar_path(&video)).unwrap();
+        assert_eq!(recorded_keys(&video), Some(KeyPosition::BottomRight));
+        let params = Params { zoom: false, padding: 0.0, ..Params::default() };
+        let shown = preview(&video, &params, 500.0).unwrap();
+        let hidden = preview(&video, &Params { keys: false, ..params.clone() }, 500.0).unwrap();
+        let changed = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            y.clone().flat_map(|py| x.clone().map(move |px| (px, py))).filter(|&(px, py)| {
+                let i = ((py * shown.width + px) * 4) as usize;
+                shown.data[i..i + 3] != hidden.data[i..i + 3]
+            }).count()
+        };
+        let (w, h) = shown.dimensions();
+        assert!(changed(w / 2..w, h / 2..h) > 50, "右下角有提示");
+        assert_eq!(changed(0..w / 2, 0..h / 2), 0, "其他位置不受影响");
+        // 位置可改，按键过了停留时长后不再显示。
+        let moved = preview(&video, &Params { key_position: Some(KeyPosition::TopLeft), ..params.clone() }, 500.0).unwrap();
+        assert_ne!(moved.data[..moved.data.len() / 4], hidden.data[..hidden.data.len() / 4]);
+        let later = preview(&video, &params, 950.0).unwrap();
+        let after = preview(&video, &Params { keys: false, ..params }, 950.0).unwrap();
+        assert_eq!(later.data, after.data);
     }
 
     #[test]

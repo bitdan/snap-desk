@@ -67,6 +67,9 @@ pub struct Track {
     /// 暂停恢复后的第一条记录下标；渲染阶段不在它与前一条之间插值。
     pub breaks: Vec<u32>,
     pub records: Vec<Record>,
+    /// 同一段录像的快捷键提示（`.keys` 文件，见 `key_track`）；不写进 `.cursor` 文件，
+    /// 由美化读取轨道时一并载入，没有时为 None。
+    pub keys: Option<super::key_track::KeyTrack>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +107,7 @@ impl Track {
             shapes,
             breaks: Vec::new(),
             records: Vec::new(),
+            keys: None,
         };
         let mut gap = false;
         let shape_count = track.shapes.len();
@@ -263,6 +267,7 @@ impl Track {
             shapes,
             breaks: header.breaks,
             records,
+            keys: None,
         })
     }
 }

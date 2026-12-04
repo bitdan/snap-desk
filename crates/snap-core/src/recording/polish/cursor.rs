@@ -143,6 +143,7 @@ mod tests {
             width: 100,
             height: 100,
             shapes: Vec::new(),
+            keys: None,
             breaks: vec![3],
             records: vec![
                 record(0, 0, 0, 0),
