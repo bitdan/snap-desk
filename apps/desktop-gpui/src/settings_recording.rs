@@ -11,15 +11,19 @@ impl SettingsView {
         use snap_core::recording::config::{EncodingPreference, KeyPosition, OutputFormat, RecordingQuality};
         let e = &s.recording_export;
         let p = crate::recording::preferences();
-        let mp4 = p.format == OutputFormat::Mp4;
+        let mp4 = p.recording_format() == OutputFormat::Mp4;
+        // 美化录制一律录 MP4，导出时在美化窗口里再选 MP4 或 GIF，这里不显示保存格式。
+        let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
         // 视频与导出、录制行为。
-        let mut video = vec![
-            row(
+        let mut video = Vec::new();
+        if !polish_on {
+            video.push(row(
                 t("保存格式"),
                 None,
                 self.rec_segmented("rec-format", p.format, vec![(OutputFormat::Mp4, "MP4".into()), (OutputFormat::Gif, "GIF".into())], cx, |p, v| p.format = v),
-            ),
-            row(
+            ));
+        }
+        video.push(row(
                 t("帧率"),
                 None,
                 if mp4 {
@@ -27,8 +31,7 @@ impl SettingsView {
                 } else {
                     self.rec_segmented("rec-fps", p.gif_fps, vec![(10, "10 FPS".into()), (20, "20 FPS".into())], cx, |p, v| p.gif_fps = v)
                 },
-            ),
-        ];
+        ));
         if mp4 {
             video.push(row(
                 t("画质"),
@@ -69,7 +72,7 @@ impl SettingsView {
         if snap_core::recording::cursor_sampler::supported() {
             behavior.push(row(
                 t("美化录制"),
-                Some(t("画面不带光标，另存光标轨道，录完可美化导出（仅 MP4，不含窗口录制）")),
+                Some(t("画面不带光标，另存光标轨道，录完在美化窗口里调整并选择 MP4 或 GIF 导出（不含窗口录制）")),
                 self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v),
             ));
         }

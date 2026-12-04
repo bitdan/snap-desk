@@ -55,9 +55,19 @@ struct Stored {
 }
 
 impl Preferences {
+    /// 实际录制的格式：开启美化录制（且平台支持）时一律录 MP4，到美化窗口导出时再选 MP4 或 GIF；
+    /// 否则按用户选的格式。
+    pub fn recording_format(&self) -> OutputFormat {
+        if self.polish && super::cursor_sampler::supported() {
+            OutputFormat::Mp4
+        } else {
+            self.format
+        }
+    }
+
     /// 当前格式下的帧率。
     pub fn fps(&self) -> u32 {
-        match self.format {
+        match self.recording_format() {
             OutputFormat::Mp4 => self.mp4_fps,
             OutputFormat::Gif => self.gif_fps,
         }
@@ -65,7 +75,7 @@ impl Preferences {
 
     /// 本平台能否录制声音（Windows / macOS 的 MP4）。
     pub fn audio_supported(&self) -> bool {
-        matches!(self.format, OutputFormat::Mp4)
+        matches!(self.recording_format(), OutputFormat::Mp4)
             && cfg!(any(target_os = "windows", target_os = "macos"))
     }
 
@@ -201,11 +211,12 @@ impl Preferences {
 
     /// 填入录制配置；音频只在支持时开启，Wayland 下关闭键鼠特效（无法读取全局输入）。
     pub fn apply(&self, config: &mut RecorderConfig) {
-        config.format = self.format;
+        let format = self.recording_format();
+        config.format = format;
         config.fps = self.fps();
         config.encoding = self.encoding;
         config.quality = self.quality;
-        config.bitrate = match self.format {
+        config.bitrate = match format {
             OutputFormat::Mp4 => self.mbps.map(|mbps| (mbps * 1_000_000.0).round() as u32),
             OutputFormat::Gif => None,
         };
@@ -216,8 +227,9 @@ impl Preferences {
         config.system_audio = audio && self.system_audio;
         config.microphone = audio && self.microphone;
         // 美化录制：光标与点击效果由渲染导出阶段重画，画面里不能再带一份。窗口录制的坐标随窗口移动，暂不支持。
+        // 开启美化时格式已固定为 MP4；窗口录制仍录 MP4，只是不带光标轨道、不进美化窗口。
         config.polish = self.polish
-            && self.format == OutputFormat::Mp4
+            && format == OutputFormat::Mp4
             && !matches!(config.source, super::config::CaptureSource::SelectedWindow)
             && super::cursor_sampler::supported();
         if config.polish {
@@ -286,9 +298,16 @@ mod tests {
         window.source = crate::recording::config::CaptureSource::SelectedWindow;
         preferences.apply(&mut window);
         assert!(!window.polish && window.capture_cursor && window.input_effects.clicks);
+        // 开启美化时格式不再区分：选了 GIF 也录 MP4，导出时再选格式。
         let mut gif = RecorderConfig::for_region(region);
+        gif.source = crate::recording::config::CaptureSource::SelectedMonitor;
         Preferences { format: OutputFormat::Gif, ..preferences }.apply(&mut gif);
-        assert!(!gif.polish && gif.capture_cursor);
+        assert_eq!(gif.polish, supported);
+        assert_eq!(matches!(gif.format, OutputFormat::Mp4), supported);
+        // 关闭美化时仍按选的格式录制。
+        let mut plain = RecorderConfig::for_region(region);
+        Preferences { format: OutputFormat::Gif, polish: false, ..preferences }.apply(&mut plain);
+        assert!(!plain.polish && matches!(plain.format, OutputFormat::Gif));
     }
 
     #[test]
