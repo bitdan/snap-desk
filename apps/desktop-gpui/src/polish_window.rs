@@ -1,6 +1,9 @@
 //! 美化窗口：美化录制完成后打开，左侧预览任意时刻的成品画面，右侧调整缩放、背景、外框与光标效果，
 //! 确认后导出（参数随视频保存为 `原名.polish.json`，再次打开时恢复）。
 //!
+//! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；下方固定导出区，
+//! 在导出按钮旁选择 MP4 或 GIF（美化录制一律录 MP4，录制前不再区分格式）。
+//!
 //! 预览与导出共用 core 的绘制（`snap_core::recording::polish::preview`），所见即所得。预览在后台生成，
 //! 参数或时刻连续变化时只生成最后一次（代次号丢弃过期结果）。
 //!
@@ -31,6 +34,8 @@ const PREVIOUS_ICON: &[u8] = include_bytes!("../assets/icons/chevrons-left.svg")
 const NEXT_ICON: &[u8] = include_bytes!("../assets/icons/chevrons-right.svg");
 const ZOOM_ICON: &[u8] = include_bytes!("../assets/icons/zoom-in.svg");
 const VIDEO_ICON: &[u8] = include_bytes!("../assets/icons/video.svg");
+const PALETTE_ICON: &[u8] = include_bytes!("../assets/icons/palette.svg");
+const POINTER_ICON: &[u8] = include_bytes!("../assets/icons/mouse-pointer-2.svg");
 /// 视频轨与缩放片段轨的颜色（浅底、描边、选中）。
 const CLIP_COLORS: (u32, u32) = (0xdbeafe, 0x93c5fd);
 const ZOOM_COLORS: (u32, u32, u32) = (0xf3e8ff, 0xd8b4fe, 0xc084fc);
@@ -99,6 +104,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 stage: Rc::new(Cell::new(Bounds::default())),
                 focus_edit: false,
                 focus_drag: false,
+                tab: Tab::Zoom,
             };
             view.refresh(true, cx);
             view
@@ -138,6 +144,16 @@ struct PolishWindow {
     focus_edit: bool,
     /// 正在拖动焦点方框。
     focus_drag: bool,
+    /// 右侧图标栏选中的设置类别。
+    tab: Tab,
+}
+
+/// 右侧设置的类别：图标栏每次只展开一类。
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Zoom,
+    Look,
+    Cursor,
 }
 
 /// 缩放块被拖动的部位。
@@ -433,6 +449,7 @@ impl PolishWindow {
             self.refresh(false, cx);
         }
         self.selected = Some(index);
+        self.tab = Tab::Zoom;
         self.block = Some(BlockDrag { index, part, grab_ms: self.time_at(x), grab_x: x, original, moved: false });
         cx.notify();
     }
@@ -1069,43 +1086,84 @@ impl Render for PolishWindow {
             }
         }
 
+        // 导出：格式在导出按钮旁选择（录制时不再区分格式）。
         let actions = div()
-            .mt_auto()
-            .pt(px(14.0))
+            .pt(px(10.0))
+            .border_t_1()
+            .border_color(rgb(c.border))
             .flex()
+            .flex_col()
             .gap(px(8.0))
-            .child(chip("reset", self.t("恢复默认"), false).flex_1().on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| *p = Params::default()))))
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(self.t("导出格式")))
+            .child(formats)
+            .children(self.loading.then(|| div().text_xs().text_color(rgb(c.muted)).child(self.t("正在生成预览…"))))
+            .child(div().flex().gap(px(8.0)).child(chip("reset", self.t("恢复默认"), false).flex_1().on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| *p = Params::default()))))
             .child(
                 chip("export", self.t("导出"), true)
                     .flex_1()
                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.export(window, cx))),
-            );
+            ));
 
-        let panel = div()
-            .id("polish-panel")
-            .w(px(PANEL))
+        // 当前类别的设置（可滚动），下方固定导出区。
+        let content = div().id("polish-panel").flex_1().min_h(px(0.0)).flex().flex_col().overflow_y_scroll();
+        let content = match self.tab {
+            Tab::Zoom => content
+                .child(section(self.t("缩放")).mt(px(0.0)))
+                .child(zoom)
+                .children(p.zoom.then(|| section(self.t("缩放片段"))))
+                .child(spans),
+            Tab::Look => content
+                .child(section(self.t("背景")).mt(px(0.0)))
+                .child(backgrounds)
+                .child(section(self.t("画面比例")))
+                .child(aspects)
+                .child(section(self.t("留白")))
+                .child(padding)
+                .child(section(self.t("圆角")))
+                .child(corners),
+            Tab::Cursor => content
+                .child(section(self.t("光标大小")).mt(px(0.0)))
+                .child(cursor_size)
+                .child(section(self.t("光标效果")))
+                .child(effects),
+        };
+        let panel = div().w(px(PANEL)).h_full().flex().flex_col().gap(px(10.0)).child(content).child(actions);
+
+        // 图标栏：贴在最右侧，图标下方带简短文字。
+        let rail_item = |tab: Tab, icon: &'static [u8], label: String, id: &'static str| {
+            let on = self.tab == tab;
+            div()
+                .id(id)
+                .w(px(52.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .text_size(px(10.0))
+                .text_color(rgb(if on { c.active_fg } else { c.muted }))
+                .bg(rgb(if on { c.active_bg } else { c.surface }))
+                .hover(|s| s.bg(rgb(c.hover)))
+                .child(Icon::default().data(icon).size(px(18.0)).text_color(rgb(if on { c.active_fg } else { c.muted })))
+                .child(label)
+                .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                    v.tab = tab;
+                    cx.notify();
+                }))
+        };
+        let rail = div()
             .h_full()
+            .pl(px(10.0))
+            .border_l_1()
+            .border_color(rgb(c.border))
             .flex()
             .flex_col()
-            .overflow_y_scroll()
-            .child(section(self.t("缩放")).mt(px(0.0)))
-            .child(zoom)
-            .children(p.zoom.then(|| section(self.t("缩放片段"))))
-            .child(spans)
-            .child(section(self.t("背景")))
-            .child(backgrounds)
-            .child(section(self.t("留白")))
-            .child(padding)
-            .child(section(self.t("圆角")))
-            .child(corners)
-            .child(section(self.t("光标")))
-            .child(cursor_size)
-            .child(div().mt(px(6.0)).child(effects))
-            .child(section(self.t("输出")))
-            .child(aspects)
-            .child(div().mt(px(6.0)).child(formats))
-            .children(self.loading.then(|| div().mt(px(12.0)).text_xs().text_color(rgb(c.muted)).child(self.t("正在生成预览…"))))
-            .child(actions);
+            .gap(px(6.0))
+            .child(rail_item(Tab::Zoom, ZOOM_ICON, self.t("缩放"), "tab-zoom"))
+            .child(rail_item(Tab::Look, PALETTE_ICON, self.t("外观"), "tab-look"))
+            .child(rail_item(Tab::Cursor, POINTER_ICON, self.t("光标"), "tab-cursor"));
 
         div()
             .size_full()
@@ -1149,6 +1207,7 @@ impl Render for PolishWindow {
             )
             .child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().gap(px(10.0)).child(stage).child(player))
             .child(panel)
+            .child(rail)
     }
 }
 
