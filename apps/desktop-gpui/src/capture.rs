@@ -2573,8 +2573,13 @@ fn record_options(
     let gif = p.recording_format() == OutputFormat::Gif;
     // 美化录制一律录 MP4，导出时再选格式，录制前不显示格式。
     let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
-    let fps = if gif { vec![10, 20] } else { crate::recording::mp4_frame_rates(p.mp4_fps) };
-    let current_fps = p.fps();
+    let fps = if gif { vec![10, 20] } else { crate::recording::MP4_FRAME_RATES.to_vec() };
+    let high_fps_available = gif || crate::recording::high_fps_available();
+    // 选过 120 但现在没有高刷屏：录制会按 60 进行，选中状态也显示 60。
+    let current_fps = match p.fps() {
+        snap_core::recording::refresh::HIGH_FPS if !high_fps_available => 60,
+        fps => fps,
+    };
     let mut row = div()
         .h(px(annotate::OPTIONS_HEIGHT))
         .px(px(8.0))
@@ -2632,6 +2637,25 @@ fn record_options(
     }
     for (index, value) in fps.into_iter().enumerate() {
         let id = ["rec-fps-low", "rec-fps-high", "rec-fps-max"][index.min(2)];
+        // 高刷帧率总显示；没有高刷显示器时置灰、不能点，悬停说明原因。
+        if value == snap_core::recording::refresh::HIGH_FPS && !high_fps_available {
+            let tip = text(crate::recording::HIGH_FPS_UNAVAILABLE);
+            row = row.child(
+                div()
+                    .id(id)
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .text_xs()
+                    .opacity(0.4)
+                    .text_color(rgb(annotate::muted()))
+                    .child(format!("{value} FPS"))
+                    .tooltip(move |_, cx| cx.new(|_| annotate::Tooltip(tip.clone().into())).into()),
+            );
+            continue;
+        }
         row = row.child(chip(id, format!("{value} FPS"), current_fps == value, Box::new(move |p| {
             if p.recording_format() == OutputFormat::Gif { p.gif_fps = value } else { p.mp4_fps = value }
         })));

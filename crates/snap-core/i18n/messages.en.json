@@ -1521,6 +1521,7 @@
   "录制方式": "Recording mode",
   "录后编辑": "Edit after recording",
   "整个窗口仅支持直接保存": "Whole window: save immediately only",
+  "需要刷新率 100Hz 及以上的显示器": "Needs a display running at 100 Hz or higher",
   "正在导出录屏": "Exporting recording",
   "单击取消": "Click to cancel",
   "导出完成，单击在文件夹中显示": "Exported, click to show in folder",

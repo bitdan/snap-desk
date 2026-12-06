@@ -28,7 +28,17 @@ impl SettingsView {
                 t("帧率"),
                 None,
                 if mp4 {
-                    self.rec_segmented("rec-fps", p.mp4_fps, crate::recording::mp4_frame_rates(p.mp4_fps).into_iter().map(|v| (v, format!("{v} FPS"))).collect(), cx, |p, v| p.mp4_fps = v)
+                {
+                    // 120 FPS 总显示；没有高刷显示器时置灰不可选（选过的按 60 显示，录制也按 60）。
+                    use snap_core::recording::refresh::HIGH_FPS;
+                    let available = crate::recording::high_fps_available();
+                    let current = if p.mp4_fps == HIGH_FPS && !available { 60 } else { p.mp4_fps };
+                    let options = crate::recording::MP4_FRAME_RATES.into_iter().map(|v| (v, format!("{v} FPS"))).collect();
+                    let unavailable = (!available).then(|| (HIGH_FPS, t(crate::recording::HIGH_FPS_UNAVAILABLE)));
+                    self.segmented_core("rec-fps", current, options, unavailable, cx, |view, value, cx| {
+                        view.change_recording(cx, move |p| p.mp4_fps = value);
+                    })
+                }
                 } else {
                     self.rec_segmented("rec-fps", p.gif_fps, vec![(10, "10 FPS".into()), (20, "20 FPS".into())], cx, |p, v| p.gif_fps = v)
                 },

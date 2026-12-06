@@ -197,15 +197,16 @@ pub fn preferences() -> Preferences {
         .unwrap_or_default()
 }
 
-/// MP4 可选的帧率：30 / 60，有高刷显示器时再加 120。已选 120 时总保留它，选中状态才看得见。
-pub fn mp4_frame_rates(current: u32) -> Vec<u32> {
+/// MP4 可选的帧率；最后一项高刷总是显示，只有 [`high_fps_available`] 时才能选。
+pub const MP4_FRAME_RATES: [u32; 3] = [30, 60, snap_core::recording::refresh::HIGH_FPS];
+
+/// 高刷帧率不可选时的说明（悬停在置灰的 120 FPS 上显示）。
+pub const HIGH_FPS_UNAVAILABLE: &str = "需要刷新率 100Hz 及以上的显示器";
+
+/// 是否接着高刷显示器（任一块达到 100Hz）。
+pub fn high_fps_available() -> bool {
     use snap_core::recording::refresh;
-    let mut rates = vec![30, 60];
-    let fast = refresh::max_refresh_hz().is_some_and(|hz| hz >= refresh::HIGH_REFRESH_MIN_HZ);
-    if fast || current == refresh::HIGH_FPS {
-        rates.push(refresh::HIGH_FPS);
-    }
-    rates
+    refresh::max_refresh_hz().is_some_and(|hz| hz >= refresh::HIGH_REFRESH_MIN_HZ)
 }
 
 pub fn save_preferences(preferences: &Preferences) {
