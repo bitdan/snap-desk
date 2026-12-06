@@ -63,14 +63,9 @@ impl SettingsView {
         let mut behavior = Vec::new();
         // 录制方式：只在支持录后编辑的平台显示（其他平台总是直接保存）。
         if snap_core::recording::cursor_sampler::supported() {
-            let hint = if polish_on {
-                t("录完在编辑窗口里添加缩放、光标、按键提示等效果，再选 MP4 或 GIF 导出；录整个窗口时直接保存")
-            } else {
-                t("录完立即保存原始画面，不带键鼠特效")
-            };
             behavior.push(row(
                 t("录制方式"),
-                Some(hint),
+                None,
                 self.rec_segmented("rec-mode", p.polish, vec![(true, t("录后编辑")), (false, t("直接保存"))], cx, |p, v| p.polish = v),
             ));
         }

@@ -158,6 +158,7 @@ impl SettingsView {
                 ),
                 row(
                     t("导出时包含服务密钥"),
+                    // 后果提示（明文密钥）属于 AGENTS.md 要求保留的风险说明，不按“设置行不写说明”删除。
                     Some(t("备份文件将含明文密钥，仅在自己的设备间迁移时使用。")),
                     switch("include-secrets", include, true).on_click(cx.listener(
                         move |view, _: &ClickEvent, _, cx| {
