@@ -102,7 +102,7 @@ impl Preferences {
             Some("gif") => result.format = OutputFormat::Gif,
             _ => {}
         }
-        if let Some(fps) = integer(source.get("mp4Fps"), 30, 60).filter(|v| matches!(v, 30 | 60)) {
+        if let Some(fps) = integer(source.get("mp4Fps"), 30, 120).filter(|v| matches!(v, 30 | 60 | 120)) {
             result.mp4_fps = fps as u32;
         }
         if let Some(fps) = integer(source.get("gifFps"), 10, 20).filter(|v| matches!(v, 10 | 20)) {

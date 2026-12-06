@@ -125,6 +125,7 @@ impl MediaFoundation {
         height: u32,
         fps: u32,
         bitrate: u32,
+        quality: Option<u32>,
         preference: EncodingPreference,
         audio: bool,
     ) -> WinResult<Self> {
@@ -148,11 +149,17 @@ impl MediaFoundation {
                 MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attributes)?;
             let output = media_type(width, height, fps, &MFVideoFormat_H264)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            // 不指定时系统编码器多用 Baseline（无 CABAC、无 8×8 变换），同样码率下文字边缘更糊。
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             let stream = writer.AddStream(&output)?;
             let input = media_type(width, height, fps, &MFVideoFormat_NV12)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
             input.SetUINT32(&MF_MT_SAMPLE_SIZE, width * height * 3 / 2)?;
-            writer.SetInputMediaType(stream, &input, None)?;
+            // 编码参数：质量优先于速度。个别编码器不接受这些参数时去掉参数重试，不让录屏因此失败。
+            let parameters = encoding_parameters(quality)?;
+            if writer.SetInputMediaType(stream, &input, &parameters).is_err() {
+                writer.SetInputMediaType(stream, &input, None)?;
+            }
             let audio_stream = if audio {
                 let output = audio_type(&MFAudioFormat_AAC)?;
                 // AAC-LC，48 kHz 双声道、160 kbit/s；MP4 使用 raw AAC payload。
@@ -211,6 +218,25 @@ impl MediaFoundation {
     fn finish(&self) -> WinResult<()> {
         unsafe { self.writer.Finalize() }
     }
+}
+
+/// 传给 H.264 编码器的 CODECAPI 参数（Sink Writer 转交给编码器的 ICodecAPI）。
+///
+/// `quality` 为 Some 时按固定画质编码（0–100，见 `RecorderConfig::target_quality`），None 时保持
+/// 编码器默认的恒定码率（`MF_MT_AVG_BITRATE`）。实测峰值受限可变码率在静止文字上不比恒定码率好，没有采用。
+unsafe fn encoding_parameters(quality: Option<u32>) -> WinResult<IMFAttributes> {
+    let mut attributes = None;
+    MFCreateAttributes(&mut attributes, 4)?;
+    let attributes = attributes.unwrap();
+    // 0–100，越大越偏向画质（更充分的运动搜索与模式选择）；录屏画面小、变化少，硬件编码器余量充足。
+    attributes.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 100)?;
+    // 不用 B 帧：High 档次下软件编码器会插入 B 帧，解码时间戳随之偏移一帧，美化导出按时间对齐画面会错位。
+    attributes.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+    if let Some(quality) = quality {
+        attributes.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality.0 as u32)?;
+        attributes.SetUINT32(&CODECAPI_AVEncCommonQuality, quality.min(100))?;
+    }
+    Ok(attributes)
 }
 
 /// PCM 与 AAC 的公共格式；系统 AAC 编码器要求 16-bit 输入。
@@ -389,7 +415,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("sparse.mp4");
         let mut encoder = MediaFoundation::new(
-            &path, 64, 64, 30, 1_000_000, EncodingPreference::Software, false,
+            &path, 64, 64, 30, 1_000_000, None, EncodingPreference::Software, false,
         ).unwrap();
         let mut image = BgraImage::new(64, 64);
         image.data.fill(255);
@@ -487,7 +513,7 @@ mod tests {
         // 临时输出也显式声明容器，不允许依赖 .mp4 后缀才能初始化。
         let path = root.path().join("snapdesk-pending-audio-video");
         assert!(path.extension().is_none());
-        let mut encoder = MediaFoundation::new(&path, 64, 64, 30, 1_000_000,
+        let mut encoder = MediaFoundation::new(&path, 64, 64, 30, 1_000_000, None,
             EncodingPreference::Software, true).unwrap();
         encoder.push(&BgraImage::new(64, 64), 0).unwrap();
         let mut mixer = super::super::super::audio::Mixer::default();

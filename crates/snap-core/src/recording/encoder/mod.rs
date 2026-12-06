@@ -13,6 +13,9 @@ mod avfoundation;
 #[cfg(target_os = "linux")]
 mod linux;
 mod pixels;
+/// 手动运行的录屏画质测量（见文件说明）。
+#[cfg(all(test, target_os = "windows"))]
+mod quality_bench;
 /// 解码器测试用编码侧的 NV12 转换验证逆变换。
 #[cfg(test)]
 pub(crate) mod pixels_for_tests {
@@ -20,7 +23,7 @@ pub(crate) mod pixels_for_tests {
 }
 
 /// 只有读取到硬件转换器标识才报告硬件；系统未公开信息时保留未知。
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EncoderKind {
     Hardware,
@@ -49,17 +52,21 @@ pub fn create(
     height: u32,
     fps: u32,
     bitrate: u32,
+    quality: Option<u32>,
     preference: EncodingPreference,
     format: OutputFormat,
     audio: bool,
 ) -> Result<Box<dyn Encoder>, String> {
+    // 固定画质只有 Windows 系统编码器支持；其他平台按码率。
+    #[cfg(not(target_os = "windows"))]
+    let _ = quality;
     if matches!(format, OutputFormat::Gif) {
         if audio { return Err("GIF 不支持音频。".into()); }
         return Ok(Box::new(super::gif::GifEncoder::new(path, width, height)?));
     }
     #[cfg(target_os = "windows")]
     return Ok(Box::new(
-        media_foundation::MediaFoundation::new(path, width, height, fps, bitrate, preference, audio)
+        media_foundation::MediaFoundation::new(path, width, height, fps, bitrate, quality, preference, audio)
             .map_err(|e| {
                 format!("无法初始化系统 H.264 / AAC 编码器：{e}。请检查媒体组件、分辨率和磁盘空间。")
             })?,
@@ -113,6 +120,7 @@ pub fn probe(
     height: u32,
     fps: u32,
     bitrate: u32,
+    quality: Option<u32>,
     preference: EncodingPreference,
     format: OutputFormat,
     audio: bool,
@@ -125,6 +133,7 @@ pub fn probe(
             height,
             fps,
             bitrate,
+            quality,
             mode,
             format,
             audio,

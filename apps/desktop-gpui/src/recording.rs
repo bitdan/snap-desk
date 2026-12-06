@@ -197,6 +197,18 @@ pub fn preferences() -> Preferences {
         .unwrap_or_default()
 }
 
+/// MP4 可选的帧率；最后一项高刷总是显示，只有 [`high_fps_available`] 时才能选。
+pub const MP4_FRAME_RATES: [u32; 3] = [30, 60, snap_core::recording::refresh::HIGH_FPS];
+
+/// 高刷帧率不可选时的说明（悬停在置灰的 120 FPS 上显示）。
+pub const HIGH_FPS_UNAVAILABLE: &str = "需要刷新率 100Hz 及以上的显示器";
+
+/// 是否接着高刷显示器（任一块达到 100Hz）。
+pub fn high_fps_available() -> bool {
+    use snap_core::recording::refresh;
+    refresh::max_refresh_hz().is_some_and(|hz| hz >= refresh::HIGH_REFRESH_MIN_HZ)
+}
+
 pub fn save_preferences(preferences: &Preferences) {
     if let Some(path) = preferences_path() {
         if let Err(error) = preferences.save(&path) {
@@ -305,6 +317,10 @@ pub async fn prepare(cx: &mut AsyncApp, request: Request) -> Result<Prepared, St
     // GPUI 版没有主界面需要收起。
     config.hide_main_window = false;
     request.preferences.apply(&mut config);
+    // 高刷（120 FPS）只在录制所在显示器达到高刷、区域不超过编码能力时生效，否则退回 60。
+    if config.format == snap_core::recording::config::OutputFormat::Mp4 {
+        config.fps = snap_core::recording::refresh::effective_fps(config.fps, (display.x, display.y), region);
+    }
     config.validate(source_size)?;
     // 截图中的标注使用截图坐标；录制层以选区左上角为原点。
     let shapes = if request.shapes.is_empty() {
@@ -338,6 +354,7 @@ pub async fn prepare(cx: &mut AsyncApp, request: Request) -> Result<Prepared, St
                 c.region.height,
                 c.fps,
                 c.target_bitrate(),
+                c.target_quality(),
                 c.encoding,
                 c.format,
                 c.system_audio || c.microphone,

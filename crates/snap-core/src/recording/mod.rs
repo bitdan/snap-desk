@@ -23,6 +23,7 @@ pub mod output;
 mod pipeline;
 pub mod polish;
 pub mod preferences;
+pub mod refresh;
 pub mod stats;
 pub mod timeline;
 #[cfg(test)]

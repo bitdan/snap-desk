@@ -184,6 +184,22 @@ impl RecorderConfig {
         estimated_bitrate(self.region.width, self.region.height, self.fps, self.quality)
     }
 
+    /// 固定画质编码的画质值（0–100）；None 表示按 [`RecorderConfig::target_bitrate`] 恒定码率编码。
+    ///
+    /// 录屏画面大多静止、局部变化：恒定码率会把开头和画面突变后的几帧压糊，静止时又浪费码率。
+    /// 实测（1080p60 文字画面，见 `encoder/quality_bench.rs`）固定画质 95 的最差帧比“高清”码率高约 4 dB，
+    /// 文件却小一半以上。只有 Windows 系统编码器支持；设了自定义码率或 GIF 时仍按码率。
+    pub fn target_quality(&self) -> Option<u32> {
+        if matches!(self.format, OutputFormat::Gif) || self.bitrate.is_some() {
+            return None;
+        }
+        Some(match self.quality {
+            RecordingQuality::Economy => 90,
+            RecordingQuality::Balanced => 95,
+            RecordingQuality::High => 98,
+        })
+    }
+
     pub fn validate(&self, size: (u32, u32)) -> Result<(), String> {
         self.input_effects.validate()?;
         if self
@@ -197,10 +213,11 @@ impl RecorderConfig {
             return Err("录屏倒计时仅支持立即、3 秒或 5 秒。".into());
         }
         if !match self.format {
-            OutputFormat::Mp4 => matches!(self.fps, 30 | 60),
+            // 120 为高刷录制（见 refresh::effective_fps，显示器不够快或区域太大时已退回 60）。
+            OutputFormat::Mp4 => matches!(self.fps, 30 | 60 | super::refresh::HIGH_FPS),
             OutputFormat::Gif => matches!(self.fps, 10 | 20),
         } {
-            return Err("MP4 支持 30 / 60 FPS，GIF 支持 10 / 20 FPS。".into());
+            return Err("MP4 支持 30 / 60 / 120 FPS，GIF 支持 10 / 20 FPS。".into());
         }
         if (self.system_audio || self.microphone)
             && (matches!(self.format, OutputFormat::Gif)

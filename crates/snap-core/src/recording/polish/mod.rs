@@ -780,11 +780,12 @@ pub fn export(
             let fps = if gif { params.gif_fps } else { fps };
             let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: canvas.0, height: canvas.1 });
             config.fps = fps;
-            // 重新编码会再损失一次画质，按“高”档码率输出。
+            // 重新编码会再损失一次画质，按“高清”档输出。
             config.quality = RecordingQuality::High;
             let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
+            config.format = format;
             let create = |preference| {
-                encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), preference, format, audio && !gif)
+                encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), config.target_quality(), preference, format, audio && !gif)
             };
             let mut encoder = match create(preference) {
                 Err(_) if preference == EncodingPreference::Auto => create(EncodingPreference::Software)?,
@@ -963,7 +964,7 @@ mod tests {
         let video = dir.join("录屏.mp4");
         let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: size.0, height: size.1 });
         config.fps = fps;
-        let mut encoder = encoder::create(&video, size.0, size.1, fps, config.target_bitrate(), EncodingPreference::Auto, OutputFormat::Mp4, true).unwrap();
+        let mut encoder = encoder::create(&video, size.0, size.1, fps, config.target_bitrate(), config.target_quality(), EncodingPreference::Auto, OutputFormat::Mp4, true).unwrap();
         let frames = i64::from(fps * seconds);
         let step = 10_000_000 / i64::from(fps);
         let mut image = BgraImage::new(size.0, size.1);

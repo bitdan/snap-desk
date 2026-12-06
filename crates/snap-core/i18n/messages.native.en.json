@@ -405,7 +405,7 @@
   "键鼠特效尺寸需为 12–64 像素，持续时间需为 200–2000 毫秒。": "Input effect size must be 12–64 pixels and duration 200–2000 milliseconds.",
   "自定义录屏码率需为 1–80 Mbps。": "Custom recording bitrate must be 1–80 Mbps.",
   "录屏倒计时仅支持立即、3 秒或 5 秒。": "Recording countdown must be immediate, 3 seconds or 5 seconds.",
-  "MP4 支持 30 / 60 FPS，GIF 支持 10 / 20 FPS。": "MP4 supports 30 / 60 FPS; GIF supports 10 / 20 FPS.",
+  "MP4 支持 30 / 60 / 120 FPS，GIF 支持 10 / 20 FPS。": "MP4 supports 30 / 60 / 120 FPS; GIF supports 10 / 20 FPS.",
   "音频录制仅支持 Windows MP4，GIF 不支持声音。": "Audio recording supports Windows MP4 only; GIF has no audio.",
   "GIF 单边不能超过 65535 像素。": "GIF dimensions must not exceed 65535 pixels per side.",
   "录屏选区需在来源范围内，至少 2×2，最多 1600 万像素。": "Recording region must fit the source, be at least 2×2 and no larger than 16 million pixels.",

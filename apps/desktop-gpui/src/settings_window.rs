@@ -1297,6 +1297,19 @@ impl SettingsView {
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static,
     ) -> Div {
+        self.segmented_core(id, current, options, None, cx, pick)
+    }
+
+    /// 分段控件；`unavailable` 中的选项照常显示但置灰、不能点，悬停显示原因。
+    pub(super) fn segmented_core<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        current: T,
+        options: Vec<(T, String)>,
+        unavailable: Option<(T, String)>,
+        cx: &mut Context<Self>,
+        pick: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static,
+    ) -> Div {
         let mut group = div()
             .flex()
             .flex_wrap()
@@ -1318,8 +1331,17 @@ impl SettingsView {
                 .items_center()
                 .rounded(px(4.0))
                 .text_xs()
-                .cursor_pointer()
                 .child(label);
+            if let Some((_, reason)) = unavailable.as_ref().filter(|(v, _)| *v == value) {
+                let reason = reason.clone();
+                group = group.child(
+                    item.opacity(0.4)
+                        .text_color(rgb(col::muted()))
+                        .tooltip(move |_, cx| cx.new(|_| crate::annotate::Tooltip(reason.clone().into())).into()),
+                );
+                continue;
+            }
+            item = item.cursor_pointer();
             item = if selected {
                 item.bg(rgb(col::accent_soft())).text_color(rgb(col::accent_fg()))
             } else {
