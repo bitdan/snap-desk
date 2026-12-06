@@ -66,7 +66,7 @@ impl SettingsView {
             heading(t("启动")).into_any_element(),
             card(vec![row(
                 t("启动时恢复贴图"),
-                Some(t("退出时仍打开的贴图，下次启动时原位贴回")),
+                None,
                 self.toggle("pin-restore-startup", s.pin_restore_on_startup, cx, |s, v| s.pin_restore_on_startup = v),
             )])
             .into_any_element(),
@@ -227,7 +227,7 @@ impl SettingsView {
                 ),
                 row(
                     t("不记录这些程序复制的内容"),
-                    Some(t("填写程序文件名，用逗号分隔")),
+                    None,
                     self.text_input(&self.excluded, 240.0),
                 ),
             ])

@@ -205,6 +205,28 @@ impl Params {
         std::fs::write(Self::path(video), bytes).map_err(|_| "无法保存美化参数。".to_string())
     }
 
+    /// 作为新录像默认值的部分：去掉只属于这段录像的裁剪与手动缩放片段。
+    pub fn as_template(&self) -> Self {
+        Self { trim_start_ms: 0.0, trim_end_ms: None, regions: None, ..self.clone() }
+    }
+
+    /// 读取“设为默认”保存的参数（`path` 为设置目录下的文件）；不存在或损坏时为 None。
+    pub fn load_template(path: &Path) -> Option<Self> {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Params>(&bytes).ok())
+            .map(|params| params.sanitized().as_template())
+    }
+
+    /// 保存为新录像的默认参数（只存 [`Params::as_template`] 的部分）。
+    pub fn save_template(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.as_template()).map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|_| "无法保存默认编辑参数。".to_string())
+    }
+
     fn sanitized(self) -> Self {
         let finite = |v: f64, lo: f64, hi: f64, fallback: f64| if v.is_finite() { v.clamp(lo, hi) } else { fallback };
         let defaults = Self::default();
@@ -892,6 +914,30 @@ pub fn available_output(video: &Path, extension: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_template_keeps_effects_but_not_trim_or_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings").join("polish-defaults.json");
+        assert!(Params::load_template(&path).is_none());
+        let params = Params {
+            keys: false,
+            trail: true,
+            zoom_scale: 2.2,
+            trim_start_ms: 1200.0,
+            trim_end_ms: Some(5000.0),
+            regions: Some(Vec::new()),
+            ..Params::default()
+        };
+        params.save_template(&path).unwrap();
+        let template = Params::load_template(&path).unwrap();
+        assert!(!template.keys && template.trail);
+        assert_eq!(template.zoom_scale, 2.2);
+        assert_eq!((template.trim_start_ms, template.trim_end_ms, template.regions.is_none()), (0.0, None, true));
+        assert_eq!(template, params.as_template());
+        std::fs::write(&path, "broken").unwrap();
+        assert!(Params::load_template(&path).is_none());
+    }
 
     #[test]
     fn output_name_avoids_existing_files() {

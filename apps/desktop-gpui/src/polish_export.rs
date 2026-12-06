@@ -1,4 +1,4 @@
-//! 美化导出的外壳：美化窗口确认后在后台导出，右下角显示进度卡片（单击取消），
+//! 美化导出的外壳：编辑窗口确认后在后台导出，右下角显示进度卡片（单击取消），
 //! 完成后提示“美化完成”并可定位文件。导出本身在 `snap_core::recording::polish`，这里只负责线程与提示。
 //!
 //! 同时只运行一个导出；新的导出请求在上一个结束前忽略（记录日志）。
@@ -119,7 +119,7 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
         ..Default::default()
     };
     let card = Card {
-        title: t("正在美化录屏"),
+        title: t("正在导出录屏"),
         name,
         hint: t("单击取消"),
         progress: progress.clone(),
@@ -173,12 +173,12 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
             match result {
                 Ok(output) => {
                     log::info!("event=gpui.polish_finished elapsed_ms={}", started.elapsed().as_millis());
-                    crate::toast::show(cx, "美化完成，单击在文件夹中显示", output);
+                    crate::toast::show(cx, "导出完成，单击在文件夹中显示", output);
                 }
                 Err(_) if cancelled => log::info!("event=gpui.polish_cancelled"),
                 Err(error) => {
                     crate::logging::event("gpui.polish_failed").message(&error).error();
-                    crate::toast::show(cx, "美化导出失败，单击查看原录屏", video);
+                    crate::toast::show(cx, "导出失败，单击查看原录屏", video);
                 }
             }
         });

@@ -483,8 +483,12 @@ impl SettingsView {
             window,
             cx,
         );
-        let excluded = input(settings.clipboard.excluded_apps.join(", "), window, cx);
         let placeholder = |key: &str| snap_core::i18n::for_language(&settings.appearance.language, key).to_owned();
+        // 设置行不写说明小字，填写格式放进占位文字。
+        let excluded_hint = placeholder("程序文件名，逗号分隔");
+        let excluded = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(excluded_hint).default_value(settings.clipboard.excluded_apps.join(", "))
+        });
         let (mirror_hint, proxy_hint) = (placeholder("可选，如 https://mirror.example/"), placeholder("可选，如 http://127.0.0.1:7890"));
         let update_mirror = cx.new(|cx| {
             InputState::new(window, cx).placeholder(mirror_hint).default_value(settings.update_network.mirror.clone())

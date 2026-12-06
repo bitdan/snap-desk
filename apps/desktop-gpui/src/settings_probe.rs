@@ -119,12 +119,9 @@ impl SettingsView {
             button =
                 button.on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.start_probe(cx)));
         }
-        let hint = if running {
-            t("切换到目标软件并按快捷键；测试不会执行截图或录屏。")
-        } else {
-            t("开始后五秒内切换到目标软件并按快捷键，收到按键即结束。")
-        };
-        let mut rows = vec![row(t("快捷键没有反应"), Some(hint), button)];
+        // 只在检测进行中提示下一步操作（状态），空闲时不写说明。
+        let hint = running.then(|| t("切换到目标软件并按快捷键；测试不会执行截图或录屏。"));
+        let mut rows = vec![row(t("快捷键没有反应"), hint, button)];
         match &self.probe.result {
             Some(Err(error)) => rows.push(
                 div()

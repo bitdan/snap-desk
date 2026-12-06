@@ -144,12 +144,12 @@ impl SettingsView {
                 ),
                 row(
                     t("截图历史"),
-                    Some(t("截图浮层里按 , . 回看最近的截图，超出时删去最旧的")),
+                    None,
                     self.number(Number::CaptureHistory, t),
                 ),
                 row(
                     t("重启后保留截图历史"),
-                    Some(t("关闭时每次退出都清空截图历史")),
+                    None,
                     self.toggle("history-persist", s.screenshot_history_persist, cx, |s, v| {
                         s.screenshot_history_persist = v
                     }),

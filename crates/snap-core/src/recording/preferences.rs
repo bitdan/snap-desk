@@ -2,8 +2,9 @@
 //!
 //! 键鼠特效不画进录像，只在美化窗口里调整（见 [`super::polish::Params`]）；旧文件里的 `effects` 读取时忽略。
 //!
-//! 存在设置目录下的 `recording.json`（`{ "version": 1, "preferences": … }`）。
+//! 存在设置目录下的 `recording.json`（`{ "version": 2, "preferences": … }`）。
 //! 旧的或损坏的字段逐项回退为默认值，不保存选区、窗口身份。
+//! 版本 1 的文件照常读取，但录制方式统一切到默认的“录后编辑”（版本 1 默认是直接保存）。
 use super::config::{
     EncodingPreference, InputEffects, OutputFormat, RecordingQuality,
 };
@@ -26,7 +27,8 @@ pub struct Preferences {
     pub capture_cursor: bool,
     pub system_audio: bool,
     pub microphone: bool,
-    /// 美化录制（见 [`RecorderConfig::polish`]）；只对显示器 / 区域的 MP4 录制生效。
+    /// 录制方式：true 为“录后编辑”（美化录制，见 [`RecorderConfig::polish`]，默认），false 为“直接保存”。
+    /// 录后编辑只对显示器 / 区域录制生效，窗口录制与不支持的平台总是直接保存。
     pub polish: bool,
 }
 
@@ -43,10 +45,13 @@ impl Default for Preferences {
             capture_cursor: true,
             system_audio: false,
             microphone: false,
-            polish: false,
+            polish: true,
         }
     }
 }
+
+/// 偏好文件的版本；2 起默认录后编辑。
+const VERSION: u32 = 2;
 
 #[derive(Deserialize)]
 struct Stored {
@@ -146,8 +151,11 @@ impl Preferences {
         std::fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
-            .filter(|stored| stored.version == 1)
-            .map(|stored| Self::normalize(&stored.preferences))
+            .and_then(|stored| match stored.version {
+                VERSION => Some(Self::normalize(&stored.preferences)),
+                1 => Some(Self { polish: true, ..Self::normalize(&stored.preferences) }),
+                _ => None,
+            })
             .unwrap_or_default()
     }
 
@@ -158,7 +166,7 @@ impl Preferences {
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(
             file.as_file_mut(),
-            &serde_json::json!({ "version": 1, "preferences": self }),
+            &serde_json::json!({ "version": VERSION, "preferences": self }),
         )
         .map_err(|e| e.to_string())?;
         file.persist(path).map_err(|e| e.to_string())?;
@@ -207,7 +215,7 @@ mod tests {
     fn invalid_fields_fall_back_one_by_one() {
         let value = json!({
             "format": "gif", "mp4Fps": 45, "gifFps": 20, "encoding": "fast", "quality": "high",
-            "mbps": 120, "countdown": 3, "captureCursor": false,
+            "mbps": 120, "countdown": 3, "captureCursor": false, "polish": false,
             "effects": { "keyboard": true, "size": 99, "durationMs": 800, "position": "bottomRight",
                          "leftColor": [1, 2, 3], "rightColor": [1, 2, 300] }
         });
@@ -263,6 +271,7 @@ mod tests {
             mbps: Some(12.5),
             countdown: 5,
             system_audio: true,
+            polish: false,
             ..Default::default()
         };
         preferences.save(&path).unwrap();
@@ -294,7 +303,22 @@ mod tests {
             (10, None, false)
         );
         assert!(config.validate((640, 480)).is_ok());
-        std::fs::write(&path, "{\"version\":2,\"preferences\":{}}").unwrap();
+        std::fs::write(&path, "{\"version\":3,\"preferences\":{}}").unwrap();
         assert_eq!(Preferences::load(&path), Preferences::default());
+    }
+
+    #[test]
+    fn edit_after_recording_is_the_default_and_version_one_files_switch_to_it() {
+        assert!(Preferences::default().polish);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.json");
+        // 版本 1 默认直接保存（polish: false），迁移时切到录后编辑，其他字段保留。
+        std::fs::write(&path, r#"{"version":1,"preferences":{"polish":false,"countdown":3}}"#).unwrap();
+        let migrated = Preferences::load(&path);
+        assert!(migrated.polish);
+        assert_eq!(migrated.countdown, 3);
+        // 迁移后用户再选直接保存，按版本 2 保存并保留。
+        Preferences { polish: false, ..migrated }.save(&path).unwrap();
+        assert!(!Preferences::load(&path).polish);
     }
 }
