@@ -1,4 +1,5 @@
-//! 设置窗口“录屏”页：保存格式、帧率与画质、倒计时、光标与按键显示等录屏偏好。
+//! 设置窗口“录屏”页：保存格式、帧率与画质、倒计时、光标、美化录制等录屏偏好。
+//! 键鼠特效（点击光圈、尾迹、按键提示等）只在美化窗口里调整，录制时不画进画面。
 use super::*;
 
 impl SettingsView {
@@ -8,7 +9,7 @@ impl SettingsView {
         t: &dyn Fn(&str) -> String,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        use snap_core::recording::config::{EncodingPreference, KeyPosition, OutputFormat, RecordingQuality};
+        use snap_core::recording::config::{EncodingPreference, OutputFormat, RecordingQuality};
         let e = &s.recording_export;
         let p = crate::recording::preferences();
         let mp4 = p.recording_format() == OutputFormat::Mp4;
@@ -72,105 +73,6 @@ impl SettingsView {
         if snap_core::recording::cursor_sampler::supported() {
             behavior.push(row(t("美化录制"), None, self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v)));
         }
-        // 键鼠特效。
-        let fx = &p.effects;
-        let mut effects = Vec::new();
-        for (index, (label, on)) in [("点击光圈", fx.clicks), ("鼠标移动尾迹", fx.movement), ("按住拖动轨迹", fx.drag), ("滚轮方向提示", fx.wheel)].into_iter().enumerate() {
-            let id: &'static str = ["fx-clicks", "fx-movement", "fx-drag", "fx-wheel"][index];
-            effects.push(row(
-                t(label),
-                None,
-                self.rec_toggle(id, on, cx, move |p, v| match index {
-                    0 => p.effects.clicks = v,
-                    1 => p.effects.movement = v,
-                    2 => p.effects.drag = v,
-                    _ => p.effects.wheel = v,
-                }),
-            ));
-        }
-        effects.push(row(t("按键提示"), Some(t("不记录普通文字输入")), self.rec_toggle("fx-keyboard", fx.keyboard, cx, |p, v| p.effects.keyboard = v)));
-        if fx.keyboard {
-            effects.push(row(
-                t("按键位置"),
-                None,
-                self.rec_segmented(
-                    "fx-position",
-                    fx.position,
-                    vec![(KeyPosition::TopLeft, t("左上角")), (KeyPosition::BottomLeft, t("左下角")), (KeyPosition::BottomRight, t("右下角"))],
-                    cx,
-                    |p, v| p.effects.position = v,
-                ),
-            ));
-        }
-        if fx.keyboard || fx.clicks || fx.movement || fx.drag || fx.wheel {
-            effects.push(row(
-                t("效果尺寸"),
-                None,
-                self.rec_segmented("fx-size", fx.size, [16, 24, 32, 48, 64].into_iter().map(|v| (v, format!("{v} px"))).collect(), cx, |p, v| p.effects.size = v),
-            ));
-            effects.push(row(
-                t("持续时间"),
-                None,
-                self.rec_segmented("fx-duration", fx.duration_ms, [400, 800, 1200, 2000].into_iter().map(|v| (v, format!("{v} ms"))).collect(), cx, |p, v| p.effects.duration_ms = v),
-            ));
-        }
-        // 特效颜色：GPUI 没有原生取色控件，用色板（含各自的默认色）。
-        const FX_COLORS: [[u8; 3]; 8] = [
-            [64, 160, 255],
-            [255, 112, 80],
-            [190, 100, 255],
-            [34, 197, 94],
-            [250, 204, 21],
-            [236, 72, 153],
-            [255, 255, 255],
-            [24, 24, 27],
-        ];
-        let colors: [(&str, [u8; 3], bool); 3] = [
-            ("左键 / 移动 / 滚轮", fx.left_color, fx.clicks || fx.movement || fx.wheel),
-            ("右键 / 拖动", fx.right_color, fx.clicks || fx.drag),
-            ("双击", fx.double_color, fx.clicks),
-        ];
-        for (field, (label, current, shown)) in colors.into_iter().enumerate() {
-            if !shown {
-                continue;
-            }
-            let mut swatches = div().flex().items_center().gap(px(6.0));
-            for (index, color) in FX_COLORS.into_iter().enumerate() {
-                let selected = color == current;
-                let value = (u32::from(color[0]) << 16) | (u32::from(color[1]) << 8) | u32::from(color[2]);
-                swatches = swatches.child(
-                    div()
-                        .id(("fx-color", field * 16 + index))
-                        .size(px(20.0))
-                        .rounded_full()
-                        .bg(rgb(value))
-                        .border_2()
-                        .border_color(rgb(if selected { col::accent() } else { col::border() }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                            view.change_recording(cx, |p| match field {
-                                0 => p.effects.left_color = color,
-                                1 => p.effects.right_color = color,
-                                _ => p.effects.double_color = color,
-                            })
-                        })),
-                );
-            }
-            let hex = format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2]);
-            effects.push(row(
-                t(label),
-                None,
-                swatches.child(div().min_w(px(56.0)).text_xs().text_color(rgb(col::muted())).child(hex)),
-            ));
-        }
-        let reset = div()
-            .id("fx-reset")
-            .text_xs()
-            .font_weight(FontWeight::NORMAL)
-            .text_color(rgb(col::accent_fg()))
-            .cursor_pointer()
-            .child(t("恢复默认"))
-            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.change_recording(cx, |p| p.effects = Default::default())));
         // 录屏进行中：主操作换成开始/暂停/恢复/停止并导出/取消并清理。
         use snap_core::recording::{Phase, RecordingAction};
         let control = |id: &'static str, label: &str, kind: ButtonKind, action: RecordingAction, cx: &mut Context<Self>| {
@@ -205,7 +107,7 @@ impl SettingsView {
                 actions
             }
         };
-        let mut page = vec![
+        vec![
             hero(
                 icons::VIDEO,
                 t("录屏"),
@@ -218,13 +120,6 @@ impl SettingsView {
             card(video).into_any_element(),
             heading(t("录制行为")).into_any_element(),
             card(behavior).into_any_element(),
-        ];
-        // 美化录制：键鼠特效不画进画面，全部在美化窗口里调整（快捷键与滚轮总会记下，在那里决定显示与否）。
-        if !polish_on {
-            page.push(heading(t("键鼠特效")).child(reset).into_any_element());
-            page.push(card(effects).into_any_element());
-        }
-        page.extend([
             heading(t("文件")).into_any_element(),
             card(vec![
                 row(t("文件名前缀"), None, self.text_input(&self.recording_prefix, 180.0)),
@@ -240,7 +135,6 @@ impl SettingsView {
                 ),
             ])
             .into_any_element(),
-        ]);
-        page
+        ]
     }
 }

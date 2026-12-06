@@ -86,7 +86,7 @@ pub enum Background {
     Solid([u8; 3]),
 }
 
-/// 点击光圈等键鼠特效的默认颜色（与录屏设置的默认值一致）：左键、右键、双击。
+/// 点击光圈等键鼠特效的默认颜色：左键、右键、双击。
 pub const DEFAULT_CLICK_COLORS: [[u8; 3]; 3] = [[0x40, 0xa0, 0xff], [0xff, 0x70, 0x50], [0xbe, 0x64, 0xff]];
 
 /// 美化参数；由美化窗口调整，随视频保存为 `原名.polish.json`（见 [`Params::load`]）。

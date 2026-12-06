@@ -1482,7 +1482,6 @@
   "识别框为识别出的文字位置": "Boxes mark where text was recognized",
   "超时": "Timeout",
   "自定义": "Custom",
-  "不记录普通文字输入": "Plain typing is not recorded",
   "阴影颜色": "Shadow color",
   "容量上限": "Storage limit",
   "填写程序文件名，用逗号分隔": "Program file names, separated by commas",
