@@ -1,5 +1,5 @@
-//! 设置窗口“录屏”页：保存格式、帧率与画质、倒计时、光标、美化录制等录屏偏好。
-//! 键鼠特效（点击光圈、尾迹、按键提示等）只在美化窗口里调整，录制时不画进画面。
+//! 设置窗口“录屏”页：录制方式（录后编辑 / 直接保存）、保存格式、帧率与画质、倒计时、光标等录屏偏好。
+//! 键鼠特效（点击光圈、尾迹、按键提示等）只在录后编辑的编辑窗口里添加，录制时不画进画面。
 use super::*;
 
 impl SettingsView {
@@ -13,7 +13,7 @@ impl SettingsView {
         let e = &s.recording_export;
         let p = crate::recording::preferences();
         let mp4 = p.recording_format() == OutputFormat::Mp4;
-        // 美化录制一律录 MP4，导出时在美化窗口里再选 MP4 或 GIF，这里不显示保存格式。
+        // 录后编辑一律录 MP4，导出时在编辑窗口里再选 MP4 或 GIF，这里不显示保存格式。
         let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
         // 视频与导出、录制行为。
         let mut video = Vec::new();
@@ -60,18 +60,28 @@ impl SettingsView {
                 ),
             ));
         }
-        let mut behavior = vec![row(
+        let mut behavior = Vec::new();
+        // 录制方式：只在支持录后编辑的平台显示（其他平台总是直接保存）。
+        if snap_core::recording::cursor_sampler::supported() {
+            let hint = if polish_on {
+                t("录完在编辑窗口里添加缩放、光标、按键提示等效果，再选 MP4 或 GIF 导出；录整个窗口时直接保存")
+            } else {
+                t("录完立即保存原始画面，不带键鼠特效")
+            };
+            behavior.push(row(
+                t("录制方式"),
+                Some(hint),
+                self.rec_segmented("rec-mode", p.polish, vec![(true, t("录后编辑")), (false, t("直接保存"))], cx, |p, v| p.polish = v),
+            ));
+        }
+        behavior.push(row(
             t("倒计时"),
             None,
             self.rec_segmented("rec-countdown", p.countdown, vec![(0, t("无延时")), (3, t("{0} 秒").replace("{0}", "3")), (5, t("{0} 秒").replace("{0}", "5"))], cx, |p, v| p.countdown = v),
-        )];
-        // 美化录制时光标由美化窗口重画（可在那里隐藏），这里不再显示“录制光标”。
+        ));
+        // 录后编辑时光标由编辑窗口重画（可在那里隐藏），这里不再显示“录制光标”。
         if !polish_on {
             behavior.push(row(t("录制光标"), None, self.rec_toggle("rec-cursor", p.capture_cursor, cx, |p, v| p.capture_cursor = v)));
-        }
-        // 美化录制：只在支持的平台显示。
-        if snap_core::recording::cursor_sampler::supported() {
-            behavior.push(row(t("美化录制"), None, self.rec_toggle("rec-polish", p.polish, cx, |p, v| p.polish = v)));
         }
         // 录屏进行中：主操作换成开始/暂停/恢复/停止并导出/取消并清理。
         use snap_core::recording::{Phase, RecordingAction};

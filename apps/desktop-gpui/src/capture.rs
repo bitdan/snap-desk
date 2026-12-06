@@ -2544,7 +2544,7 @@ fn export_button(
         .into_any_element()
 }
 
-/// 录屏框选时工具栏上方的录制选项：格式、帧率、倒计时、光标、美化录制、声音。
+/// 录屏框选时工具栏上方的录制选项：录制方式、格式、帧率、倒计时、光标、声音。
 fn record_options(
     session: &Entity<Session>,
     p: &snap_core::recording::preferences::Preferences,
@@ -2609,6 +2609,21 @@ fn record_options(
                 })
         }))
         .children(window.map(|_| annotate::divider()));
+    // 录制方式：录后编辑（美化录制，默认）或直接保存。录后编辑只支持显示器 / 区域录制：
+    // 录整个窗口或平台不支持时总是直接保存。
+    let polish_supported = snap_core::recording::cursor_sampler::supported();
+    let polish_available = polish_supported && window != Some(true);
+    let polish = polish_available && p.polish;
+    if polish_available {
+        row = row
+            .child(chip("rec-mode-edit", text("录后编辑"), polish, Box::new(|p| p.polish = true)))
+            .child(chip("rec-mode-direct", text("直接保存"), !polish, Box::new(|p| p.polish = false)))
+            .child(annotate::divider());
+    } else if polish_supported {
+        row = row
+            .child(div().px(px(6.0)).text_xs().text_color(rgb(annotate::muted())).child(text("整个窗口仅支持直接保存")))
+            .child(annotate::divider());
+    }
     if !polish_on {
         row = row
             .child(chip("rec-mp4", "MP4".into(), !gif, Box::new(|p| p.format = OutputFormat::Mp4)))
@@ -2626,17 +2641,12 @@ fn record_options(
         let label = if seconds == 0 { text("立即开始") } else { format!("{seconds}s") };
         row = row.child(chip(id, label, p.countdown == seconds, Box::new(move |p| p.countdown = seconds)));
     }
-    let cursor = p.capture_cursor;
-    // 美化录制只支持显示器 / 区域的 MP4；开启后光标在导出时重画，录制本身不带。
-    // 键鼠特效不画进画面，只在美化窗口里调整。
-    let polish_available = snap_core::recording::cursor_sampler::supported() && window != Some(true);
-    let polish = polish_available && p.polish;
-    row = row.child(annotate::divider());
+    // 录后编辑时光标在编辑窗口里重画，录制本身不带；键鼠特效也只在编辑窗口里添加。
     if !polish {
-        row = row.child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)));
-    }
-    if polish_available {
-        row = row.child(chip("rec-polish", text("美化录制"), polish, Box::new(move |p| p.polish = !polish)));
+        let cursor = p.capture_cursor;
+        row = row
+            .child(annotate::divider())
+            .child(chip("rec-cursor", text("鼠标指针"), cursor, Box::new(move |p| p.capture_cursor = !cursor)));
     }
     if p.audio_supported() {
         let (system, mic) = (p.system_audio, p.microphone);

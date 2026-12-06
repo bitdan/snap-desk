@@ -70,13 +70,18 @@ pub fn video_from_args(args: &[String]) -> Option<PathBuf> {
     }
 }
 
-/// 打开美化窗口；已打开时先关闭旧窗口。
+/// “设为默认”的编辑参数存放位置（设置目录下）。
+fn template_path() -> Option<PathBuf> {
+    crate::shell::settings_dir().map(|dir| dir.join("polish-defaults.json"))
+}
+
+/// 打开编辑窗口；已打开时先关闭旧窗口。
 pub fn open(cx: &mut App, video: PathBuf) {
     if let Some(handle) = cx.default_global::<State>().0.take() {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
     let language = crate::shell::settings(cx).appearance.language;
-    let title = snap_core::i18n::for_language(&language, "美化录屏").to_owned();
+    let title = snap_core::i18n::for_language(&language, "录屏编辑").to_owned();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.0), px(640.0)), cx))),
         titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
@@ -87,8 +92,13 @@ pub fn open(cx: &mut App, video: PathBuf) {
         window_min_size: Some(size(px(720.0), px(480.0))),
         ..Default::default()
     };
-    // 第一次打开（还没有保存的美化参数）用默认值；键鼠特效只在这里调整。
-    let params = Params::load(&video);
+    // 第一次打开（还没有保存的参数）用“设为默认”保存的参数，没有时用内置默认值；键鼠特效只在这里调整。
+    let template = template_path().and_then(|path| Params::load_template(&path));
+    let params = if Params::path(&video).exists() {
+        Params::load(&video)
+    } else {
+        template.clone().unwrap_or_default()
+    };
     let input = polish::recorded_input(&video).map(|input| (input.position, !input.keys.is_empty()));
     match cx.open_window(options, |_, cx| {
         cx.new(|cx| {
@@ -96,6 +106,7 @@ pub fn open(cx: &mut App, video: PathBuf) {
                 video,
                 language,
                 params,
+                template,
                 summary: None,
                 time_ms: 0.0,
                 preview: None,
@@ -127,6 +138,8 @@ struct PolishWindow {
     video: PathBuf,
     language: snap_core::settings::Language,
     params: Params,
+    /// “设为默认”保存的参数（新录像打开时套用）。
+    template: Option<Params>,
     summary: Option<Summary>,
     time_ms: f64,
     preview: Option<Arc<RenderImage>>,
@@ -621,6 +634,16 @@ impl PolishWindow {
                 region.focus = focus;
             }
         });
+    }
+
+    /// 把当前参数存为以后新录像的默认值。
+    fn save_template(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = template_path() else { return };
+        match self.params.save_template(&path) {
+            Ok(()) => self.template = Some(self.params.as_template()),
+            Err(error) => crate::logging::event("gpui.polish_template_save_failed").message(&error).warn(),
+        }
+        cx.notify();
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1172,6 +1195,7 @@ impl Render for PolishWindow {
             }
         }
 
+        let is_default = self.template.as_ref() == Some(&self.params.as_template());
         // 导出：格式在导出按钮旁选择（录制时不再区分格式）。
         let actions = div()
             .pt(px(10.0))
@@ -1183,12 +1207,20 @@ impl Render for PolishWindow {
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(self.t("导出格式")))
             .child(formats)
             .children(self.loading.then(|| div().text_xs().text_color(rgb(c.muted)).child(self.t("正在生成预览…"))))
-            .child(div().flex().gap(px(8.0)).child(chip("reset", self.t("恢复默认"), false).flex_1().on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| *p = Params::default()))))
             .child(
-                chip("export", self.t("导出"), true)
-                    .flex_1()
-                    .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.export(window, cx))),
-            ));
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    // 恢复内置默认值，只改这段录像（裁剪与手动缩放片段也清掉）。
+                    .child(chip("reset", self.t("恢复默认"), false).flex_1().on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| *p = Params::default()))))
+                    // 把当前参数存为新录像的默认值（不含裁剪与缩放片段）；已是默认时按钮显示为选中。
+                    .child(
+                        chip("set-default", self.t(if is_default { "已是默认" } else { "设为默认" }), is_default)
+                            .flex_1()
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.save_template(cx))),
+                    ),
+            )
+            .child(chip("export", self.t("导出"), true).on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.export(window, cx))));
 
         // 当前类别的设置（可滚动），下方固定导出区。
         let content = div().id("polish-panel").flex_1().min_h(px(0.0)).flex().flex_col().overflow_y_scroll();
