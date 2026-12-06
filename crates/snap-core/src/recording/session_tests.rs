@@ -244,7 +244,7 @@ fn recording_pipeline_publishes_video_without_ui_shell() {
     let size = (monitor.width().unwrap(), monitor.height().unwrap());
     capture::supported().unwrap();
     let (kind, encoding, fallback) = encoder::probe(
-        root.path(), 320, 240, 30, config.target_bitrate(), config.encoding, config.format, false,
+        root.path(), 320, 240, 30, config.target_bitrate(), config.target_quality(), config.encoding, config.format, false,
     )
     .unwrap();
     config.encoding = encoding;

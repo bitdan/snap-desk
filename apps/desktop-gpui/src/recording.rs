@@ -197,6 +197,17 @@ pub fn preferences() -> Preferences {
         .unwrap_or_default()
 }
 
+/// MP4 可选的帧率：30 / 60，有高刷显示器时再加 120。已选 120 时总保留它，选中状态才看得见。
+pub fn mp4_frame_rates(current: u32) -> Vec<u32> {
+    use snap_core::recording::refresh;
+    let mut rates = vec![30, 60];
+    let fast = refresh::max_refresh_hz().is_some_and(|hz| hz >= refresh::HIGH_REFRESH_MIN_HZ);
+    if fast || current == refresh::HIGH_FPS {
+        rates.push(refresh::HIGH_FPS);
+    }
+    rates
+}
+
 pub fn save_preferences(preferences: &Preferences) {
     if let Some(path) = preferences_path() {
         if let Err(error) = preferences.save(&path) {
@@ -305,6 +316,10 @@ pub async fn prepare(cx: &mut AsyncApp, request: Request) -> Result<Prepared, St
     // GPUI 版没有主界面需要收起。
     config.hide_main_window = false;
     request.preferences.apply(&mut config);
+    // 高刷（120 FPS）只在录制所在显示器达到高刷、区域不超过编码能力时生效，否则退回 60。
+    if config.format == snap_core::recording::config::OutputFormat::Mp4 {
+        config.fps = snap_core::recording::refresh::effective_fps(config.fps, (display.x, display.y), region);
+    }
     config.validate(source_size)?;
     // 截图中的标注使用截图坐标；录制层以选区左上角为原点。
     let shapes = if request.shapes.is_empty() {
@@ -338,6 +353,7 @@ pub async fn prepare(cx: &mut AsyncApp, request: Request) -> Result<Prepared, St
                 c.region.height,
                 c.fps,
                 c.target_bitrate(),
+                c.target_quality(),
                 c.encoding,
                 c.format,
                 c.system_audio || c.microphone,

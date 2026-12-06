@@ -2573,7 +2573,7 @@ fn record_options(
     let gif = p.recording_format() == OutputFormat::Gif;
     // 美化录制一律录 MP4，导出时再选格式，录制前不显示格式。
     let polish_on = snap_core::recording::cursor_sampler::supported() && p.polish;
-    let fps = if gif { [10, 20] } else { [30, 60] };
+    let fps = if gif { vec![10, 20] } else { crate::recording::mp4_frame_rates(p.mp4_fps) };
     let current_fps = p.fps();
     let mut row = div()
         .h(px(annotate::OPTIONS_HEIGHT))
@@ -2631,7 +2631,7 @@ fn record_options(
             .child(annotate::divider());
     }
     for (index, value) in fps.into_iter().enumerate() {
-        let id = ["rec-fps-low", "rec-fps-high"][index];
+        let id = ["rec-fps-low", "rec-fps-high", "rec-fps-max"][index.min(2)];
         row = row.child(chip(id, format!("{value} FPS"), current_fps == value, Box::new(move |p| {
             if p.recording_format() == OutputFormat::Gif { p.gif_fps = value } else { p.mp4_fps = value }
         })));

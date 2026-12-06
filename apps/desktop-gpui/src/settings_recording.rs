@@ -28,7 +28,7 @@ impl SettingsView {
                 t("帧率"),
                 None,
                 if mp4 {
-                    self.rec_segmented("rec-fps", p.mp4_fps, vec![(30, "30 FPS".into()), (60, "60 FPS".into())], cx, |p, v| p.mp4_fps = v)
+                    self.rec_segmented("rec-fps", p.mp4_fps, crate::recording::mp4_frame_rates(p.mp4_fps).into_iter().map(|v| (v, format!("{v} FPS"))).collect(), cx, |p, v| p.mp4_fps = v)
                 } else {
                     self.rec_segmented("rec-fps", p.gif_fps, vec![(10, "10 FPS".into()), (20, "20 FPS".into())], cx, |p, v| p.gif_fps = v)
                 },

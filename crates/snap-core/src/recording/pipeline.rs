@@ -678,6 +678,7 @@ fn write_video(
             config.region.height,
             config.fps,
             config.target_bitrate(),
+            config.target_quality(),
             config.encoding,
             config.format,
             config.system_audio || config.microphone,
