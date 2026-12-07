@@ -782,7 +782,7 @@ mod platform {
     use crate::macos::{ns_string, CMTime, Id};
     use objc2::{
         class,
-        encode::{Encode, Encoding},
+        encode::{Encode, Encoding, RefEncode},
         msg_send,
         rc::{Allocated, Retained},
         runtime::{AnyObject, Bool},
@@ -797,6 +797,15 @@ mod platform {
     }
     unsafe impl Encode for CMTimeRange {
         const ENCODING: Encoding = Encoding::Struct("?", &[CMTime::ENCODING, CMTime::ENCODING]);
+    }
+
+    /// `CMSampleBufferRef` 指向的不透明结构；声明正确的类型编码，调试构建里 objc2 会校验消息返回类型。
+    #[repr(C)]
+    struct OpaqueCMSampleBuffer {
+        _private: [u8; 0],
+    }
+    unsafe impl RefEncode for OpaqueCMSampleBuffer {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("opaqueCMSampleBuffer", &[]));
     }
 
     #[link(name = "AVFoundation", kind = "framework")]
@@ -1062,7 +1071,8 @@ mod platform {
 
     /// 取下一段样本及其时间（100 ns）；读完或出错时为 None。返回的缓冲由调用方 CFRelease。
     unsafe fn copy_next(output: &AnyObject) -> Option<(i64, *mut c_void)> {
-        let buffer: *mut c_void = msg_send![output, copyNextSampleBuffer];
+        let buffer: *mut OpaqueCMSampleBuffer = msg_send![output, copyNextSampleBuffer];
+        let buffer = buffer.cast::<c_void>();
         if buffer.is_null() {
             return None;
         }
