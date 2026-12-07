@@ -1,4 +1,4 @@
-//! 美化录制的光标轨道：录制时画面不带光标，另把光标位置、按键与形状写进与视频同名的 `.cursor` 文件，
+//! 美化录制的光标轨道：录制时画面不带光标，另把光标位置、按键与形状写进这段录像的轨道文件（位置见 `sidecar`），
 //! 由渲染导出阶段重画光标、推导自动缩放。
 //!
 //! 文件格式（小端）：
@@ -67,7 +67,7 @@ pub struct Track {
     /// 暂停恢复后的第一条记录下标；渲染阶段不在它与前一条之间插值。
     pub breaks: Vec<u32>,
     pub records: Vec<Record>,
-    /// 同一段录像的快捷键提示与滚轮（`.input` 文件，见 `input_track`）；不写进 `.cursor` 文件，
+    /// 同一段录像的快捷键提示与滚轮（输入轨道，见 `input_track`）；不写进光标轨道文件，
     /// 由美化读取轨道时一并载入，没有时为 None。
     pub input: Option<super::input_track::InputTrack>,
 }
@@ -317,9 +317,9 @@ pub fn default_arrow(scale: f64) -> CursorShape {
     CursorShape { width: size, height: size, hotspot: (1, 1), rgba }
 }
 
-/// 视频旁的光标轨道路径：`录屏.mp4` → `录屏.cursor`。
+/// 读取这段录像的光标轨道用的路径（见 [`super::sidecar`]）。
 pub fn sidecar_path(video: &Path) -> std::path::PathBuf {
-    video.with_extension("cursor")
+    super::sidecar::read_path(video, super::sidecar::Kind::Cursor)
 }
 
 /// 由黑底、白底两次绘制推出带透明度的光标图像（兼容单色、反色与彩色光标）。
@@ -424,11 +424,9 @@ mod tests {
     }
 
     #[test]
-    fn writes_sidecar_next_to_video() {
+    fn writes_and_reads_the_track_file() {
         let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("录屏 1.mp4");
-        let path = sidecar_path(&video);
-        assert_eq!(path.file_name().unwrap(), "录屏 1.cursor");
+        let path = dir.path().join("录屏 1.cursor");
         let track = Track::build(&[raw(0, 1, 1, 0)], vec![arrow()], (10, 10), (0, 0), identity);
         track.write(&path).unwrap();
         assert_eq!(Track::read(&path).unwrap(), track);
