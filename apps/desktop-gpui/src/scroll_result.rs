@@ -541,7 +541,7 @@ impl Render for ResultView {
             }))
             .children(crop_tools.then(annotate::divider))
             .child(
-                self.button("scroll-result-ocr", icons::SCAN_TEXT, self.t("识别文字"), false)
+                self.button("scroll-result-ocr", icons::SCAN_CHINESE, self.t("识别文字"), false)
                     .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.recognize(cx))),
             )
             .child(

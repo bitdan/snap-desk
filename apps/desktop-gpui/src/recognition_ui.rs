@@ -24,6 +24,7 @@ mod icons {
     icon!(RESTORE, "rotate-ccw");
     icon!(IMAGE, "image");
     icon!(LANGUAGES, "languages");
+    icon!(TRANSLATE, "translate-text");
     icon!(COPY, "copy");
     icon!(CHECK, "check");
     icon!(BACK, "chevron-left");
@@ -593,7 +594,7 @@ impl Panel {
                         .child(
                             tool_button(
                                 "translate-send",
-                                icons::LANGUAGES,
+                                icons::TRANSLATE,
                                 self.t("翻译"),
                                 true,
                                 has && idle,
@@ -1119,7 +1120,7 @@ impl Render for Panel {
                         .child(
                             footer_button(
                                 "ocr-translate",
-                                Some(icons::LANGUAGES),
+                                Some(icons::TRANSLATE),
                                 self.t("翻译文字"),
                                 false,
                                 filled,

@@ -3042,7 +3042,7 @@ impl Render for Overlay {
             }
             actions.extend([
                 export_button("capture-pin", annotate::icons::PIN, s.text("贴图 Ctrl/⌘+P"), false, |cx, _| pin(cx)),
-                export_button("capture-translate", annotate::icons::TRANSLATE_TEXT, s.text("截图翻译"), false, |cx, _| translate(cx)),
+                export_button("capture-translate", annotate::icons::TRANSLATE_TEXT, s.text("翻译"), false, |cx, _| translate(cx)),
                 export_button("capture-ocr", annotate::icons::SCAN_CHINESE, s.text("识别文字"), false, |cx, _| recognize(cx, RecognitionMode::Ocr)),
                 export_button("capture-qr", annotate::icons::QR_CODE, s.text("识别二维码 / 条形码"), false, |cx, _| recognize(cx, RecognitionMode::Qr)),
                 // 按住 Shift 单击为快速保存（与 Snipaste、PixPin 一致）。

@@ -240,7 +240,6 @@ pub mod icons {
     icon!(SAVE, "save");
     icon!(CLOSE, "x");
     icon!(COPY, "copy");
-    icon!(SCAN_TEXT, "scan-text");
     icon!(TRANSLATE_TEXT, "translate-text");
     icon!(SCAN_CHINESE, "scan-chinese");
     icon!(QR_CODE, "qr-code");
