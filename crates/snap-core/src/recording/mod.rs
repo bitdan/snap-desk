@@ -26,6 +26,7 @@ pub mod preferences;
 pub mod refresh;
 pub mod sidecar;
 pub mod stats;
+pub mod surface;
 pub mod timeline;
 #[cfg(test)]
 mod session_tests;

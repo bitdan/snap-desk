@@ -4,11 +4,14 @@ use super::{
     pixels::{nv12_into, nv12_len},
     BgraImage, EncoderKind, EncodingPreference,
 };
-use crate::recording::stats::COPIES;
-use std::{marker::PhantomData, mem::MaybeUninit, path::Path, rc::Rc};
+use crate::recording::{
+    stats::COPIES,
+    surface::{Surface, SurfacePool},
+};
+use std::{marker::PhantomData, mem::MaybeUninit, path::Path, rc::Rc, sync::Arc};
 use windows::{
     core::{Interface, Result as WinResult, GUID, HSTRING},
-    Win32::{Media::MediaFoundation::*, System::Com::*},
+    Win32::{Graphics::Direct3D11::ID3D11Texture2D, Media::MediaFoundation::*, System::Com::*},
 };
 
 fn native_error(error: windows::core::Error) -> String {
@@ -56,6 +59,8 @@ pub struct MediaFoundation {
     source_time: Option<i64>,
     /// 每帧拥有独立 MF 缓冲；待下一帧到达后才确定持续时间，不借用 CPU 图像。
     pending: Option<(i64, IMFMediaBuffer)>,
+    /// 零拷贝编码：Sink Writer 用的是这个纹理池的设备，GPU 合成的画面直接以纹理提交。
+    surfaces: Option<Arc<SurfacePool>>,
     // 包括 pending 在内的全部 COM 对象均先于 MF / COM 运行时释放。
     _runtime: Runtime,
 }
@@ -138,6 +143,14 @@ fn copied_buffer(nv12: &[u8], width: u32, height: u32) -> Result<IMFMediaBuffer,
     Ok(buffer)
 }
 
+/// 把编码器独占的 NV12 纹理包装成 MF 缓冲（长度为整帧 NV12）。
+unsafe fn surface_buffer(texture: &ID3D11Texture2D) -> WinResult<IMFMediaBuffer> {
+    let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+    let length = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+    buffer.SetCurrentLength(length)?;
+    Ok(buffer)
+}
+
 /// 视频时间戳必须递增；重复或回退的帧只丢弃该帧，不终止整段录制。
 /// 采集侧已按代次与采样槽过滤，这里保留最后一道防线，驱动偶发乱序时不留下半段成品。
 fn accept_video_pts(last: Option<i64>, pts: i64) -> bool {
@@ -145,6 +158,7 @@ fn accept_video_pts(last: Option<i64>, pts: i64) -> bool {
 }
 
 impl MediaFoundation {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         path: &Path,
         width: u32,
@@ -155,14 +169,57 @@ impl MediaFoundation {
         preference: EncodingPreference,
         audio: bool,
     ) -> WinResult<Self> {
+        Self::open(path, width, height, fps, bitrate, quality, preference, audio, None)
+    }
+
+    /// 同 [`MediaFoundation::new`]；自动编码时让 Sink Writer 使用纹理池的设备，选中硬件编码器才保留（直接编码纹理），
+    /// 否则（软件编码器或设置失败）按普通方式重新创建，纹理画面回读后提交。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_surfaces(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        quality: Option<u32>,
+        preference: EncodingPreference,
+        audio: bool,
+        surfaces: Option<Arc<SurfacePool>>,
+    ) -> WinResult<Self> {
+        if let Some(pool) = surfaces.filter(|_| preference == EncodingPreference::Auto) {
+            match Self::open(path, width, height, fps, bitrate, quality, preference, audio, Some(pool)) {
+                Ok(encoder) if matches!(super::Encoder::kind(&encoder), EncoderKind::Hardware) => return Ok(encoder),
+                Ok(_) => log::info!("event=encoder.surfaces_unused module=recording reason=software_encoder"),
+                Err(error) => log::info!("event=encoder.surfaces_unused module=recording reason={error:?}"),
+            }
+        }
+        Self::open(path, width, height, fps, bitrate, quality, preference, audio, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        quality: Option<u32>,
+        preference: EncodingPreference,
+        audio: bool,
+        surfaces: Option<Arc<SurfacePool>>,
+    ) -> WinResult<Self> {
         let runtime = Runtime::new()?;
         let original = (width, height);
         let width = (width + 1) & !1;
         let height = (height + 1) & !1;
         unsafe {
             let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 3)?;
+            MFCreateAttributes(&mut attributes, 4)?;
             let attributes = attributes.unwrap();
+            if let Some(pool) = surfaces.as_ref() {
+                // 编码器与 GPU 合成写入的纹理池在同一个 D3D11 设备上，样本直接是显存纹理。
+                attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, pool.manager())?;
+            }
             // 临时输出路径不一定有扩展名；显式声明 MP4 容器，避免系统根据文件名猜测格式。
             attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
             // 采集线程负责节奏；写入线程不按播放速度限流，拥堵由有界队列丢帧。
@@ -214,6 +271,7 @@ impl MediaFoundation {
                 frame_duration: (10_000_000 / i64::from(fps.max(1))).max(1),
                 source_time: None,
                 pending: None,
+                surfaces,
             })
         }
     }
@@ -415,6 +473,26 @@ impl super::Encoder for MediaFoundation {
         let copied = copied_buffer(nv12, self.original.0, self.original.1)?;
         self.convert_millis += started.elapsed().as_secs_f64() * 1000.0;
         self.queue_video(copied, pts)
+    }
+
+    fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
+        if !accept_video_pts(self.source_time, pts) {
+            surface.release()?;
+            return Ok(false);
+        }
+        if self.surfaces.is_none() {
+            let nv12 = surface.read_nv12()?;
+            return self.push_nv12(&nv12, pts);
+        }
+        let started = std::time::Instant::now();
+        let texture = surface.take_texture()?;
+        let buffer = unsafe { surface_buffer(&texture) }.map_err(native_error)?;
+        self.convert_millis += started.elapsed().as_secs_f64() * 1000.0;
+        self.queue_video(buffer, pts)
+    }
+
+    fn encodes_surfaces(&self) -> bool {
+        self.surfaces.is_some()
     }
 
     fn convert_millis(&self) -> f64 {

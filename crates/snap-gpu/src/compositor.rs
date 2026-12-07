@@ -99,6 +99,9 @@ pub enum Output {
     Bgra,
     /// 紧密排列的 NV12（BT.601 有限范围；Windows Media Foundation 直接接收）。
     Nv12,
+    /// NV12 直接复制进导入的编码器纹理 `slot`（Windows 零拷贝编码，见 [`Compositor::import_encode_surfaces`]），不回读。
+    /// GPU 先等 `released` 围栏到 `wait`（编码端已复制走这张纹理上一次的内容），复制完把 `ready` 围栏推进到 `signal`。
+    Surface { slot: usize, wait: u64, signal: u64 },
 }
 
 /// 一帧的数据搬运与耗时，供导出统计。
@@ -150,6 +153,9 @@ pub struct Compositor {
     yuv: YuvStage,
     #[cfg(windows)]
     shared: Option<SharedFrames>,
+    /// 导入的编码器纹理（零拷贝编码）。
+    #[cfg(windows)]
+    surfaces: Option<SurfaceTargets>,
     _base_texture: wgpu::Texture,
     target: wgpu::Texture,
     compose_pipeline: wgpu::RenderPipeline,
@@ -181,13 +187,12 @@ pub struct Compositor {
     scratch: Vec<u8>,
 }
 
-/// 一帧在途：所用回读缓冲、提交序号与映射结果。
+/// 一帧在途：所用回读缓冲与映射结果（直接交给编码器纹理的帧没有）、提交序号。
 struct Pending {
-    slot: usize,
+    readback: Option<(usize, mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>)>,
     output: Output,
     read_len: u64,
     submission: wgpu::SubmissionIndex,
-    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 struct YuvStage {
@@ -196,6 +201,33 @@ struct YuvStage {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
+}
+
+/// 从编码器导入的共享 NV12 纹理与两个共享围栏，以及把 NV12 缓冲复制进去的原生命令列表（每张纹理一个分配器）。
+#[cfg(windows)]
+struct SurfaceTargets {
+    ready: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    released: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    slots: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    allocators: Vec<windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator>,
+    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    /// 每张纹理最近一次复制完成时 `ready` 的值；复用分配器前等它完成。
+    last: Vec<u64>,
+    /// NV12 存储缓冲的原生资源（复制源）。
+    source: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+}
+
+#[cfg(windows)]
+impl Drop for SurfaceTargets {
+    fn drop(&mut self) {
+        // 命令分配器释放前等最后一次复制执行完。
+        let last = self.last.iter().copied().max().unwrap_or(0);
+        unsafe {
+            if self.ready.GetCompletedValue() < last {
+                let _ = self.ready.SetEventOnCompletion(last, windows::Win32::Foundation::HANDLE::default());
+            }
+        }
+    }
 }
 
 /// 从解码器导入的共享 NV12 纹理（每张一个 Y / UV 平面绑定组）与共享围栏。
@@ -207,12 +239,20 @@ struct SharedFrames {
 
 struct Nv12Stage {
     pipeline: wgpu::ComputePipeline,
-    bind: wgpu::BindGroup,
+    /// 回读用的排列（行距 4 字节对齐）。
+    tight: Nv12Layout,
+    /// 复制进编码器纹理用的排列（行距 256 字节对齐）；缓冲放不下时为 None。
+    aligned: Option<Nv12Layout>,
     buffer: wgpu::Buffer,
+    /// 回读排列的字节数（含行宽对齐）。
+    padded_len: u64,
+}
+
+/// NV12 计算通道写入存储缓冲的一种排列：行距与对应的参数、绑定组。
+struct Nv12Layout {
+    bind: wgpu::BindGroup,
     _uniform: wgpu::Buffer,
     stride: u32,
-    /// GPU 缓冲字节数（含行宽对齐）。
-    padded_len: u64,
 }
 
 fn push_f32(out: &mut Vec<u8>, values: &[f32]) {
@@ -449,23 +489,35 @@ impl Compositor {
                     cache: None,
                 });
                 let stride = (cw + 3) & !3;
-                let uniform = buffer("snap-gpu nv12 uniform", 16, uniform_usage);
-                let mut size = Vec::with_capacity(16);
-                for value in [cw, ch, stride, 0] {
-                    size.extend_from_slice(&value.to_ne_bytes());
-                }
-                ctx.queue.write_buffer(&uniform, 0, &size);
-                let output = buffer("snap-gpu nv12", padded_len, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("snap-gpu nv12"),
-                    layout: &group,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target_view) },
-                        wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
-                    ],
-                });
-                Some(Nv12Stage { pipeline, bind, buffer: output, _uniform: uniform, stride, padded_len })
+                // 交给编码器纹理时按 D3D12 的拷贝要求排列：行距 256 字节对齐，UV 平面偏移 512 字节对齐
+                // （高度为偶数，Y 平面字节数天然是 512 的倍数）。超出存储缓冲上限时不提供这种排列。
+                let aligned_stride = cw.next_multiple_of(256);
+                let aligned_len = u64::from(aligned_stride) * (u64::from(ch) + u64::from(ch / 2));
+                let aligned_fits = aligned_len <= ctx.limits.max_storage_buffer_binding_size && aligned_len <= ctx.limits.max_buffer_size;
+                let buffer_len = if aligned_fits { aligned_len.max(padded_len) } else { padded_len };
+                let output = buffer("snap-gpu nv12", buffer_len, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                // 同一个存储缓冲，按行距各一套参数与绑定组。
+                let layout_for = |stride: u32| {
+                    let uniform = buffer("snap-gpu nv12 uniform", 16, uniform_usage);
+                    let mut size = Vec::with_capacity(16);
+                    for value in [cw, ch, stride, 0] {
+                        size.extend_from_slice(&value.to_ne_bytes());
+                    }
+                    ctx.queue.write_buffer(&uniform, 0, &size);
+                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("snap-gpu nv12"),
+                        layout: &group,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target_view) },
+                            wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+                        ],
+                    });
+                    Nv12Layout { bind, _uniform: uniform, stride }
+                };
+                let tight = layout_for(stride);
+                let aligned = aligned_fits.then(|| layout_for(aligned_stride));
+                Some(Nv12Stage { pipeline, tight, aligned, buffer: output, padded_len })
             }
             _ => None,
         };
@@ -484,6 +536,8 @@ impl Compositor {
             yuv,
             #[cfg(windows)]
             shared: None,
+            #[cfg(windows)]
+            surfaces: None,
             _base_texture: base_texture,
             target,
             compose_pipeline,
@@ -643,8 +697,10 @@ impl Compositor {
         if frame.views.len() > MAX_VIEWS {
             return Err("视野数量超过上限。".into());
         }
-        if output == Output::Nv12 && self.nv12.is_none() {
-            return Err("当前画布尺寸不能直接输出 NV12。".into());
+        match output {
+            Output::Nv12 if self.nv12.is_none() => return Err("当前画布尺寸不能直接输出 NV12。".into()),
+            Output::Surface { slot, .. } if !self.has_surface_slot(slot) => return Err("编码器纹理没有导入或序号越界。".into()),
+            _ => {}
         }
         let mut stats = FrameStats::default();
         let queue = &self.ctx.queue;
@@ -775,14 +831,15 @@ impl Compositor {
         let staging = &self.staging[slot];
         let read_len = match (output, self.nv12.as_ref()) {
             (Output::Nv12, Some(stage)) => {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("snap-gpu nv12"), timestamp_writes: None });
-                    pass.set_pipeline(&stage.pipeline);
-                    pass.set_bind_group(0, &stage.bind, &[]);
-                    pass.dispatch_workgroups((stage.stride / 4).div_ceil(WORKGROUP), (ch / 2).div_ceil(WORKGROUP), 1);
-                }
+                dispatch_nv12(&mut encoder, stage, &stage.tight, ch);
                 encoder.copy_buffer_to_buffer(&stage.buffer, 0, staging, 0, stage.padded_len);
                 stage.padded_len
+            }
+            (Output::Surface { .. }, Some(stage)) => {
+                // 只写存储缓冲；提交后由原生命令列表复制进编码器纹理。
+                let layout = stage.aligned.as_ref().ok_or("NV12 缓冲放不下编码器纹理的排列。")?;
+                dispatch_nv12(&mut encoder, stage, layout, ch);
+                0
             }
             _ => {
                 let row = padded_row(cw);
@@ -801,11 +858,16 @@ impl Compositor {
             self.wait_shared(fence_value)?;
         }
         let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
+        if let Output::Surface { slot, wait, signal } = output {
+            self.copy_to_surface(slot, wait, signal)?;
+            self.pending.push_back(Pending { readback: None, output, read_len, submission });
+            return Ok(stats);
+        }
         let (sender, mapped) = mpsc::channel();
         staging.slice(..read_len).map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.pending.push_back(Pending { slot, output, read_len, submission, mapped });
+        self.pending.push_back(Pending { readback: Some((slot, mapped)), output, read_len, submission });
         self.next_slot = (slot + 1) % self.staging.len();
         Ok(stats)
     }
@@ -824,7 +886,9 @@ impl Compositor {
     pub fn abandon(&mut self) {
         for pending in self.pending.drain(..) {
             // 映射未完成或已完成都可以取消；缓冲回到可复用状态。
-            self.staging[pending.slot].unmap();
+            if let Some((slot, _)) = pending.readback {
+                self.staging[slot].unmap();
+            }
         }
         self.next_slot = 0;
     }
@@ -833,9 +897,14 @@ impl Compositor {
         let Some(pending) = self.pending.pop_front() else {
             return Err("没有在途帧。".into());
         };
-        let Pending { slot, output, read_len, submission, mapped } = pending;
+        let Pending { readback, output, read_len, submission } = pending;
         let (cw, ch) = self.canvas;
         let mut stats = FrameStats::default();
+        // 交给编码器纹理的帧不回读：编码端按围栏等 GPU，这里只检查设备错误。
+        let Some((slot, mapped)) = readback else {
+            self.ctx.errors.take()?;
+            return Ok(stats);
+        };
         let started = Instant::now();
         let waited = self
             .ctx
@@ -858,7 +927,7 @@ impl Compositor {
             match (output, self.nv12.as_ref()) {
                 (Output::Nv12, Some(stage)) => {
                     // 行宽对齐时去掉每行末尾的补齐字节；宽度是 4 的倍数时一次复制。
-                    let (stride, width) = (stage.stride as usize, cw as usize);
+                    let (stride, width) = (stage.tight.stride as usize, cw as usize);
                     let rows = ch as usize + ch as usize / 2;
                     if stride == width {
                         out.extend_from_slice(&view[..width * rows]);
@@ -983,6 +1052,165 @@ impl Compositor {
         None
     }
 
+    /// 导入编码器的共享 NV12 纹理与 `ready`、`released` 两个共享围栏（Windows NT 句柄；只打开引用，句柄仍归调用方关闭）。
+    /// 纹理须与画布同尺寸、在本设备所在适配器上创建；之后可以用 [`Output::Surface`] 把合成结果直接交给编码器。
+    #[cfg(windows)]
+    pub fn import_encode_surfaces(
+        &mut self,
+        ready: windows::Win32::Foundation::HANDLE,
+        released: windows::Win32::Foundation::HANDLE,
+        textures: &[windows::Win32::Foundation::HANDLE],
+        size: (u32, u32),
+    ) -> Result<(), GpuError> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let stage = self.nv12.as_ref().ok_or("当前画布尺寸不能直接输出 NV12。")?;
+        if stage.aligned.is_none() {
+            return Err("NV12 缓冲放不下编码器纹理的排列。".into());
+        }
+        if size != self.canvas || textures.is_empty() {
+            return Err("编码器纹理尺寸与画布不一致。".into());
+        }
+        let native = |e: windows::core::Error| GpuError(format!("无法导入编码器共享的资源：{e}"));
+        // SAFETY: 只读取原生设备与缓冲资源的引用，不改变 wgpu 管理的对象。
+        let device = unsafe { self.ctx.device.as_hal::<wgpu::hal::api::Dx12>() }.ok_or("合成设备不是 DX12。")?.raw_device().clone();
+        let source = unsafe { stage.buffer.as_hal::<wgpu::hal::api::Dx12>().ok_or("NV12 缓冲不是 DX12 资源。")?.raw_resource().clone() };
+        let open_fence = |handle| -> Result<ID3D12Fence, GpuError> {
+            let mut fence: Option<ID3D12Fence> = None;
+            unsafe { device.OpenSharedHandle(handle, &mut fence) }.map_err(native)?;
+            fence.ok_or_else(|| "共享围栏为空。".into())
+        };
+        let (ready, released) = (open_fence(ready)?, open_fence(released)?);
+        let mut slots = Vec::with_capacity(textures.len());
+        let mut allocators = Vec::with_capacity(textures.len());
+        for &handle in textures {
+            let mut resource: Option<ID3D12Resource> = None;
+            unsafe { device.OpenSharedHandle(handle, &mut resource) }.map_err(native)?;
+            slots.push(resource.ok_or("编码器纹理为空。")?);
+            allocators.push(unsafe { device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(native)?);
+        }
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], None) }.map_err(native)?;
+        // 新建的命令列表处于录制状态；先关闭，每帧 Reset 后再录。
+        unsafe { list.Close() }.map_err(native)?;
+        let last = vec![0; slots.len()];
+        self.surfaces = Some(SurfaceTargets { ready, released, slots, allocators, list, last, source });
+        Ok(())
+    }
+
+    /// 是否已导入编码器纹理。
+    pub fn has_surfaces(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.surfaces.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn has_surface_slot(&self, slot: usize) -> bool {
+        #[cfg(windows)]
+        {
+            self.surfaces.as_ref().is_some_and(|targets| slot < targets.slots.len())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = slot;
+            false
+        }
+    }
+
+    /// 在 wgpu 的提交之后、同一条队列上：等编码端用完 `slot`，把存储缓冲里的 Y、UV 平面复制进那张 NV12 纹理，
+    /// 再推进 `ready` 围栏。队列按顺序执行，下一帧的计算通道不会在复制之前改写存储缓冲。
+    #[cfg(windows)]
+    fn copy_to_surface(&mut self, slot: usize, wait: u64, signal: u64) -> Result<(), GpuError> {
+        use std::mem::ManuallyDrop;
+        use windows::{
+            core::Interface,
+            Win32::Graphics::{
+                Direct3D12::*,
+                Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM},
+            },
+        };
+        let (cw, ch) = self.canvas;
+        let stride = self.nv12.as_ref().and_then(|stage| stage.aligned.as_ref()).ok_or("NV12 缓冲放不下编码器纹理的排列。")?.stride;
+        let targets = self.surfaces.as_mut().ok_or("编码器纹理没有导入。")?;
+        let native = |e: windows::core::Error| GpuError(format!("无法把合成画面交给编码器：{e}"));
+        let texture = targets.slots.get(slot).ok_or("编码器纹理序号越界。")?;
+        let transition = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(texture.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        // 释放屏障里手动持有的资源引用。
+        let release_barrier = |barrier: D3D12_RESOURCE_BARRIER| unsafe {
+            let transition = ManuallyDrop::into_inner(barrier.Anonymous.Transition);
+            drop(ManuallyDrop::into_inner(transition.pResource));
+        };
+        unsafe {
+            // 分配器上一次录的复制必须已执行完（通常早已完成：编码端等它之后才交还这张纹理）。
+            let previous = targets.last[slot];
+            if targets.ready.GetCompletedValue() < previous {
+                targets.ready.SetEventOnCompletion(previous, windows::Win32::Foundation::HANDLE::default()).map_err(native)?;
+            }
+            let allocator = &targets.allocators[slot];
+            allocator.Reset().map_err(native)?;
+            targets.list.Reset(allocator, None).map_err(native)?;
+            let to_copy = transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            targets.list.ResourceBarrier(std::slice::from_ref(&to_copy));
+            release_barrier(to_copy);
+            let planes: [(u32, DXGI_FORMAT, u32, u32, u64); 2] = [
+                (0, DXGI_FORMAT_R8_UNORM, cw, ch, 0),
+                (1, DXGI_FORMAT_R8G8_UNORM, cw / 2, ch / 2, u64::from(stride) * u64::from(ch)),
+            ];
+            for (plane, format, width, height, offset) in planes {
+                let destination = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(texture.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: plane },
+                };
+                let source = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(targets.source.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: offset,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width, Height: height, Depth: 1, RowPitch: stride },
+                        },
+                    },
+                };
+                targets.list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                drop(ManuallyDrop::into_inner(destination.pResource));
+                drop(ManuallyDrop::into_inner(source.pResource));
+            }
+            let to_common = transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            targets.list.ResourceBarrier(std::slice::from_ref(&to_common));
+            release_barrier(to_common);
+            targets.list.Close().map_err(native)?;
+            // SAFETY: 只在 wgpu 刚提交的同一队列上追加等待、执行与推进围栏；本合成器是这条队列唯一的提交者所在线程。
+            let queue = self.ctx.queue.as_hal::<wgpu::hal::api::Dx12>().ok_or("合成队列不是 DX12。")?;
+            let queue = queue.as_raw();
+            queue.Wait(&targets.released, wait).map_err(native)?;
+            queue.ExecuteCommandLists(&[Some(targets.list.cast::<ID3D12CommandList>().map_err(native)?)]);
+            queue.Signal(&targets.ready, signal).map_err(native)?;
+        }
+        targets.last[slot] = signal;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn copy_to_surface(&mut self, _: usize, _: u64, _: u64) -> Result<(), GpuError> {
+        Err("当前平台不支持编码器纹理。".into())
+    }
+
     /// 让 GPU 队列在执行本帧前等共享围栏到 `value`（解码端的复制完成）；不阻塞 CPU。
     #[cfg(windows)]
     fn wait_shared(&self, value: u64) -> Result<(), GpuError> {
@@ -1087,6 +1315,14 @@ fn mark_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, marks:
             wgpu::BindGroupEntry { binding: 1, resource: canvas.as_entire_binding() },
         ],
     })
+}
+
+/// 记录 NV12 计算通道：按 `layout` 的行距把渲染目标转换进存储缓冲。
+fn dispatch_nv12(encoder: &mut wgpu::CommandEncoder, stage: &Nv12Stage, layout: &Nv12Layout, height: u32) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("snap-gpu nv12"), timestamp_writes: None });
+    pass.set_pipeline(&stage.pipeline);
+    pass.set_bind_group(0, &layout.bind, &[]);
+    pass.dispatch_workgroups((layout.stride / 4).div_ceil(WORKGROUP), (height / 2).div_ceil(WORKGROUP), 1);
 }
 
 /// 从 `data` 的 `offset` 处按 `stride` 行距上传一个平面的 `size` 区域（Y 为 R8，UV 为 RG8）。

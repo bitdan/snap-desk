@@ -22,6 +22,7 @@ use super::{
     frame::BgraImage,
     sidecar,
     stats,
+    surface::{Surface, SurfacePool},
 };
 use crate::capture::Rect;
 use serde::{Deserialize, Serialize};
@@ -813,6 +814,8 @@ enum Job {
     Video { pts: i64, image: BgraImage },
     /// GPU 合成后直接回读的 NV12（只发给接收 NV12 的编码器）。
     Nv12 { pts: i64, data: Vec<u8> },
+    /// GPU 合成后直接写进编码纹理池的一帧（Windows 零拷贝编码），不经过内存。
+    Surface { pts: i64, surface: Surface },
     Audio(AudioPacket),
 }
 
@@ -849,9 +852,10 @@ impl SourceFrame {
 }
 
 /// 等着按顺序发给编码线程的工作。GPU 帧保留计划与原画面：取回失败时用 CPU 照同一计划重画。
+/// `surface` 是这一帧写入的编码纹理（零拷贝编码）；没有时回读。
 enum Queued {
     Ready(Job),
-    Gpu { pts: i64, plan: Plan, frame: SourceFrame },
+    Gpu { pts: i64, plan: Plan, frame: SourceFrame, surface: Option<Surface> },
 }
 
 /// 合成线程的出队顺序：GPU 帧在途时，后面的音频与 CPU 帧排在它之后，编码器收到的顺序与解码顺序一致。
@@ -882,7 +886,7 @@ impl Outbox {
             }
             let job = match self.queue.pop_front() {
                 Some(Queued::Ready(job)) => job,
-                Some(Queued::Gpu { pts, plan, frame }) => {
+                Some(Queued::Gpu { pts, plan, frame, surface }) => {
                     let started = Instant::now();
                     let mut data = recycle.try_recv().unwrap_or_default();
                     let fetched = match self.gpu.as_mut().map(|gpu| gpu.finish(&mut data)) {
@@ -899,10 +903,12 @@ impl Outbox {
                         }
                         None => false,
                     };
-                    let job = match fetched {
-                        true if self.output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
-                        true => Job::Video { pts, image: BgraImage { width: self.canvas.0, height: self.canvas.1, data } },
-                        false => Job::Video { pts, image: draw(composer, shapes, &plan, &frame.bgra()) },
+                    // 取回失败时编码纹理不交给编码线程，直接丢弃（不再复用，见 surface 模块说明）。
+                    let job = match (fetched, surface) {
+                        (true, Some(surface)) => Job::Surface { pts, surface },
+                        (true, None) if self.output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
+                        (true, None) => Job::Video { pts, image: BgraImage { width: self.canvas.0, height: self.canvas.1, data } },
+                        (false, _) => Job::Video { pts, image: draw(composer, shapes, &plan, &frame.bgra()) },
                     };
                     report.compose_millis += started.elapsed().as_secs_f64() * 1000.0;
                     job
@@ -950,6 +956,8 @@ pub(crate) struct ExportReport {
     pub hardware_decode: bool,
     /// 解码帧是否留在显存里直接交给 GPU 合成（Windows 零拷贝）。
     pub zero_copy: bool,
+    /// 合成结果是否直接以纹理交给硬件编码器（Windows 零拷贝编码）。
+    pub zero_copy_encode: bool,
     pub copies: stats::CopySnapshot,
     pub peak_memory_bytes: u64,
 }
@@ -973,10 +981,11 @@ impl ExportReport {
             0.0
         };
         log::info!(
-            "event=polish.export_finished module=recording backend={} hardware_decode={} zero_copy={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
+            "event=polish.export_finished module=recording backend={} hardware_decode={} zero_copy={} zero_copy_encode={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
             if self.gpu_frames > 0 { "gpu" } else { "cpu" },
             self.hardware_decode,
             self.zero_copy,
+            self.zero_copy_encode,
             self.adapter.as_deref().unwrap_or(""),
             self.canvas.0,
             self.canvas.1,
@@ -1043,7 +1052,8 @@ pub(crate) fn export_with(
     let (meta_tx, meta_rx) = std::sync::mpsc::sync_channel::<Result<(u32, Option<i64>, bool), String>>(1);
     let (packet_tx, packet_rx) = std::sync::mpsc::sync_channel::<Result<Packet, String>>(3);
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(2);
-    let (encoder_meta_tx, encoder_meta_rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
+    // 帧率、是否有音轨与编码纹理池（零拷贝编码；没有时为 None）。
+    let (encoder_meta_tx, encoder_meta_rx) = std::sync::mpsc::sync_channel::<(u32, bool, Option<std::sync::Arc<SurfacePool>>)>(1);
     // 编码完的帧缓冲送回合成线程，GPU 回读直接写进去，避免逐帧分配大块内存。
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
     let decode_nanos = AtomicU64::new(0);
@@ -1058,6 +1068,7 @@ pub(crate) fn export_with(
         // 零拷贝：在合成器的显卡上解码，画面留在显存里共享给 GPU 合成。
         gpu_adapter: gpu_context.as_ref().and_then(|context| gpu::adapter_luid(context)),
     };
+    let gpu_adapter = decode_options.gpu_adapter;
     // 解码线程把共享纹理池的句柄交给合成线程导入（没有时为 None）。
     let (shared_tx, shared_rx) = std::sync::mpsc::sync_channel::<Option<SharedHandles>>(1);
     let mut report = ExportReport { canvas, ..ExportReport::default() };
@@ -1093,9 +1104,9 @@ pub(crate) fn export_with(
         });
         // 编码线程：收到帧率与音轨信息后创建编码器，按顺序写入；返回封装结果与编码耗时。
         let target = partial_path.as_path();
-        let encoding = scope.spawn(move || -> Result<(f64, f64, u64, u64), String> {
-            let Ok((fps, audio)) = encoder_meta_rx.recv() else {
-                return Ok((0.0, 0.0, 0, 0));
+        let encoding = scope.spawn(move || -> Result<(f64, f64, u64, u64, bool), String> {
+            let Ok((fps, audio, surfaces)) = encoder_meta_rx.recv() else {
+                return Ok((0.0, 0.0, 0, 0, false));
             };
             let fps = if gif { params.gif_fps } else { fps };
             let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: canvas.0, height: canvas.1 });
@@ -1104,7 +1115,18 @@ pub(crate) fn export_with(
             config.quality = RecordingQuality::High;
             config.format = format;
             let create = |preference| {
-                encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), config.target_quality(), preference, format, audio && !gif)
+                encoder::create_with_surfaces(
+                    target,
+                    canvas.0,
+                    canvas.1,
+                    fps,
+                    config.target_bitrate(),
+                    config.target_quality(),
+                    preference,
+                    format,
+                    audio && !gif,
+                    surfaces.clone(),
+                )
             };
             let mut encoder = match create(preference) {
                 Err(_) if preference == EncodingPreference::Auto => create(EncodingPreference::Software)?,
@@ -1118,6 +1140,7 @@ pub(crate) fn export_with(
                 let (pts, written, buffer) = match job {
                     Job::Video { pts, image } => (pts, encoder.push(&image, pts)?, image.data),
                     Job::Nv12 { pts, data } => (pts, encoder.push_nv12(&data, pts)?, data),
+                    Job::Surface { pts, surface } => (pts, encoder.push_surface(surface, pts)?, Vec::new()),
                     Job::Audio(packet) => {
                         encoder.push_audio(&packet)?;
                         continue;
@@ -1131,13 +1154,15 @@ pub(crate) fn export_with(
                 }
                 end = end.max(pts + frame_duration);
                 // 编码器已复制到自有缓冲，帧内存可以交回合成线程复用；队列满时直接释放。
-                let _ = recycle_tx.try_send(buffer);
+                if buffer.capacity() > 0 {
+                    let _ = recycle_tx.try_send(buffer);
+                }
             }
             if end == 0 {
                 return Err("录屏文件没有可用的视频帧。".into());
             }
             encoder.finish(end)?;
-            Ok((encode_millis, encoder.convert_millis(), frames, dropped))
+            Ok((encode_millis, encoder.convert_millis(), frames, dropped, encoder.encodes_surfaces()))
         });
 
         let composed = (|| -> Result<(), String> {
@@ -1153,7 +1178,6 @@ pub(crate) fn export_with(
             let (audio_from, audio_to) = (offset * rate / 10_000_000, end_pts.saturating_mul(rate) / 10_000_000);
             // 已解码的音频样本帧数（原片时间轴）。
             let mut decoded_frames = 0i64;
-            let _ = encoder_meta_tx.send((fps, audio));
             let mut renderer = Renderer::new(&track, params);
             // GPU 合成：设备与本次导出的纹理、管线一次准备好；失败时整段用 CPU。
             let mut gpu_frames: Option<gpu::GpuFrames> = None;
@@ -1184,6 +1208,21 @@ pub(crate) fn export_with(
                 snap_gpu::Output::Bgra
             };
             let canvas_size = renderer.composer().layout.canvas;
+            // 零拷贝编码：合成器把 NV12 直接复制进编码器设备上的纹理，硬件编码器不经内存编码。
+            // 编码器要在创建时拿到纹理池的设备，所以先准备好 GPU 再通知编码线程创建编码器。
+            let mut surfaces: Option<std::sync::Arc<SurfacePool>> = None;
+            #[cfg(windows)]
+            if output == snap_gpu::Output::Nv12 && preference == EncodingPreference::Auto {
+                if let (Some(gpu), Some(adapter)) = (gpu_frames.as_mut(), gpu_adapter) {
+                    match SurfacePool::new(adapter, canvas_size).and_then(|pool| gpu.import_surfaces(&pool).map(|()| pool)) {
+                        Ok(pool) => surfaces = Some(pool),
+                        Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = gpu_adapter;
+            let _ = encoder_meta_tx.send((fps, audio, surfaces.clone()));
             let mut outbox = Outbox { queue: std::collections::VecDeque::new(), gpu: gpu_frames, output, canvas: canvas_size };
             // 提交后保留的在途帧数：留一个空位给下一帧，GPU 画这几帧时合成线程去准备下一帧。
             let keep = snap_gpu::FRAMES_IN_FLIGHT - 1;
@@ -1241,7 +1280,20 @@ pub(crate) fn export_with(
                         }
                         let composing = Instant::now();
                         let plan = renderer.plan(source_pts as f64 / 10_000.0);
-                        let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &frame, output)) {
+                        // 零拷贝编码：每帧取一张空闲编码纹理；编码线程迟迟不交还时停用，改回读。
+                        let surface = match surfaces.as_ref().filter(|_| outbox.gpu.is_some()).map(|pool| pool.acquire()) {
+                            Some(Ok(surface)) => Some(surface),
+                            Some(Err(error)) => {
+                                log::warn!("event=polish.gpu_surfaces_failed module=recording reason={error:?}");
+                                surfaces = None;
+                                None
+                            }
+                            None => None,
+                        };
+                        let frame_output = surface
+                            .as_ref()
+                            .map_or(output, |surface| snap_gpu::Output::Surface { slot: surface.slot(), wait: surface.wait(), signal: surface.value() });
+                        let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &frame, frame_output)) {
                             Some(Ok(())) => true,
                             Some(Err(error)) => {
                                 // 这一帧及之后都用 CPU（在途帧出队时按各自计划重画）；镜头与光标状态在计划里已推进，衔接无跳变。
@@ -1253,7 +1305,7 @@ pub(crate) fn export_with(
                             None => false,
                         };
                         let queued = if submitted {
-                            Queued::Gpu { pts, plan, frame }
+                            Queued::Gpu { pts, plan, frame, surface }
                         } else {
                             Queued::Ready(Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &frame.bgra()) })
                         };
@@ -1279,7 +1331,8 @@ pub(crate) fn export_with(
         drop(packet_rx);
         let encoded = encoding.join().map_err(|_| "美化导出编码线程异常退出。".to_string())?;
         composed?;
-        let (encode_millis, convert_millis, frames, dropped) = encoded?;
+        let (encode_millis, convert_millis, frames, dropped, zero_copy_encode) = encoded?;
+        report.zero_copy_encode = zero_copy_encode && report.gpu_frames > 0;
         report.encode_millis = encode_millis;
         report.convert_millis = convert_millis;
         report.frames = frames;
@@ -1637,6 +1690,38 @@ mod tests {
             compared += 1;
         }
         assert!(compared >= 25, "共享帧数 {compared}，应超过纹理池张数且接近 30");
+    }
+
+    /// 零拷贝编码的导出与 CPU 导出逐帧接近（两次有损编码，允许小误差），帧数一致。
+    #[cfg(windows)]
+    #[test]
+    fn zero_copy_encoded_export_matches_the_cpu_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        let export = |backend| export_with(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}, backend).unwrap();
+        let (gpu_output, report) = export(Backend::Auto);
+        if !report.zero_copy_encode {
+            eprintln!("提示：这台机器没有用零拷贝编码（{:?}），仍比较导出结果", report.fallback);
+        }
+        let (cpu_output, _) = export(Backend::Cpu);
+        let frames = |path: &Path| {
+            let mut decoder = Decoder::open(path, report.canvas).unwrap();
+            let mut images = Vec::new();
+            while let Some(packet) = decoder.next().unwrap() {
+                if let Packet::Video { image, .. } = packet {
+                    images.push(image);
+                }
+            }
+            images
+        };
+        let (gpu, cpu) = (frames(&gpu_output), frames(&cpu_output));
+        assert_eq!(gpu.len(), cpu.len(), "帧数一致");
+        assert!(gpu.len() >= 28, "帧数 {}", gpu.len());
+        for (i, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+            let total: u64 = a.data.iter().zip(&b.data).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+            let mean = total as f64 / a.data.len() as f64;
+            assert!(mean < 3.0, "第 {i} 帧平均误差 {mean:.2}");
+        }
     }
 
     #[cfg(windows)]
