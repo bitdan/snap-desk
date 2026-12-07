@@ -1235,6 +1235,16 @@ pub(crate) fn export_with(
                     Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
                 }
             }
+            // Linux：合成器把 NV12 写进导出的 DMA-BUF，VA-API 编码器直接读取（尚未实机验证，需显式开启）。
+            #[cfg(target_os = "linux")]
+            if !gif && preference == EncodingPreference::Auto && gpu::zero_copy_allowed() && encoder::encodes_dmabuf() {
+                if let Some(gpu) = gpu_frames.as_mut() {
+                    match gpu.export_dmabufs(canvas_size) {
+                        Ok(pool) => surfaces = Some(pool),
+                        Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
+                    }
+                }
+            }
             #[cfg(not(windows))]
             let _ = gpu_adapter;
             let _ = encoder_meta_tx.send((fps, audio, surfaces.clone()));

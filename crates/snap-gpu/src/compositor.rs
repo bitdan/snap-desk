@@ -119,6 +119,21 @@ pub enum Output {
     /// 合成结果复制进画布尺寸的 BGRA IOSurface（`IOSurfaceRef` 的地址；macOS 零拷贝编码），不回读。
     /// [`Compositor::finish`] 等 GPU 写完才返回，之后调用方可以把它交给编码器。
     IoSurface { surface: usize },
+    /// NV12 直接复制进导出的 DMA-BUF 缓冲 `slot`（Linux 零拷贝编码，见 [`Compositor::export_dmabufs`]），不回读。
+    /// [`Compositor::finish`] 等 GPU 写完才返回，之后调用方可以把它交给编码器。
+    DmaBuf { slot: usize },
+}
+
+/// 导出给编码器的一块 NV12 DMA-BUF（线性排列，Y 与 UV 平面在同一块内存里）。
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DmaBufTarget {
+    /// 导出的 fd（同一块显存的引用）；关闭前内存一直有效。
+    pub fd: std::os::fd::OwnedFd,
+    /// 缓冲字节数。
+    pub len: u64,
+    /// Y、UV 平面的（偏移, 行距）字节数。
+    pub planes: [(u64, u64); 2],
 }
 
 /// 一帧的数据搬运与耗时，供导出统计。
@@ -173,6 +188,9 @@ pub struct Compositor {
     /// 导入的编码器纹理（零拷贝编码）。
     #[cfg(windows)]
     surfaces: Option<SurfaceTargets>,
+    /// 导出给编码器的 DMA-BUF 缓冲（Linux 零拷贝编码）。
+    #[cfg(target_os = "linux")]
+    exports: Vec<wgpu::Buffer>,
     _base_texture: wgpu::Texture,
     target: wgpu::Texture,
     compose_pipeline: wgpu::RenderPipeline,
@@ -557,6 +575,8 @@ impl Compositor {
             shared: None,
             #[cfg(windows)]
             surfaces: None,
+            #[cfg(target_os = "linux")]
+            exports: Vec::new(),
             _base_texture: base_texture,
             target,
             compose_pipeline,
@@ -724,6 +744,7 @@ impl Compositor {
             Output::Nv12 if self.nv12.is_none() => return Err("当前画布尺寸不能直接输出 NV12。".into()),
             Output::Surface { slot, .. } if !self.has_surface_slot(slot) => return Err("编码器纹理没有导入或序号越界。".into()),
             Output::IoSurface { .. } if !self.supports_iosurface() => return Err("当前设备不能直接使用 IOSurface。".into()),
+            Output::DmaBuf { slot } if self.dmabuf_target(slot).is_none() => return Err("编码器 DMA-BUF 没有导出或序号越界。".into()),
             _ => {}
         }
         let mut stats = FrameStats::default();
@@ -875,6 +896,14 @@ impl Compositor {
                 encoder.copy_texture_to_texture(self.target.as_image_copy(), texture.as_image_copy(), extent(self.canvas));
                 0
             }
+            (Output::DmaBuf { slot }, Some(stage)) => {
+                // 编码器按 256 字节对齐的行距读取；UV 平面紧接在 Y 平面之后。
+                let layout = stage.aligned.as_ref().ok_or("NV12 缓冲放不下编码器的排列。")?;
+                dispatch_nv12(&mut encoder, stage, layout, ch);
+                let target = self.dmabuf_target(slot).ok_or("编码器 DMA-BUF 没有导出或序号越界。")?;
+                encoder.copy_buffer_to_buffer(&stage.buffer, 0, target, 0, aligned_nv12_len(layout.stride, ch));
+                0
+            }
             (Output::Surface { .. }, Some(stage)) => {
                 // 只写存储缓冲；提交后由原生命令列表复制进编码器纹理。
                 let layout = stage.aligned.as_ref().ok_or("NV12 缓冲放不下编码器纹理的排列。")?;
@@ -903,7 +932,7 @@ impl Compositor {
             self.pending.push_back(Pending { readback: None, output, read_len, submission });
             return Ok(stats);
         }
-        if let Output::IoSurface { .. } = output {
+        if let Output::IoSurface { .. } | Output::DmaBuf { .. } = output {
             self.pending.push_back(Pending { readback: None, output, read_len, submission });
             return Ok(stats);
         }
@@ -945,9 +974,9 @@ impl Compositor {
         let (cw, ch) = self.canvas;
         let mut stats = FrameStats::default();
         // 交给编码器纹理的帧不回读。Windows 编码端按围栏等 GPU，这里只检查设备错误；
-        // IOSurface 没有可共享的围栏，在这里等 GPU 写完。
+        // IOSurface 与 DMA-BUF 没有交给编码器的围栏，在这里等 GPU 写完。
         let Some((slot, mapped)) = readback else {
-            if let Output::IoSurface { .. } = output {
+            if let Output::IoSurface { .. } | Output::DmaBuf { .. } = output {
                 let started = Instant::now();
                 self.ctx
                     .device
@@ -1252,6 +1281,34 @@ impl Compositor {
         Err("当前平台不支持编码器纹理。".into())
     }
 
+    /// 导出 `count` 块交给编码器的 NV12 DMA-BUF（Linux 零拷贝编码），替换之前导出的；之后可以用
+    /// [`Output::DmaBuf`] 把合成结果写进第 `slot` 块。需要设备支持 DMA-BUF 并且画布能输出 NV12。
+    #[cfg(target_os = "linux")]
+    pub fn export_dmabufs(&mut self, count: usize) -> Result<Vec<DmaBufTarget>, GpuError> {
+        let (_, ch) = self.canvas;
+        let stride = self.nv12.as_ref().and_then(|stage| stage.aligned.as_ref()).ok_or("当前画布不能输出编码器的 NV12 排列。")?.stride;
+        let len = aligned_nv12_len(stride, ch);
+        self.exports.clear();
+        let mut targets = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (buffer, fd) = crate::dmabuf::export_buffer(&self.ctx, len)?;
+            self.exports.push(buffer);
+            let stride = u64::from(stride);
+            targets.push(DmaBufTarget { fd, len, planes: [(0, stride), (stride * u64::from(ch), stride)] });
+        }
+        Ok(targets)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dmabuf_target(&self, slot: usize) -> Option<&wgpu::Buffer> {
+        self.exports.get(slot)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn dmabuf_target(&self, _: usize) -> Option<&wgpu::Buffer> {
+        None
+    }
+
     /// 导入一帧 DMA-BUF NV12，返回纹理与 Y / UV 平面的绑定组。
     #[cfg(target_os = "linux")]
     fn import_dmabuf(&self, buffer: DmaBufNv12) -> Result<(wgpu::Texture, wgpu::BindGroup), GpuError> {
@@ -1465,6 +1522,11 @@ fn mark_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, marks:
 
 fn extent(size: (u32, u32)) -> wgpu::Extent3d {
     wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }
+}
+
+/// 按 `stride` 行距排列的 NV12 字节数（Y 平面 `height` 行，UV 平面 `height / 2` 行）。
+fn aligned_nv12_len(stride: u32, height: u32) -> u64 {
+    u64::from(stride) * (u64::from(height) + u64::from(height / 2))
 }
 
 /// 记录 NV12 计算通道：按 `layout` 的行距把渲染目标转换进存储缓冲。

@@ -145,16 +145,24 @@ impl GpuFrames {
                 .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
                 .map_err(|e| e.to_string())
         }
-        // macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`），不需要预先导入。
-        #[cfg(target_os = "macos")]
+        // macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`）、Linux 的 DMA-BUF 由合成器导出
+        // （见 [`GpuFrames::export_dmabufs`]），都不需要导入。
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let _ = pool;
-            Err("macOS 不需要导入编码纹理池。".into())
+            Err("这个平台不需要导入编码纹理池。".into())
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             match *pool {}
         }
+    }
+
+    /// 导出编码器用的 NV12 DMA-BUF 池（Linux 零拷贝编码）；设备或画布不支持时返回错误。
+    #[cfg(target_os = "linux")]
+    pub fn export_dmabufs(&mut self, size: (u32, u32)) -> Result<std::sync::Arc<SurfacePool>, String> {
+        let targets = self.compositor.export_dmabufs(SurfacePool::SLOTS).map_err(|e| e.to_string())?;
+        SurfacePool::new(targets, size)
     }
 
     /// 合成一帧并立即回读到 `out`（BGRA 或 NV12，紧密排列）；须没有在途帧。
@@ -498,6 +506,46 @@ mod tests {
             assert_eq!(actual.len(), expected.len());
             let mismatched = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
             assert_eq!(mismatched, 0, "第 {i} 帧编码纹理与回读 NV12 不一致的字节数");
+        }
+    }
+
+    /// Linux 零拷贝编码：写进导出 DMA-BUF 的 NV12 与回读的 NV12 一致；帧数多于缓冲块数，
+    /// 覆盖 GStreamer 释放内存后缓冲回到池里的路径。需要支持 DMA-BUF 的 Vulkan 驱动，否则跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_output_matches_the_nv12_readback() {
+        let options = ContextOptions { allow_software: false, dmabuf: true, ..ContextOptions::default() };
+        let Ok(context) = Context::new(options) else {
+            eprintln!("跳过：没有硬件 GPU");
+            return;
+        };
+        if !context.supports_dmabuf() {
+            eprintln!("跳过：Vulkan 驱动不能导出 DMA-BUF");
+            return;
+        }
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        let pool = match frames.export_dmabufs((320, 200)) {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!("跳过：{error}");
+                return;
+            }
+        };
+        for i in 0..(crate::recording::surface::SurfacePool::SLOTS as u8 + 4) {
+            let mut image = source.clone();
+            for pixel in image.data.chunks_exact_mut(4) {
+                pixel[1] = pixel[1].wrapping_add(i.wrapping_mul(20));
+            }
+            let mut nv12 = Vec::new();
+            frames.render(&shapes, &plan, &image, Output::Nv12, &mut nv12).unwrap();
+            let expected = crate::recording::decoder::Nv12Frame::new(nv12, 320, 200, 320, 200).unwrap().to_bgra().unwrap();
+            let surface = pool.acquire().unwrap();
+            let output = surface.output();
+            frames.submit(&shapes, &plan, &SourceFrame::Bgra(image), output).unwrap();
+            frames.finish(&mut Vec::new()).unwrap();
+            let actual = surface.read_bgra().unwrap();
+            assert!(actual.data == expected.data, "第 {i} 帧 DMA-BUF 与回读 NV12 不一致");
         }
     }
 

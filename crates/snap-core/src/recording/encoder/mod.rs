@@ -55,12 +55,12 @@ pub trait Encoder {
             let nv12 = surface.read_nv12()?;
             self.push_nv12(&nv12, pts)
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let image = surface.read_bgra()?;
             self.push(&image, pts)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             let _ = pts;
             match surface {}
@@ -87,6 +87,12 @@ pub trait Encoder {
 /// 只有 Windows Media Foundation 以 NV12 为输入；macOS 与 Linux 编码器、GIF 都接收 BGRA。
 pub fn accepts_nv12(format: OutputFormat) -> bool {
     cfg!(target_os = "windows") && !matches!(format, OutputFormat::Gif)
+}
+
+/// Linux 能否把合成设备导出的 DMA-BUF 直接交给硬件编码器（GStreamer 1.24 起与 vah264enc）。
+#[cfg(target_os = "linux")]
+pub fn encodes_dmabuf() -> bool {
+    linux::dmabuf_encoding_available()
 }
 
 pub fn create(
@@ -118,7 +124,7 @@ pub fn create_with_surfaces(
     audio: bool,
     surfaces: Option<Arc<SurfacePool>>,
 ) -> Result<Box<dyn Encoder>, String> {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = surfaces;
     // 固定画质只有 Windows 系统编码器支持；其他平台按码率。
     #[cfg(not(target_os = "windows"))]
@@ -145,7 +151,7 @@ pub fn create_with_surfaces(
     }
     #[cfg(target_os = "linux")]
     return Ok(Box::new(
-        linux::GStreamer::new(path, width, height, fps, bitrate, preference, audio)
+        linux::GStreamer::with_surfaces(path, width, height, fps, bitrate, preference, audio, surfaces)
             .map_err(|e| format!("无法初始化 H.264 / AAC 编码器：{e}"))?,
     ));
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
