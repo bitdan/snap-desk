@@ -111,6 +111,34 @@ pub fn move_to(window: &Window, at: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
     }
 }
 
+/// 同 [`move_to`]，同时改窗口大小（逻辑坐标）；异步提交，避免在 GPUI 回调里重入窗口过程。
+pub fn set_bounds(window: &Window, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = hwnd(window) as windows_sys::Win32::Foundation::HWND;
+        if hwnd.is_null() {
+            return false;
+        }
+        let scale = window.scale_factor();
+        let px = |v: gpui_kit::Pixels| (f32::from(v) * scale).round() as i32;
+        let (x, y, w, h) = (px(bounds.origin.x), px(bounds.origin.y), px(bounds.size.width), px(bounds.size.height));
+        let raw = hwnd as isize;
+        std::thread::spawn(move || {
+            // SAFETY: 句柄失效时 SetWindowPos 只返回失败，不会访问无效内存。
+            unsafe {
+                SetWindowPos(raw as _, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        });
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, bounds);
+        false
+    }
+}
+
 /// 去掉系统给无边框弹出窗口画的 1px 边框（关闭 DWM 非客户区渲染），透明窗口只显示自己画的内容。
 pub fn frameless(window: &Window) {
     #[cfg(windows)]
