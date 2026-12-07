@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const slash = value => value.replaceAll('\\', '/')
 /** 含 Rust 源码的 workspace 成员；内嵌资源（include_str! / include_bytes!）必须存在。 */
-const rustRoots = ['crates/snap-core', 'apps/desktop-gpui', 'tools/release-sign']
+const rustRoots = ['crates/snap-core', 'crates/snap-gpu', 'apps/desktop-gpui', 'tools/release-sign']
 
 function files(directory) {
   if (!existsSync(directory)) return []
@@ -30,6 +30,10 @@ export function checkArchitecture(root = projectRoot) {
       // snap-core 是与界面无关的业务核心，界面能力由调用方以闭包或 trait 注入。
       if (base === 'crates/snap-core' && /\b(tauri|gpui)[\w-]*\s*(::|=)/.test(code)) {
         report(name, 'snap-core 不得依赖 Tauri 或 GPUI，界面能力由调用方以闭包或 trait 注入')
+      }
+      // snap-gpu 是独立的 GPU 合成引擎，供导出、预览与画中画复用，不反向依赖业务核心或界面框架。
+      if (base === 'crates/snap-gpu' && /\b(tauri|gpui|snap[-_]core)[\w-]*\s*(::|=)/.test(code)) {
+        report(name, 'snap-gpu 不得依赖 snap-core、Tauri 或 GPUI，只接收像素与绘制指令')
       }
       for (const match of source.matchAll(/include_(?:str|bytes)!\(\s*"([^"]+)"/g)) {
         if (!existsSync(resolve(dirname(file), match[1]))) report(name, `内嵌资源不存在 ${match[1]}`)

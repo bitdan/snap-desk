@@ -183,6 +183,7 @@ impl WindowGrabber {
                 }
             }
             self.context.Unmap(staging, 0);
+            crate::recording::stats::COPIES.gpu_readback(image.len());
             Ok(image)
         }
     }

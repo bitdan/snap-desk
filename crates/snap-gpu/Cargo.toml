@@ -1,0 +1,25 @@
+[package]
+name = "snap-gpu"
+version = "0.0.0"
+license = "GPL-3.0-only"
+description = "Snap Desk GPU compositing engine (wgpu + WGSL), shared by export, preview and Picture in Picture"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+# 与录屏、界面代码无关：只认 BGRA 字节、画布几何与绘制指令，调用方负责把业务参数换算成这些输入。
+[dependencies]
+log = "0.4"
+# 设备创建与回读是一次性的异步调用，在调用线程上阻塞等待即可；版本与依赖树中已有的一致。
+pollster = "0.4"
+
+# 每个平台只编译一个后端，不带 GL；着色器只用 WGSL 输入（naga 不启用 SPIR-V / GLSL 前端）。
+# 版本与 GPUI 在 Linux 上使用的 wgpu 相同，Linux 不会多链接一份 wgpu。
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }

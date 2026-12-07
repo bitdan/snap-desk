@@ -192,6 +192,8 @@ impl CaptureBackend for Capture {
             return Ok(None);
         };
         let image = self.crop(&frame)?;
+        // ScreenCaptureKit 的 IOSurface 画面复制成 CPU BGRA，按一次回读计。
+        crate::recording::stats::COPIES.gpu_readback(image.data.len());
         Ok(Some(VideoFrame {
             source_time: now(),
             image,

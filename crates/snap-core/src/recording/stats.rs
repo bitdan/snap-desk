@@ -2,7 +2,7 @@
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 /// 采集线程与编码线程共享的队列水位。采集侧据此暂停取样/合成，编码侧取帧后立即降低水位。
@@ -82,6 +82,138 @@ pub struct RecordingStats {
     /// 已完成合成，但提交前遇到暂停/停止的输出帧。
     pub rejected_composed_frames: usize,
     pub recent_fps: f64,
+    /// BGRA → NV12（或 BGRx 补边）转换的累计耗时，包含在编码耗时之内；与编码耗时相减即编码器本身的时间。
+    pub conversion_millis: f64,
+    /// 本次录制期间 GPU → CPU 回读（如 D3D11 暂存纹理 Map）的次数与字节数；结束时由 [`COPIES`] 差值得出。
+    pub gpu_readbacks: u64,
+    pub gpu_readback_bytes: u64,
+    /// 本次录制期间整帧 CPU 复制 / 转换的次数与字节数（去行对齐、合成底图、NV12 转换等）。
+    pub cpu_frame_copies: u64,
+    pub cpu_frame_copy_bytes: u64,
+    /// 结束时进程内存峰值（字节，Windows 为峰值工作集，macOS / Linux 为最大常驻集）；无法读取时为 0。
+    pub peak_memory_bytes: u64,
+}
+
+/// 进程级的帧数据搬运计数（无锁原子量）：每处 CPU↔GPU 传输与整帧 CPU 复制各记一次。
+///
+/// 采集后端、解码器、编码器与 GPU 合成分散在不同线程和模块，逐个传递统计对象会侵入所有平台实现；
+/// 这里用全局计数，录制或导出开始时取快照，结束时用 [`CopySnapshot::since`] 得出本次的增量。
+/// 录制与导出同时进行时两者的增量会互相包含，只用于诊断与性能对比。
+pub struct CopyCounters {
+    gpu_readbacks: AtomicU64,
+    gpu_readback_bytes: AtomicU64,
+    gpu_uploads: AtomicU64,
+    gpu_upload_bytes: AtomicU64,
+    cpu_copies: AtomicU64,
+    cpu_copy_bytes: AtomicU64,
+}
+
+pub static COPIES: CopyCounters = CopyCounters {
+    gpu_readbacks: AtomicU64::new(0),
+    gpu_readback_bytes: AtomicU64::new(0),
+    gpu_uploads: AtomicU64::new(0),
+    gpu_upload_bytes: AtomicU64::new(0),
+    cpu_copies: AtomicU64::new(0),
+    cpu_copy_bytes: AtomicU64::new(0),
+};
+
+impl CopyCounters {
+    /// GPU → CPU：映射暂存纹理 / 回读缓冲后复制出整帧。
+    pub fn gpu_readback(&self, bytes: usize) {
+        self.gpu_readbacks.fetch_add(1, Ordering::Relaxed);
+        self.gpu_readback_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// CPU → GPU：整帧上传到纹理。
+    pub fn gpu_upload(&self, bytes: usize) {
+        self.gpu_uploads.fetch_add(1, Ordering::Relaxed);
+        self.gpu_upload_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// CPU 内整帧复制或颜色转换（写出 `bytes` 字节）。
+    pub fn cpu_copy(&self, bytes: usize) {
+        self.cpu_copies.fetch_add(1, Ordering::Relaxed);
+        self.cpu_copy_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> CopySnapshot {
+        CopySnapshot {
+            gpu_readbacks: self.gpu_readbacks.load(Ordering::Relaxed),
+            gpu_readback_bytes: self.gpu_readback_bytes.load(Ordering::Relaxed),
+            gpu_uploads: self.gpu_uploads.load(Ordering::Relaxed),
+            gpu_upload_bytes: self.gpu_upload_bytes.load(Ordering::Relaxed),
+            cpu_copies: self.cpu_copies.load(Ordering::Relaxed),
+            cpu_copy_bytes: self.cpu_copy_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// [`COPIES`] 某一时刻的读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopySnapshot {
+    pub gpu_readbacks: u64,
+    pub gpu_readback_bytes: u64,
+    pub gpu_uploads: u64,
+    pub gpu_upload_bytes: u64,
+    pub cpu_copies: u64,
+    pub cpu_copy_bytes: u64,
+}
+
+impl CopySnapshot {
+    /// 从 `earlier` 到此刻的增量。
+    pub fn since(&self, earlier: &CopySnapshot) -> CopySnapshot {
+        CopySnapshot {
+            gpu_readbacks: self.gpu_readbacks.saturating_sub(earlier.gpu_readbacks),
+            gpu_readback_bytes: self.gpu_readback_bytes.saturating_sub(earlier.gpu_readback_bytes),
+            gpu_uploads: self.gpu_uploads.saturating_sub(earlier.gpu_uploads),
+            gpu_upload_bytes: self.gpu_upload_bytes.saturating_sub(earlier.gpu_upload_bytes),
+            cpu_copies: self.cpu_copies.saturating_sub(earlier.cpu_copies),
+            cpu_copy_bytes: self.cpu_copy_bytes.saturating_sub(earlier.cpu_copy_bytes),
+        }
+    }
+
+    /// 平均每帧的次数（帧数为 0 时为 0），日志里按帧对比不同分辨率与合成方式。
+    pub fn per_frame(count: u64, frames: u64) -> f64 {
+        if frames == 0 {
+            0.0
+        } else {
+            count as f64 / frames as f64
+        }
+    }
+}
+
+/// 进程启动以来的内存峰值（字节）：Windows 为峰值工作集，macOS / Linux 为最大常驻集；无法读取时为 None。
+pub fn peak_memory_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // 当前进程伪句柄无需关闭；结构体由调用方分配并写明大小。
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }.ok()?;
+        Some(counters.PeakWorkingSetSize as u64)
+    }
+    #[cfg(unix)]
+    {
+        let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+        // SAFETY: rusage 由本函数持有，getrusage 只写入该结构体。
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return None;
+        }
+        let max = u64::try_from(usage.ru_maxrss).ok()?;
+        // ru_maxrss 在 macOS 上以字节为单位，Linux 上以 KiB 为单位。
+        Some(if cfg!(target_os = "macos") { max } else { max * 1024 })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
 }
 
 /// 近两秒成功编码提交帧的媒体时间戳；暂停后恢复清空窗口，累计计数不清空。
@@ -154,6 +286,23 @@ mod tests {
         queue.consumed();
         assert_eq!(queue.depth(), 0);
         assert_eq!(queue.peak(), 2);
+    }
+
+    #[test]
+    fn copy_snapshots_report_increments_and_peak_memory_is_readable() {
+        let before = COPIES.snapshot();
+        COPIES.gpu_readback(100);
+        COPIES.cpu_copy(40);
+        COPIES.gpu_upload(8);
+        let delta = COPIES.snapshot().since(&before);
+        // 其他测试可能并行计数，只检查至少包含本测试的增量。
+        assert!(delta.gpu_readbacks >= 1 && delta.gpu_readback_bytes >= 100);
+        assert!(delta.cpu_copies >= 1 && delta.cpu_copy_bytes >= 40);
+        assert!(delta.gpu_uploads >= 1 && delta.gpu_upload_bytes >= 8);
+        assert_eq!(before.since(&COPIES.snapshot()), CopySnapshot::default(), "倒减不回绕");
+        assert_eq!(CopySnapshot::per_frame(3, 0), 0.0);
+        assert_eq!(CopySnapshot::per_frame(3, 2), 1.5);
+        assert!(peak_memory_bytes().is_some_and(|bytes| bytes > 0));
     }
 
     #[test]

@@ -86,6 +86,8 @@ pub(super) fn crop(
         let start = (region.y as usize + y) * stride + region.x as usize * 4;
         target.data[y * row..(y + 1) * row].copy_from_slice(&data[start..start + row]);
     }
+    // PipeWire 共享内存画面复制成 BGRA（DMA-BUF 零拷贝留待后续阶段）。
+    crate::recording::stats::COPIES.cpu_copy(row * region.height as usize);
     Ok(())
 }
 
