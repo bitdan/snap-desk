@@ -67,10 +67,19 @@ pub struct Overlay<'a> {
     pub premultiplied_bgra: &'a [u8],
 }
 
+/// 一帧的录制画面，尺寸为 [`Scene::source`]。
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    /// 紧密排列的 BGRA。
+    Bgra(&'a [u8]),
+    /// 解码器原样输出的 NV12（BT.601 有限范围）：`stride` 为行字节数，`rows` 为解码帧总行数
+    /// （可比画面高，UV 平面从 `stride × rows` 开始）。在 GPU 上按与 CPU 相同的整数公式转成 BGRA。
+    Nv12 { data: &'a [u8], stride: u32, rows: u32 },
+}
+
 /// 一帧的输入。
 pub struct FrameDesc<'a> {
-    /// 录制画面（BGRA，[`Scene::source`] 尺寸，紧密排列）。
-    pub source_bgra: &'a [u8],
+    pub source: Source<'a>,
     /// 快门期间的镜头视野（录制画面像素 x, y, 宽, 高），1–8 个；多个时取平均即运动模糊。为空时只画底图。
     pub views: &'a [(f64, f64, f64, f64)],
     pub spotlight: Option<Spotlight>,
@@ -134,6 +143,8 @@ pub struct Compositor {
     /// 内框整像素范围（x0, y0, x1, y1），特效与光标的裁剪矩形。
     clip: (u32, u32, u32, u32),
     source_texture: wgpu::Texture,
+    /// NV12 录制画面的 Y、UV 平面与转换成 BGRA 的管线（目标为 `source_texture`）。
+    yuv: YuvStage,
     _base_texture: wgpu::Texture,
     target: wgpu::Texture,
     compose_pipeline: wgpu::RenderPipeline,
@@ -172,6 +183,13 @@ struct Pending {
     read_len: u64,
     submission: wgpu::SubmissionIndex,
     mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+struct YuvStage {
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
 }
 
 struct Nv12Stage {
@@ -270,7 +288,11 @@ impl Compositor {
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let base_texture = texture("snap-gpu base", scene.canvas, wgpu::TextureFormat::Bgra8Unorm, sampled);
         write_bgra(&ctx.queue, &base_texture, scene.canvas, scene.base_bgra);
-        let source_texture = texture("snap-gpu source", scene.source, wgpu::TextureFormat::Bgra8Unorm, sampled);
+        // NV12 画面在 GPU 上转换后写入这里，所以也是渲染目标。
+        let source_texture =
+            texture("snap-gpu source", scene.source, wgpu::TextureFormat::Bgra8Unorm, sampled | wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let luma = texture("snap-gpu luma", scene.source, wgpu::TextureFormat::R8Unorm, sampled);
+        let chroma = texture("snap-gpu chroma", (sw.div_ceil(2), sh.div_ceil(2)), wgpu::TextureFormat::Rg8Unorm, sampled);
         let target = texture(
             "snap-gpu target",
             scene.canvas,
@@ -346,6 +368,21 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&source_view) },
             ],
         });
+
+        // NV12 → BGRA：每帧合成前覆盖写入录制画面纹理。
+        let yuv_shader = module("snap-gpu yuv", include_str!("shaders/yuv.wgsl"));
+        let yuv_layout = layout("snap-gpu yuv", &[texture_entry(0, fragment), texture_entry(1, fragment)]);
+        let yuv_pipeline = render_pipeline("snap-gpu yuv", &yuv_shader, &yuv_layout, "vs_full", "fs_yuv", None);
+        let (luma_view, chroma_view) = (view(&luma), view(&chroma));
+        let yuv_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("snap-gpu yuv"),
+            layout: &yuv_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&luma_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma_view) },
+            ],
+        });
+        let yuv = YuvStage { luma, chroma, pipeline: yuv_pipeline, bind: yuv_bind };
 
         // 特效：存储缓冲里的实例，普通 alpha 混合。
         let mark_shader = module("snap-gpu marks", include_str!("shaders/marks.wgsl"));
@@ -431,6 +468,7 @@ impl Compositor {
             radius: scene.radius,
             clip,
             source_texture,
+            yuv,
             _base_texture: base_texture,
             target,
             compose_pipeline,
@@ -572,8 +610,15 @@ impl Compositor {
         }
         let (sw, sh) = self.source;
         let (cw, ch) = self.canvas;
-        if frame.source_bgra.len() != sw as usize * sh as usize * 4 {
-            return Err("录制画面尺寸与合成器不一致。".into());
+        match frame.source {
+            Source::Bgra(data) if data.len() != sw as usize * sh as usize * 4 => return Err("录制画面尺寸与合成器不一致。".into()),
+            Source::Nv12 { data, stride, rows } => {
+                let (stride, rows) = (stride as usize, rows as usize);
+                if stride < (sw as usize).next_multiple_of(2) || rows < sh as usize || data.len() < stride * (rows + rows.div_ceil(2)) {
+                    return Err("NV12 画面尺寸与合成器不一致。".into());
+                }
+            }
+            Source::Bgra(_) => {}
         }
         if frame.views.len() > MAX_VIEWS {
             return Err("视野数量超过上限。".into());
@@ -583,8 +628,19 @@ impl Compositor {
         }
         let mut stats = FrameStats::default();
         let queue = &self.ctx.queue;
-        write_bgra(queue, &self.source_texture, self.source, frame.source_bgra);
-        stats.upload_bytes += frame.source_bgra.len() as u64;
+        match frame.source {
+            Source::Bgra(data) => {
+                write_bgra(queue, &self.source_texture, self.source, data);
+                stats.upload_bytes += data.len() as u64;
+            }
+            Source::Nv12 { data, stride, rows } => {
+                // 只上传可见部分：Y 平面 sw × sh，UV 平面 ⌈sw/2⌉ × ⌈sh/2⌉ 个双字节样本。
+                let (cw2, ch2) = (sw.div_ceil(2), sh.div_ceil(2));
+                write_plane(queue, &self.yuv.luma, 0, stride, (sw, sh), data);
+                write_plane(queue, &self.yuv.chroma, u64::from(stride) * u64::from(rows), stride, (cw2, ch2), data);
+                stats.upload_bytes += u64::from(sw) * u64::from(sh) + u64::from(cw2) * u64::from(ch2) * 2;
+            }
+        }
 
         // 合成参数：内框、裁剪范围、圆角与视野、聚光。
         let (ix, iy, iw, ih) = self.inner;
@@ -629,6 +685,24 @@ impl Compositor {
         let device = &self.ctx.device;
         let target_view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snap-gpu frame") });
+        if matches!(frame.source, Source::Nv12 { .. }) {
+            let source_view = self.source_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("snap-gpu yuv"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &source_view,
+                    resolve_target: None,
+                    // 每个像素都会被覆盖，不需要读回旧内容。
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.yuv.pipeline);
+            pass.set_bind_group(0, &self.yuv.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("snap-gpu compose"),
@@ -871,6 +945,16 @@ fn mark_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, marks:
             wgpu::BindGroupEntry { binding: 1, resource: canvas.as_entire_binding() },
         ],
     })
+}
+
+/// 从 `data` 的 `offset` 处按 `stride` 行距上传一个平面的 `size` 区域（Y 为 R8，UV 为 RG8）。
+fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, offset: u64, stride: u32, size: (u32, u32), data: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        data,
+        wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(stride), rows_per_image: Some(size.1) },
+        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+    );
 }
 
 /// 上传紧密排列的 4 字节像素（BGRA 或 RGBA 由纹理格式决定）。

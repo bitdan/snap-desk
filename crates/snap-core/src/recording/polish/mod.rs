@@ -17,7 +17,7 @@ use super::{
     config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
     cursor_track::{sidecar_path, CursorShape, Track},
     input_track::{self, InputTrack},
-    decoder::{Decoder, Packet},
+    decoder::{DecodeOptions, Decoder, Nv12Frame, Packet},
     encoder,
     frame::BgraImage,
     sidecar,
@@ -816,10 +816,34 @@ enum Job {
     Audio(AudioPacket),
 }
 
+/// 一帧录制画面：软件解码转好的 BGRA，或交给 GPU 转换的 NV12。
+pub(crate) enum SourceFrame {
+    Bgra(BgraImage),
+    Nv12(Nv12Frame),
+}
+
+impl SourceFrame {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Bgra(image) => image.dimensions(),
+            Self::Nv12(frame) => (frame.width, frame.height),
+        }
+    }
+
+    /// CPU 合成用的 BGRA；NV12 在这里才转换（GPU 不可用或失败时）。
+    fn bgra(&self) -> std::borrow::Cow<'_, BgraImage> {
+        match self {
+            Self::Bgra(image) => std::borrow::Cow::Borrowed(image),
+            // 构造 Nv12Frame 时已检查长度，转换不会失败；万一失败用黑帧代替，不中断导出。
+            Self::Nv12(frame) => std::borrow::Cow::Owned(frame.to_bgra().unwrap_or_else(|_| BgraImage::new(frame.width, frame.height))),
+        }
+    }
+}
+
 /// 等着按顺序发给编码线程的工作。GPU 帧保留计划与原画面：取回失败时用 CPU 照同一计划重画。
 enum Queued {
     Ready(Job),
-    Gpu { pts: i64, plan: Plan, image: BgraImage },
+    Gpu { pts: i64, plan: Plan, frame: SourceFrame },
 }
 
 /// 合成线程的出队顺序：GPU 帧在途时，后面的音频与 CPU 帧排在它之后，编码器收到的顺序与解码顺序一致。
@@ -850,7 +874,7 @@ impl Outbox {
             }
             let job = match self.queue.pop_front() {
                 Some(Queued::Ready(job)) => job,
-                Some(Queued::Gpu { pts, plan, image }) => {
+                Some(Queued::Gpu { pts, plan, frame }) => {
                     let started = Instant::now();
                     let mut data = recycle.try_recv().unwrap_or_default();
                     let fetched = match self.gpu.as_mut().map(|gpu| gpu.finish(&mut data)) {
@@ -870,7 +894,7 @@ impl Outbox {
                     let job = match fetched {
                         true if self.output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
                         true => Job::Video { pts, image: BgraImage { width: self.canvas.0, height: self.canvas.1, data } },
-                        false => Job::Video { pts, image: draw(composer, shapes, &plan, &image) },
+                        false => Job::Video { pts, image: draw(composer, shapes, &plan, &frame.bgra()) },
                     };
                     report.compose_millis += started.elapsed().as_secs_f64() * 1000.0;
                     job
@@ -914,6 +938,8 @@ pub(crate) struct ExportReport {
     pub adapter: Option<String>,
     /// GPU 不可用或中途失败而改用 CPU 的原因。
     pub fallback: Option<String>,
+    /// 解码是否用了硬件（Windows D3D11）。
+    pub hardware_decode: bool,
     pub copies: stats::CopySnapshot,
     pub peak_memory_bytes: u64,
 }
@@ -937,8 +963,9 @@ impl ExportReport {
             0.0
         };
         log::info!(
-            "event=polish.export_finished module=recording backend={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
+            "event=polish.export_finished module=recording backend={} hardware_decode={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
             if self.gpu_frames > 0 { "gpu" } else { "cpu" },
+            self.hardware_decode,
             self.adapter.as_deref().unwrap_or(""),
             self.canvas.0,
             self.canvas.1,
@@ -1010,26 +1037,31 @@ pub(crate) fn export_with(
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
     let decode_nanos = AtomicU64::new(0);
     let decoded_frames = AtomicU64::new(0);
+    let hardware_decode = AtomicBool::new(false);
+    // GPU 合成可用时让解码器直接给 NV12（Windows 硬件解码），颜色转换留给 GPU；GPU 之后失败时由合成线程在 CPU 上转换。
+    let gpu_wanted = backend == Backend::Auto && gpu::enabled();
+    let decode_options = DecodeOptions { hardware: gpu_wanted, nv12: gpu_wanted && gpu::context().is_ok() };
     let mut report = ExportReport { canvas, ..ExportReport::default() };
     let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
     let result = std::thread::scope(|scope| -> Result<(), String> {
         // 解码线程：先报告帧率、时长与是否有音轨，再逐段送出数据；接收端放弃时结束。
-        let (decode_nanos, decoded_frames) = (&decode_nanos, &decoded_frames);
+        let (decode_nanos, decoded_frames, hardware_decode) = (&decode_nanos, &decoded_frames, &hardware_decode);
         scope.spawn(move || {
-            let mut decoder = match Decoder::open(video, size) {
+            let mut decoder = match Decoder::open_with(video, size, decode_options) {
                 Ok(decoder) => decoder,
                 Err(error) => {
                     let _ = meta_tx.send(Err(error));
                     return;
                 }
             };
+            hardware_decode.store(decoder.hardware(), Ordering::Relaxed);
             if meta_tx.send(Ok((decoder.fps().unwrap_or(60), decoder.duration(), decoder.has_audio()))).is_err() {
                 return;
             }
             loop {
                 let started = Instant::now();
                 let Some(next) = decoder.next().transpose() else { break };
-                if matches!(next, Ok(Packet::Video { .. })) {
+                if matches!(next, Ok(Packet::Video { .. } | Packet::Nv12 { .. })) {
                     decode_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     decoded_frames.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1155,7 +1187,12 @@ pub(crate) fn export_with(
                         audio_frames += count;
                         Queued::Ready(Job::Audio(AudioPacket { pts, duration, samples }))
                     }
-                    Packet::Video { pts, image } => {
+                    video => {
+                        let (pts, frame) = match video {
+                            Packet::Video { pts, image } => (pts, SourceFrame::Bgra(image)),
+                            Packet::Nv12 { pts, frame } => (pts, SourceFrame::Nv12(frame)),
+                            Packet::Audio { .. } => continue,
+                        };
                         let t_ms = pts as f64 / 10_000.0;
                         if pts >= end_pts {
                             break;
@@ -1176,7 +1213,7 @@ pub(crate) fn export_with(
                         }
                         let composing = Instant::now();
                         let plan = renderer.plan(source_pts as f64 / 10_000.0);
-                        let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &image, output)) {
+                        let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &frame, output)) {
                             Some(Ok(())) => true,
                             Some(Err(error)) => {
                                 // 这一帧及之后都用 CPU（在途帧出队时按各自计划重画）；镜头与光标状态在计划里已推进，衔接无跳变。
@@ -1188,9 +1225,9 @@ pub(crate) fn export_with(
                             None => false,
                         };
                         let queued = if submitted {
-                            Queued::Gpu { pts, plan, image }
+                            Queued::Gpu { pts, plan, frame }
                         } else {
-                            Queued::Ready(Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &image) })
+                            Queued::Ready(Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &frame.bgra()) })
                         };
                         report.compose_millis += composing.elapsed().as_secs_f64() * 1000.0;
                         if let Some(total) = total {
@@ -1227,6 +1264,7 @@ pub(crate) fn export_with(
     progress(1.0);
     report.decode_millis = decode_nanos.load(Ordering::Relaxed) as f64 / 1_000_000.0;
     report.decoded_frames = decoded_frames.load(Ordering::Relaxed);
+    report.hardware_decode = hardware_decode.load(Ordering::Relaxed);
     report.elapsed_millis = started.elapsed().as_secs_f64() * 1000.0;
     report.copies = stats::COPIES.snapshot().since(&copies_before);
     report.peak_memory_bytes = stats::peak_memory_bytes().unwrap_or(0);
@@ -1367,6 +1405,7 @@ mod tests {
                     frames += 1;
                 }
                 Packet::Audio { samples } => audio += samples.len(),
+                Packet::Nv12 { .. } => panic!("默认解码不返回 NV12"),
             }
         }
         assert!((58..=61).contains(&frames), "帧数与原片一致：{frames}");
@@ -1428,6 +1467,7 @@ mod tests {
                     frames += 1;
                 }
                 Packet::Audio { samples } => audio += samples.len(),
+                Packet::Nv12 { .. } => panic!("默认解码不返回 NV12"),
             }
         }
         assert!((44..=46).contains(&frames), "1.5 秒 × 30 帧：{frames}");
@@ -1485,6 +1525,45 @@ mod tests {
     /// 性能矩阵：1080p / 2K / 4K × 30 / 60 / 120 帧，CPU 与 GPU 合成各导出一次 3 秒录像，打印分阶段每帧耗时
     /// （`cargo test --release -p snap-core polish_matrix -- --ignored --nocapture --test-threads=1`）。
     /// 4K120 是压力项，不设通过线；生成样片或编码器不支持该规格时打印原因后继续。
+    /// 硬件解码直接给出的 NV12 在 CPU 上转换后，与软件解码的 BGRA 一致（H.264 解码按标准逐位确定）。
+    #[cfg(windows)]
+    #[test]
+    fn hardware_nv12_decoding_matches_software_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        let mut software = Decoder::open(&video, (320, 240)).unwrap();
+        let mut hardware = Decoder::open_with(&video, (320, 240), DecodeOptions { hardware: true, nv12: true }).unwrap();
+        if !hardware.hardware() {
+            eprintln!("没有可用的 D3D11 硬件解码，只检查软件解码的 NV12 输出");
+        }
+        let mut compared = 0;
+        while compared < 10 {
+            let expected = loop {
+                match software.next().unwrap() {
+                    Some(Packet::Video { pts, image }) => break Some((pts, image)),
+                    Some(_) => continue,
+                    None => break None,
+                }
+            };
+            let actual = loop {
+                match hardware.next().unwrap() {
+                    Some(Packet::Nv12 { pts, frame }) => break Some((pts, frame)),
+                    Some(Packet::Video { .. }) => panic!("要求 NV12 时不应返回 BGRA"),
+                    Some(Packet::Audio { .. }) => continue,
+                    None => break None,
+                }
+            };
+            let (Some((pts, image)), Some((nv12_pts, frame))) = (expected, actual) else { break };
+            assert_eq!(pts, nv12_pts);
+            let converted = frame.to_bgra().unwrap();
+            assert_eq!(converted.dimensions(), image.dimensions());
+            let max = image.data.iter().zip(&converted.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(max <= 2, "第 {compared} 帧硬件与软件解码最大差 {max}");
+            compared += 1;
+        }
+        assert!(compared >= 10, "只比较了 {compared} 帧");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore]
@@ -1502,8 +1581,9 @@ mod tests {
                         Ok((output, r)) => {
                             let speed = r.frames as f64 / f64::from(r.fps.max(1)) * 1000.0 / r.elapsed_millis.max(1.0);
                             println!(
-                                "{name}@{fps} {:<4} {speed:>5.2}x realtime | decode {:>5.2} compose {:>6.2} (gpu wait {:>5.2}) convert {:>5.2} encode {:>5.2} ms/frame | uploads {:.1} readbacks {:.1} cpu copies {:.1} /frame | peak {:.0} MB | {} {}",
+                                "{name}@{fps} {:<4} {:<2} {speed:>5.2}x realtime | decode {:>5.2} compose {:>6.2} (gpu wait {:>5.2}) convert {:>5.2} encode {:>5.2} ms/frame | uploads {:.1} readbacks {:.1} cpu copies {:.1} /frame | peak {:.0} MB | {} {}",
                                 if r.gpu_frames > 0 { "gpu" } else { "cpu" },
+                                if r.hardware_decode { "hw" } else { "sw" },
                                 if r.decoded_frames == 0 { 0.0 } else { r.decode_millis / r.decoded_frames as f64 },
                                 r.per_frame(r.compose_millis),
                                 if r.gpu_frames == 0 { 0.0 } else { r.gpu_wait_millis / r.gpu_frames as f64 },

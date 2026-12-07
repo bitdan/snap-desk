@@ -10,7 +10,7 @@
 mod compositor;
 mod context;
 
-pub use compositor::{Compositor, CursorDraw, FrameDesc, FrameStats, Mark, Output, Overlay, Scene, Spotlight, FRAMES_IN_FLIGHT};
+pub use compositor::{Compositor, CursorDraw, FrameDesc, FrameStats, Mark, Output, Overlay, Scene, Source, Spotlight, FRAMES_IN_FLIGHT};
 pub use context::{AdapterSummary, Context, ContextOptions};
 
 /// GPU 步骤失败的原因（适配器、设备、校验或回读），只用于日志与回退判断。

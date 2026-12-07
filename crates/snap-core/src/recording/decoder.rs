@@ -2,6 +2,7 @@
 //!
 //! Windows 使用 Media Foundation Source Reader：视频输出 NV12（与录制编码同一格式，软硬件解码器都支持），
 //! 再按录制编码器的 BT.601 有限范围公式逆变换为 BGRA；解码帧可能按 16 对齐补高，按录制尺寸裁掉。
+//! 美化导出可要求 D3D11 硬件解码，并直接拿 NV12（[`Packet::Nv12`]）交给 GPU 转换，省掉 CPU 颜色转换。
 //! macOS 使用 AVAssetReader（32BGRA + PCM16），Linux 使用 GStreamer decodebin（BGRx + S16LE）。
 use super::frame::BgraImage;
 use std::path::Path;
@@ -10,8 +11,47 @@ use std::path::Path;
 pub enum Packet {
     /// `pts` 为 100 ns。
     Video { pts: i64, image: BgraImage },
+    /// 未转换的 NV12 画面，只在 [`DecodeOptions::nv12`] 时（Windows）返回；`pts` 为 100 ns。
+    Nv12 { pts: i64, frame: Nv12Frame },
     /// 交错立体声 i16，按到达顺序连续拼接（录制产物的音轨本身连续）。
     Audio { samples: Vec<i16> },
+}
+
+/// 解码选项；默认（软件解码、输出 BGRA）适合预览与播放。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Windows：用 D3D11 硬件解码；设备或解码器不可用时退回软件解码。其他平台忽略。
+    pub hardware: bool,
+    /// Windows：视频以 [`Packet::Nv12`] 返回，不在 CPU 上转 BGRA。其他平台忽略，仍返回 BGRA。
+    pub nv12: bool,
+}
+
+/// 解码帧原样的 NV12（BT.601 有限范围）：可见画面为左上角 `width × height`（录制尺寸），
+/// `stride` 为 Y 平面行字节数，`rows` 为解码帧总行数，UV 平面紧接在 `stride × rows` 之后。
+/// 构造时已检查长度，`data` 至少有 `stride × (rows + ⌈rows / 2⌉)` 字节。
+#[derive(Clone)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub rows: usize,
+    pub data: Vec<u8>,
+}
+
+impl Nv12Frame {
+    /// 检查尺寸与长度后包装；可见画面必须落在解码帧内。
+    pub fn new(data: Vec<u8>, stride: usize, rows: usize, width: u32, height: u32) -> Result<Self, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || stride < w.next_multiple_of(2) || rows < h || data.len() < stride * (rows + rows.div_ceil(2)) {
+            return Err("解码画面数据不完整。".into());
+        }
+        Ok(Self { width, height, stride, rows, data })
+    }
+
+    /// 在 CPU 上转成 BGRA（GPU 合成不可用时的回退）。
+    pub fn to_bgra(&self) -> Result<BgraImage, String> {
+        nv12_to_bgra(&self.data, self.stride, self.rows, self.width, self.height)
+    }
 }
 
 pub struct Decoder {
@@ -23,7 +63,32 @@ pub struct Decoder {
 impl Decoder {
     /// `size` 为录制画面尺寸（来自光标轨道），解码帧比它大时裁掉补齐的边缘。
     pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
-        Ok(Self { inner: platform::Reader::open(path, size)?, skip_before: i64::MIN })
+        Self::open_with(path, size, DecodeOptions::default())
+    }
+
+    /// 同 [`Decoder::open`]，可要求硬件解码与 NV12 输出。
+    pub fn open_with(path: &Path, size: (u32, u32), options: DecodeOptions) -> Result<Self, String> {
+        #[cfg(windows)]
+        let inner = platform::Reader::open(path, size, options)?;
+        #[cfg(not(windows))]
+        let inner = {
+            // 其他平台没有硬件解码与 NV12 输出的选项，按默认解码。
+            let _ = options;
+            platform::Reader::open(path, size)?
+        };
+        Ok(Self { inner, skip_before: i64::MIN })
+    }
+
+    /// 实际是否在用硬件解码（要求了但设备不可用时为 false）。
+    pub fn hardware(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.hardware
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// 时长（100 ns）；读不到时为 None。
@@ -44,7 +109,7 @@ impl Decoder {
     pub fn next(&mut self) -> Result<Option<Packet>, String> {
         loop {
             match self.inner.next()? {
-                Some(Packet::Video { pts, .. }) if pts < self.skip_before => continue,
+                Some(Packet::Video { pts, .. } | Packet::Nv12 { pts, .. }) if pts < self.skip_before => continue,
                 other => return Ok(other),
             }
         }
@@ -105,11 +170,16 @@ pub fn nv12_to_bgra(data: &[u8], stride: usize, rows: usize, width: u32, height:
 
 #[cfg(windows)]
 mod platform {
-    use super::{nv12_to_bgra, Packet};
+    use super::{nv12_to_bgra, DecodeOptions, Nv12Frame, Packet};
     use std::{marker::PhantomData, path::Path, rc::Rc};
     use windows::{
-        core::HSTRING,
-        Win32::{Media::MediaFoundation::*, System::Com::*},
+        core::{Interface, HSTRING},
+        Win32::{
+            Foundation::{E_FAIL, HMODULE},
+            Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
+            Media::MediaFoundation::*,
+            System::Com::*,
+        },
     };
 
     fn native_error(error: windows::core::Error) -> String {
@@ -143,8 +213,13 @@ mod platform {
     const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
     pub struct Reader {
-        // 字段按声明顺序释放：reader 必须先于 runtime。
+        // 字段按声明顺序释放：reader 必须先于设备管理器与 runtime。
         reader: IMFSourceReader,
+        _manager: Option<IMFDXGIDeviceManager>,
+        /// 实际在用硬件解码。
+        pub hardware: bool,
+        /// 视频以 NV12 原样返回。
+        nv12: bool,
         size: (u32, u32),
         /// ReadSample 报告的实际流下标中，首个视频流的下标。
         video_stream: u32,
@@ -161,17 +236,22 @@ mod platform {
     }
 
     impl Reader {
-        pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
+        pub fn open(path: &Path, size: (u32, u32), options: DecodeOptions) -> Result<Self, String> {
             let runtime = Runtime::new()?;
             unsafe {
-                let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).map_err(native_error)?;
-                let any = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
-                reader.SetStreamSelection(any, false).map_err(native_error)?;
-                reader.SetStreamSelection(VIDEO, true).map_err(native_error)?;
-                let video = MFCreateMediaType().map_err(native_error)?;
-                video.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(native_error)?;
-                video.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(native_error)?;
-                reader.SetCurrentMediaType(VIDEO, None, &video).map_err(native_error)?;
+                let url = HSTRING::from(path.as_os_str());
+                // 硬件解码任何一步失败（没有 D3D11 视频设备、解码器不接受）都退回软件解码。
+                let hardware = options.hardware.then(|| hardware_reader(&url)).and_then(|attempt| match attempt {
+                    Ok(pair) => Some(pair),
+                    Err(error) => {
+                        log::info!("event=recording.decode_hardware_unavailable module=recording reason={error:?}");
+                        None
+                    }
+                });
+                let (reader, manager) = match hardware {
+                    Some((reader, manager)) => (reader, Some(manager)),
+                    None => (video_reader(&url, None).map_err(native_error)?, None),
+                };
                 // 没有音轨或无法转为 PCM 时只处理视频。
                 let audio = (|| -> windows::core::Result<()> {
                     reader.SetStreamSelection(AUDIO, true)?;
@@ -195,6 +275,9 @@ mod platform {
                 let video_stream = video_index(&reader)?;
                 let mut this = Self {
                     reader,
+                    hardware: manager.is_some(),
+                    _manager: manager,
+                    nv12: options.nv12,
                     size,
                     video_stream,
                     frame: (0, 0, 0),
@@ -289,8 +372,16 @@ mod platform {
                 let bytes = unsafe { contiguous(&sample)? };
                 if video {
                     let (_, rows, stride) = self.frame;
-                    // 两次整帧 CPU 复制：MF 缓冲 → Vec（硬件解码时含显存回读），NV12 → BGRA。
+                    // MF 缓冲 → Vec 一次整帧复制；硬件解码时 Lock 先把显存里的画面回读到内存。
                     crate::recording::stats::COPIES.cpu_copy(bytes.len());
+                    if self.hardware {
+                        crate::recording::stats::COPIES.gpu_readback(bytes.len());
+                    }
+                    if self.nv12 {
+                        let frame = Nv12Frame::new(bytes, stride, rows as usize, self.size.0, self.size.1)?;
+                        return Ok(Some(Packet::Nv12 { pts, frame }));
+                    }
+                    // 第二次整帧复制：NV12 → BGRA。
                     let image = nv12_to_bgra(&bytes, stride, rows as usize, self.size.0, self.size.1)?;
                     crate::recording::stats::COPIES.cpu_copy(image.data.len());
                     return Ok(Some(Packet::Video { pts, image }));
@@ -300,6 +391,47 @@ mod platform {
             }
         }
 
+    }
+
+    /// 只选中视频流并要求 NV12 输出的 Source Reader；`attributes` 带硬件解码设置。
+    unsafe fn video_reader(url: &HSTRING, attributes: Option<&IMFAttributes>) -> windows::core::Result<IMFSourceReader> {
+        let reader = MFCreateSourceReaderFromURL(url, attributes)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(VIDEO, true)?;
+        let video = MFCreateMediaType()?;
+        video.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        video.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        reader.SetCurrentMediaType(VIDEO, None, &video)?;
+        Ok(reader)
+    }
+
+    /// 用 D3D11 视频设备做硬件解码的 Source Reader；设备管理器须与读取器同生命周期。
+    unsafe fn hardware_reader(url: &HSTRING) -> windows::core::Result<(IMFSourceReader, IMFDXGIDeviceManager)> {
+        let mut device = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        let device = device.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        // 解码器在 MF 的工作线程上使用这个设备，读取在本线程，必须开启多线程保护。
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        let (mut token, mut manager) = (0u32, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        manager.ResetDevice(&device, token)?;
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 2)?;
+        let attributes = attributes.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
+        attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        Ok((video_reader(url, Some(&attributes))?, manager))
     }
 
     /// Source Reader 返回的是实际流下标；首个视频流下标在打开后固定。
