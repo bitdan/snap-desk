@@ -97,7 +97,8 @@ impl GpuFrames {
         self.compositor.context().adapter()
     }
 
-    /// 合成一帧并回读到 `out`（BGRA 或 NV12，紧密排列）。
+    /// 合成一帧并立即回读到 `out`（BGRA 或 NV12，紧密排列）；须没有在途帧。
+    #[cfg(test)]
     pub fn render(
         &mut self,
         shapes: &[CursorShape],
@@ -106,6 +107,24 @@ impl GpuFrames {
         output: Output,
         out: &mut Vec<u8>,
     ) -> Result<snap_gpu::FrameStats, String> {
+        self.submit(shapes, plan, image, output)?;
+        self.finish(out)
+    }
+
+    /// 在途帧数；达到 [`snap_gpu::FRAMES_IN_FLIGHT`] 时须先 [`Self::finish`]。
+    pub fn in_flight(&self) -> usize {
+        self.compositor.in_flight()
+    }
+
+    /// 取回最早提交的一帧（BGRA 或 NV12，紧密排列）。失败时全部在途帧作废，调用方改用 CPU 重画。
+    pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<snap_gpu::FrameStats, String> {
+        let stats = self.compositor.finish(out).map_err(|e| e.to_string())?;
+        COPIES.gpu_readback(stats.readback_bytes as usize);
+        Ok(stats)
+    }
+
+    /// 提交一帧的合成，不等待 GPU。
+    pub fn submit(&mut self, shapes: &[CursorShape], plan: &Plan, image: &BgraImage, output: Output) -> Result<(), String> {
         let source = (f64::from(image.width), f64::from(image.height));
         self.views.clear();
         self.views.extend(plan.views.iter().map(|view| view.rect(source)));
@@ -155,10 +174,9 @@ impl GpuFrames {
             cursor,
             overlay,
         };
-        let stats = self.compositor.render(&frame, output, out).map_err(|e| e.to_string())?;
+        self.compositor.submit(&frame, output).map_err(|e| e.to_string())?;
         COPIES.gpu_upload(image.data.len());
-        COPIES.gpu_readback(stats.readback_bytes as usize);
-        Ok(stats)
+        Ok(())
     }
 
     /// 在角落横带上画按键提示：分别画在黑底与白底上，二者之差即每个像素的不透明度
@@ -316,6 +334,49 @@ mod tests {
         assert_eq!(nv12.len(), expected.len());
         let mismatched = nv12.iter().zip(&expected).filter(|(a, b)| a != b).count();
         assert_eq!(mismatched, 0, "NV12 与 CPU 转换不一致的字节数");
+    }
+
+    #[test]
+    fn frames_in_flight_come_back_in_order_and_match_one_at_a_time() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        // 每帧的画面、视野与按键提示都不同：在途帧共用的纹理与参数缓冲被下一帧改写时，已提交的帧不受影响。
+        let inputs: Vec<(Plan, BgraImage)> = (0..snap_gpu::FRAMES_IN_FLIGHT)
+            .map(|i| {
+                let mut image = source.clone();
+                for pixel in image.data.chunks_exact_mut(4) {
+                    pixel[0] = pixel[0].wrapping_add(80 * i as u8);
+                }
+                let shift = 12.0 * i as f64;
+                let plan = Plan {
+                    views: vec![View { center: (140.0 + shift, 90.0), scale: 1.2 + 0.2 * i as f64 }],
+                    keys: (i % 2 == 0).then(|| plan.keys.clone()).flatten(),
+                    ..plan.clone()
+                };
+                (plan, image)
+            })
+            .collect();
+        let expected: Vec<Vec<u8>> = inputs
+            .iter()
+            .map(|(plan, image)| {
+                let mut out = Vec::new();
+                frames.render(&shapes, plan, image, Output::Nv12, &mut out).unwrap();
+                out
+            })
+            .collect();
+        for (plan, image) in &inputs {
+            frames.submit(&shapes, plan, image, Output::Nv12).unwrap();
+        }
+        assert_eq!(frames.in_flight(), snap_gpu::FRAMES_IN_FLIGHT);
+        assert!(frames.submit(&shapes, &inputs[0].0, &inputs[0].1, Output::Nv12).is_err(), "在途帧已满时应拒绝提交");
+        for want in &expected {
+            let mut out = Vec::new();
+            frames.finish(&mut out).unwrap();
+            assert!(out == *want, "在途帧与逐帧合成的结果不一致");
+        }
+        assert_eq!(frames.in_flight(), 0);
+        assert!(frames.finish(&mut Vec::new()).is_err(), "没有在途帧时应返回错误");
     }
 
     #[test]
