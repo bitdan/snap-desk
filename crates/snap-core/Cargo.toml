@@ -85,6 +85,9 @@ xcb = { version = "=1.7.1", features = ["randr", "xfixes", "xtest", "shm", "xinp
 gstreamer = "=0.21.3"
 # 录屏编码管线的 appsrc。
 gstreamer-app = "=0.21.2"
+# 零拷贝解码：DMA-BUF 的 fd 与平面布局。
+gstreamer-allocators = "=0.21.2"
+gstreamer-video = "=0.21.2"
 libc = "0.2"
 wayland-client = "=0.31.15"
 zbus = "=5.19.0"

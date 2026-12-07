@@ -56,7 +56,9 @@ pub fn context() -> Result<Arc<Context>, String> {
     if matches!(*shared, Shared::Unavailable) {
         return Err("GPU 不可用（本次运行已检测过）。".into());
     }
-    match Context::new(ContextOptions::default()) {
+    // Linux 零拷贝解码要在创建设备时开启 DMA-BUF 扩展。
+    let options = ContextOptions { dmabuf: cfg!(target_os = "linux") && zero_copy_allowed(), ..ContextOptions::default() };
+    match Context::new(options) {
         Ok(context) => {
             let adapter = context.adapter();
             log::info!(
@@ -268,7 +270,14 @@ impl GpuFrames {
             }
             shared.read_bgra().map(|image| Some(SourceFrame::Bgra(image)))
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            if self.compositor.context().supports_dmabuf() {
+                return Ok(None);
+            }
+            shared.read_bgra().map(|image| Some(SourceFrame::Bgra(image)))
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             match *shared {}
         }
@@ -336,7 +345,11 @@ fn shared_source(shared: &SharedFrame) -> snap_gpu::Source<'static> {
     {
         snap_gpu::Source::IoSurface { surface: shared.iosurface() }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        snap_gpu::Source::DmaBuf(shared.dmabuf())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         match *shared {}
     }
@@ -354,7 +367,7 @@ mod tests {
 
     /// 没有硬件适配器（无 GPU 的 CI）时跳过：Windows CI 的 WARP 在 DX12 下会访问冲突使整个测试进程崩溃。
     fn test_context() -> Option<Arc<Context>> {
-        match Context::new(ContextOptions { allow_software: false }) {
+        match Context::new(ContextOptions { allow_software: false, ..ContextOptions::default() }) {
             Ok(context) => Some(context),
             Err(error) => {
                 eprintln!("跳过 GPU 测试：{error}");

@@ -1069,6 +1069,8 @@ pub(crate) fn export_with(
         gpu_adapter: gpu_context.as_ref().and_then(|context| gpu::adapter_luid(context)),
         // macOS 零拷贝：画面放在 IOSurface 上直接交给 GPU 合成（尚未实机验证，需显式开启）。
         iosurface: cfg!(target_os = "macos") && gpu_context.is_some() && gpu::zero_copy_allowed(),
+        // Linux 零拷贝：硬件解码器导出 DMA-BUF，GPU 合成直接导入（尚未实机验证，需显式开启）。
+        dmabuf: cfg!(target_os = "linux") && gpu_context.as_ref().is_some_and(|context| context.supports_dmabuf()) && gpu::zero_copy_allowed(),
     };
     let gpu_adapter = decode_options.gpu_adapter;
     // 解码线程把共享纹理池的句柄交给合成线程导入（没有时为 None）。
@@ -1195,7 +1197,7 @@ pub(crate) fn export_with(
                                 Err(error) => log::info!("event=polish.gpu_shared_unavailable module=recording reason={error:?}"),
                             }
                         }
-                        if decode_options.iosurface && ready.supports_iosurface() {
+                        if (decode_options.iosurface && ready.supports_iosurface()) || decode_options.dmabuf {
                             report.zero_copy = true;
                         }
                         gpu_frames = Some(ready);
@@ -1745,6 +1747,52 @@ mod tests {
             compared += 1;
         }
         assert!(compared >= 25, "共享帧数 {compared}");
+    }
+
+    /// Linux 零拷贝解码：DMA-BUF 解码帧与映射到内存的同一帧合成结果一致。需要能导出 DMA-BUF 的硬件解码器
+    /// （GStreamer 1.24 起的 va 插件）与支持 DMA-BUF 导入的 Vulkan 驱动，否则跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_decoder_frames_compose_like_uploaded_frames() {
+        let options = snap_gpu::ContextOptions { dmabuf: true, ..snap_gpu::ContextOptions::default() };
+        let Ok(context) = snap_gpu::Context::new(options) else {
+            eprintln!("跳过：没有硬件 GPU");
+            return;
+        };
+        if !context.supports_dmabuf() {
+            eprintln!("跳过：Vulkan 驱动不能导入 DMA-BUF");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        let params = Params::default();
+        let composer = compose::Composer::fit(params.canvas((320, 240)), (320, 240), &params);
+        let mut frames = gpu::GpuFrames::new(context, &composer, (320, 240)).unwrap();
+        let mut decoder = Decoder::open_with(&video, (320, 240), DecodeOptions { dmabuf: true, ..DecodeOptions::default() }).unwrap();
+        let plan = Plan {
+            views: vec![camera::View { center: (150.0, 110.0), scale: 1.4 }],
+            spotlight: None,
+            marks: Vec::new(),
+            cursor: None,
+            keys: None,
+        };
+        let mut compared = 0;
+        while let Some(packet) = decoder.next().unwrap() {
+            let Packet::Shared { frame, .. } = packet else { continue };
+            let image = frame.read_bgra().unwrap();
+            let (mut zero_copy, mut expected) = (Vec::new(), Vec::new());
+            let source = SourceFrame::Shared(frame);
+            frames.submit(&[], &plan, &source, snap_gpu::Output::Bgra).unwrap();
+            frames.finish(&mut zero_copy).unwrap();
+            drop(source);
+            frames.submit(&[], &plan, &SourceFrame::Bgra(image), snap_gpu::Output::Bgra).unwrap();
+            frames.finish(&mut expected).unwrap();
+            assert!(zero_copy == expected, "第 {compared} 帧零拷贝合成与上传路径不一致");
+            compared += 1;
+        }
+        if compared == 0 {
+            eprintln!("跳过：解码器没有导出 DMA-BUF");
+        }
     }
 
     /// 零拷贝编码的导出与 CPU 导出逐帧接近（两次有损编码，允许小误差），帧数一致。

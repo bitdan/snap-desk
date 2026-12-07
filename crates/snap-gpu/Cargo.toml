@@ -29,3 +29,5 @@ objc2-io-surface = { version = "=0.3.2", default-features = false, features = ["
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+# 导入解码器导出的 DMA-BUF（零拷贝解码）；版本必须与 wgpu-hal 使用的相同。
+ash = "=0.38.0"

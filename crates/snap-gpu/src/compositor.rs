@@ -81,6 +81,17 @@ pub enum Source<'a> {
     /// 录制画面尺寸的 BGRA IOSurface（`IOSurfaceRef` 的地址；macOS 零拷贝解码）。包装成 Metal 纹理后在 GPU 上复制，
     /// 不经过内存；调用方在 [`Compositor::finish`] 取回这一帧之前不得释放它。见 [`Compositor::supports_iosurface`]。
     IoSurface { surface: usize },
+    /// 解码器导出的 NV12 DMA-BUF（Linux 零拷贝解码）。导入成 Vulkan 纹理后直接采样，不经过内存；
+    /// 调用方在 [`Compositor::finish`] 取回这一帧之前不得释放它。见 [`Context::supports_dmabuf`]。
+    DmaBuf(DmaBufNv12),
+}
+
+/// 一个 NV12 DMA-BUF：两个平面都在 `fd` 里，各自的偏移与行距（字节），`modifier` 为 DRM 格式修饰符。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufNv12 {
+    pub fd: i32,
+    pub modifier: u64,
+    pub planes: [(u64, u64); 2],
 }
 
 /// 一帧的输入。
@@ -205,8 +216,8 @@ struct YuvStage {
     luma: wgpu::Texture,
     chroma: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
-    /// 导入共享 NV12 纹理时建绑定组用（只有 Windows）。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// 导入的 NV12 纹理（Windows 共享纹理、Linux DMA-BUF）建绑定组用。
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
 }
@@ -703,6 +714,8 @@ impl Compositor {
             }
             Source::IoSurface { .. } if !self.supports_iosurface() => return Err("当前设备不能直接使用 IOSurface。".into()),
             Source::IoSurface { .. } => {}
+            Source::DmaBuf(_) if !self.ctx.supports_dmabuf() => return Err("当前设备不能导入 DMA-BUF。".into()),
+            Source::DmaBuf(_) => {}
         }
         if frame.views.len() > MAX_VIEWS {
             return Err("视野数量超过上限。".into());
@@ -728,7 +741,7 @@ impl Compositor {
                 stats.upload_bytes += u64::from(sw) * u64::from(sh) + u64::from(cw2) * u64::from(ch2) * 2;
             }
             // 画面已在显存里，不上传。
-            Source::Shared { .. } | Source::IoSurface { .. } => {}
+            Source::Shared { .. } | Source::IoSurface { .. } | Source::DmaBuf(_) => {}
         }
 
         // 合成参数：内框、裁剪范围、圆角与视野、聚光。
@@ -779,7 +792,13 @@ impl Compositor {
             let texture = self.wrap_iosurface(surface, self.source, wgpu::TextureUsages::COPY_SRC)?;
             encoder.copy_texture_to_texture(texture.as_image_copy(), self.source_texture.as_image_copy(), extent(self.source));
         }
+        // DMA-BUF：每帧导入一张 NV12 纹理并按平面建绑定组；wgpu 持有它们直到这次提交执行完。
+        let imported = match frame.source {
+            Source::DmaBuf(buffer) => Some(self.import_dmabuf(buffer)?),
+            _ => None,
+        };
         let yuv_bind = match frame.source {
+            Source::DmaBuf(_) => imported.as_ref().map(|(_, bind)| bind),
             Source::Bgra(_) | Source::IoSurface { .. } => None,
             Source::Nv12 { .. } => Some(&self.yuv.bind),
             Source::Shared { slot, .. } => self.shared_bind(slot),
@@ -1040,19 +1059,7 @@ impl Compositor {
                 let raw = wgpu::hal::dx12::Device::texture_from_raw(resource, descriptor.format, descriptor.dimension, extent, 1, 1);
                 self.ctx.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(raw, &descriptor, wgpu::TextureUses::UNINITIALIZED)
             };
-            let plane = |aspect, format| {
-                texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), aspect, ..Default::default() })
-            };
-            let luma = plane(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
-            let chroma = plane(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
-            let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("snap-gpu shared yuv"),
-                layout: &self.yuv.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&luma) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma) },
-                ],
-            });
+            let bind = self.plane_bind(&texture);
             slots.push((texture, bind));
         }
         self.ctx.errors.take()?;
@@ -1243,6 +1250,36 @@ impl Compositor {
     #[cfg(not(windows))]
     fn copy_to_surface(&mut self, _: usize, _: u64, _: u64) -> Result<(), GpuError> {
         Err("当前平台不支持编码器纹理。".into())
+    }
+
+    /// 导入一帧 DMA-BUF NV12，返回纹理与 Y / UV 平面的绑定组。
+    #[cfg(target_os = "linux")]
+    fn import_dmabuf(&self, buffer: DmaBufNv12) -> Result<(wgpu::Texture, wgpu::BindGroup), GpuError> {
+        let size = (self.source.0.next_multiple_of(2), self.source.1.next_multiple_of(2));
+        let texture = crate::dmabuf::import_nv12(&self.ctx, buffer, size)?;
+        let bind = self.plane_bind(&texture);
+        Ok((texture, bind))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn import_dmabuf(&self, _: DmaBufNv12) -> Result<(wgpu::Texture, wgpu::BindGroup), GpuError> {
+        Err("当前平台不支持 DMA-BUF。".into())
+    }
+
+    /// NV12 纹理的 Y（R8）与 UV（RG8）平面视图组成的绑定组，交给 YUV → BGRA 通道采样。
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    fn plane_bind(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        let plane = |aspect, format| texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), aspect, ..Default::default() });
+        let luma = plane(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
+        let chroma = plane(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+        self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("snap-gpu nv12 planes"),
+            layout: &self.yuv.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&luma) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma) },
+            ],
+        })
     }
 
     /// 能否用 [`Source::IoSurface`] / [`Output::IoSurface`]：macOS 上统一内存的显卡（Apple 芯片）。

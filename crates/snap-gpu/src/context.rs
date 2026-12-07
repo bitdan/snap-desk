@@ -11,6 +11,9 @@ pub struct ContextOptions {
     /// 允许软件光栅化适配器（如 Windows 的 WARP）。导出时软件适配器通常比多线程 CPU 合成还慢，
     /// 应用默认拒绝；测试打开它，没有显卡的 CI 也能跑像素对比。
     pub allow_software: bool,
+    /// Linux：额外开启导入 DMA-BUF 所需的 Vulkan 扩展（零拷贝解码）。显卡不支持时照常创建设备，
+    /// [`Context::supports_dmabuf`] 为 false。其他平台忽略。
+    pub dmabuf: bool,
 }
 
 /// 适配器概要，写进日志便于判断回退原因与性能差异。
@@ -55,6 +58,8 @@ pub struct Context {
     pub(crate) limits: wgpu::Limits,
     pub(crate) errors: Arc<ErrorSink>,
     summary: AdapterSummary,
+    /// 设备开启了 DMA-BUF 导入扩展（Linux）。
+    dmabuf: bool,
 }
 
 /// 当前平台唯一启用的后端。
@@ -101,15 +106,23 @@ impl Context {
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).using_alignment(adapter.limits());
         // NV12 纹理格式用于直接采样解码器共享过来的画面（Windows 零拷贝解码），不支持时走上传路径。
         let optional = adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("snap-gpu"),
             required_features: optional,
             required_limits: limits.clone(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .map_err(|e| GpuError(format!("无法创建 GPU 设备：{e}")))?;
+        };
+        #[cfg(target_os = "linux")]
+        let opened = if options.dmabuf { crate::dmabuf::open_device(&adapter, &descriptor) } else { None };
+        #[cfg(not(target_os = "linux"))]
+        let opened: Option<(wgpu::Device, wgpu::Queue)> = None;
+        let dmabuf = opened.is_some();
+        let (device, queue) = match opened {
+            Some(pair) => pair,
+            None => pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| GpuError(format!("无法创建 GPU 设备：{e}")))?,
+        };
         let errors = Arc::new(ErrorSink::default());
         // wgpu 默认在未捕获错误上 panic；改为记录，由每帧的检查转成 GpuError 回退到 CPU。
         device.on_uncaptured_error(Arc::new({
@@ -125,7 +138,7 @@ impl Context {
                 }
             }
         });
-        Ok(Arc::new(Self { device, queue, limits, errors, summary }))
+        Ok(Arc::new(Self { device, queue, limits, errors, summary, dmabuf }))
     }
 
     pub fn adapter(&self) -> &AdapterSummary {
@@ -139,6 +152,11 @@ impl Context {
         let device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }?;
         let luid = unsafe { device.raw_device().GetAdapterLuid() };
         Some((i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart))
+    }
+
+    /// 设备能否导入 DMA-BUF（Linux 零拷贝解码，见 [`ContextOptions::dmabuf`]）。
+    pub fn supports_dmabuf(&self) -> bool {
+        self.dmabuf
     }
 
     /// 设备是否已丢失；丢失后应丢弃此上下文，下次重新创建。

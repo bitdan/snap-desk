@@ -9,8 +9,10 @@
 //! （wgpu 默认在未捕获的校验错误上 panic，这里在创建设备后立即接管为错误记录）。
 mod compositor;
 mod context;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 
-pub use compositor::{Compositor, CursorDraw, FrameDesc, FrameStats, Mark, Output, Overlay, Scene, Source, Spotlight, FRAMES_IN_FLIGHT};
+pub use compositor::{Compositor, CursorDraw, DmaBufNv12, FrameDesc, FrameStats, Mark, Output, Overlay, Scene, Source, Spotlight, FRAMES_IN_FLIGHT};
 pub use context::{AdapterSummary, Context, ContextOptions};
 
 /// GPU 步骤失败的原因（适配器、设备、校验或回读），只用于日志与回退判断。
