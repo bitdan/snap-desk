@@ -1429,7 +1429,7 @@ mod tests {
     }
 
     /// 用录制编码器生成带声音的测试视频与光标轨道（含两次点击）。
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn sample_recording(dir: &Path, size: (u32, u32), fps: u32, seconds: u32) -> PathBuf {
         use crate::recording::cursor_track::{CursorShape, RawSample, BUTTON_LEFT};
         let video = dir.join("录屏.mp4");
@@ -1471,7 +1471,7 @@ mod tests {
         video
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn sample_time_frames(frame: i64, fps: u32) -> i64 {
         frame * i64::from(crate::recording::audio::RATE) / i64::from(fps)
     }
