@@ -267,7 +267,7 @@ impl PolishWindow {
             crate::logging::event("gpui.polish_params_save_failed").message(&error).warn();
         }
         // 只改了导出后是否删除原片：画面不变，不必重画预览。
-        if Params { delete_original: self.params.delete_original, ..before.clone() } == self.params {
+        if (Params { delete_original: self.params.delete_original, ..before.clone() }) == self.params {
             cx.notify();
             return;
         }
