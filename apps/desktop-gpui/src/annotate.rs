@@ -255,8 +255,7 @@ pub mod icons {
     icon!(MONITOR, "monitor");
     icon!(RESELECT, "rotate-ccw");
     icon!(GRIP, "grip-vertical");
-    icon!(APP_WINDOW, "app-window");
-    icon!(CAST, "cast");
+    icon!(PICTURE_IN_PICTURE, "picture-in-picture-2");
     icon!(CHECK, "check");
     icon!(INFO, "info");
     icon!(ARROW_END, "move-right");
@@ -609,12 +608,26 @@ impl Job {
             },
         };
         let crop = |i: usize| self.crops.get(i).copied().unwrap_or(self.crop);
-        let shape = raster::rasterize(&self.shape, source, crop(0), &fonts, self.preserve)?;
+        // 原地翻译：译文排到选区底边以外的部分直接丢掉（只留放得下的整行），不让一段过长的译文
+        // 使整次翻译失败；连第一行都放不下时放宽这一段的排版高度。其他文字照常在超出时报错。
+        let overlay = matches!(self.target, Target::Overlay(_));
+        let render = |shape: &Annotation, mut crop: Bounds| -> Result<Annotation, String> {
+            if overlay && shape.kind == Kind::Text {
+                if let Some((text, height)) = raster::trim_text_to_fit(shape, crop, &fonts)? {
+                    let mut trimmed = shape.clone();
+                    trimmed.text = Some(text);
+                    crop.height = crop.height.max(height);
+                    return raster::rasterize(&trimmed, source, crop, &fonts, self.preserve);
+                }
+            }
+            raster::rasterize(shape, source, crop, &fonts, self.preserve)
+        };
+        let shape = render(&self.shape, crop(0))?;
         let extra = self
             .extra
             .iter()
             .enumerate()
-            .map(|(i, s)| raster::rasterize(s, source, crop(i + 1), &fonts, self.preserve))
+            .map(|(i, s)| render(s, crop(i + 1)))
             .collect::<Result<_, _>>()?;
         Ok(Done { shape, extra })
     }

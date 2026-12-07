@@ -253,6 +253,37 @@ pub fn text_layout(
     })
 }
 
+/// 文字按 `crop` 宽度换行后高过 `crop` 时，只保留从头放得下的整行，换行连接后连同新的排版高度返回；
+/// 放得下时返回 None。至少保留一行：一行也放不下时，调用方按返回的高度放宽排版范围。
+///
+/// 原地翻译用：译文常比原文长，排到选区底边以外的部分直接丢掉，而不是整次翻译失败。
+/// 手动输入的文字仍按 [`rasterize`] 的规则在超出时报错，提醒用户自己调整。
+pub fn trim_text_to_fit(shape: &Annotation, crop: Bounds, fonts: &Fonts) -> Result<Option<(String, f64)>, String> {
+    let Some(text) = shape.text.as_deref() else {
+        return Ok(None);
+    };
+    let size = shape.font_size.unwrap_or(24.0);
+    if !size.is_finite() || !(8.0..=128.0).contains(&size) {
+        return Ok(None);
+    }
+    let family = shape.font_family.as_deref().unwrap_or("sans");
+    let inset = text_inset(shape);
+    let available = (crop.width - italic_room(shape)).max(1.0);
+    let layout = text_layout(text, size, available, fonts, family, inset, bold_grow(shape) * 2.0)?;
+    if layout.height <= crop.height + 0.5 {
+        return Ok(None);
+    }
+    // 排版高度 = ceil(行数 × 行高 + 上下留白)，不超过 floor(crop 高 + 0.5) 即放得下。
+    let room = (crop.height + 0.5).floor() - inset.1 * 2.0;
+    let keep = ((room / (size * LINE_HEIGHT)).floor().max(1.0) as usize).min(layout.lines.len());
+    let trimmed = layout.lines[..keep].join("\n").trim_end().to_owned();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let height = (keep as f64 * size * LINE_HEIGHT + inset.1 * 2.0).ceil().max(1.0);
+    Ok(Some((trimmed, height)))
+}
+
 fn parse_color(text: &str) -> Result<[u8; 3], String> {
     super::color(text)
 }
@@ -949,6 +980,29 @@ mod tests {
         assert!(rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts, false).is_err());
         s.text = Some("\u{10ffff}".into());
         assert!(rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts, false).is_err());
+    }
+
+    #[test]
+    fn overflowing_text_keeps_only_the_lines_that_fit() {
+        let fonts = fonts();
+        let mut s = shape(Kind::Text, (0.0, 0.0), (0.0, 0.0));
+        s.font_size = Some(24.0);
+        // 放得下的不改。
+        s.text = Some("one\ntwo".into());
+        assert!(trim_text_to_fit(&s, CROP, &fonts).unwrap().is_none());
+        // 30 行放不进 120 高：只留前面放得下的整行，截短后排版成功。
+        s.text = Some((1..=30).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n"));
+        let (text, height) = trim_text_to_fit(&s, CROP, &fonts).unwrap().unwrap();
+        assert!(text.starts_with("line1\nline2") && !text.contains("line30"));
+        assert!(height <= CROP.height + 0.5);
+        s.text = Some(text);
+        assert!(rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts, false).is_ok());
+        // 一行都放不下时保留第一行，并给出放宽后的高度。
+        let short = Bounds { height: 10.0, ..CROP };
+        s.text = Some("first\nsecond".into());
+        let (text, height) = trim_text_to_fit(&s, short, &fonts).unwrap().unwrap();
+        assert_eq!(text, "first");
+        assert!(height > short.height);
     }
 
     #[test]

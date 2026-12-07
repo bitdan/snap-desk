@@ -32,6 +32,7 @@ use gpui_kit::{
 use image::RgbaImage;
 use snap_core::{
     annotations::{Annotation, Point as ImagePoint, edit::Bounds as ImageBounds},
+    capture::LiveSource,
     pins::{self as core_pins, PinAppearance, PinLayout, PinShadow, Transform},
     recognition::{
         ocr::OcrResult,
@@ -120,22 +121,59 @@ fn log_memory(cx: &mut App, reason: &str) {
     log::info!("event=gpui.pins_memory reason={reason} count={} rgba_bytes={bytes}", pins.len());
 }
 
-/// 窗口贴图（实时镜像）的目标间隔：约 10 帧每秒，够看视频、日志滚动，又不会让 PrintWindow 占满 CPU。
+/// 画中画逐帧重抓（macOS / Linux）的目标间隔：约 10 帧每秒，够看视频、日志滚动，又不会让抓取占满 CPU。
 const MIRROR_INTERVAL: Duration = Duration::from_millis(100);
 /// 抓取再快也至少歇这么久，给目标窗口和主线程留出余地。
 const MIRROR_REST: Duration = Duration::from_millis(30);
+/// 区域画中画的间隔：WGC 只在画面变化时送新帧、只复制区域那一块，约 30 帧每秒，看视频也顺畅。
+const REGION_INTERVAL: Duration = Duration::from_millis(33);
+const REGION_REST: Duration = Duration::from_millis(8);
 /// 连续失败这么多次（约 2 秒）就停止镜像：窗口已关闭、被替换或一直无响应。
 const MIRROR_FAILURES: u32 = 20;
+/// Windows 画中画查询源窗口状态（关闭、尺寸变化）的间隔；画面本身由 DWM 实时绘制，不受它影响。
+#[cfg(windows)]
+const LIVE_POLL: Duration = Duration::from_millis(500);
 
-/// 窗口贴图：在后台逐帧重抓截图时选中的窗口，替换贴图底图。底图始终是最近一帧，复制、保存、识别都用它；
-/// 选择文字时暂停更新，保证文字层与画面一致。窗口尺寸变化、关闭或旋转等处理后停止镜像，保留最后一帧。
+/// 画中画：持续显示截图时选中的窗口。
+///
+/// - Windows：DWM 缩略图（`snap_core::capture::live`）直接把窗口画面画在图片区域上，不逐帧抓取；
+///   底图只是最近一次快照。复制、保存、识别、标注、选择文字、图片处理前先抓一帧换上（[`Pin::refresh_live`]），
+///   所得即所见。标注和选择文字要在画面上绘制，进入时先换上快照再暂停实时画面；有标注时不能恢复。
+/// - macOS：ScreenCaptureKit 持续采集窗口或区域，后台约每秒 30 次取走新帧替换底图；
+/// - Linux（X11）：在后台逐帧重抓窗口（约每秒 10 次）或屏幕区域（约每秒 30 次），替换贴图底图；
+///   区域画面由 core 逐帧剔除本应用的窗口，需要合成管理器。
+/// 逐帧替换底图的平台在选择文字时暂停更新，保证文字层与画面一致。
+///
+/// 窗口尺寸变化时没有标注就换成新尺寸；窗口关闭或旋转等处理后停止，保留最后一帧。
 struct Mirror {
-    /// 镜像来源；可能持有 WGC 会话，贴图关闭时随之释放。
+    /// 抓帧来源；可能持有 WGC 会话，贴图关闭时随之释放。
     source: Arc<std::sync::Mutex<snap_core::capture::Mirror>>,
     running: bool,
     failures: u32,
-    /// 抓帧循环；替换或丢弃即取消。
+    /// 屏幕区域来源：逐帧抓取更快；贴图及其菜单、工具栏窗口都排除在屏幕采集之外。
+    region: bool,
+    /// Windows 的 DWM 缩略图；注册失败（如远程桌面关闭了合成）时为 None，退回逐帧重抓。
+    #[cfg(windows)]
+    thumbnail: Option<snap_core::capture::live::Thumbnail>,
+    /// 源窗口上次的外框尺寸：变化时抓一帧，贴图按新尺寸重排。
+    #[cfg(windows)]
+    source_size: Option<(u32, u32)>,
+    /// 刚为一次取像素操作换上了快照：该操作重新进入时不再抓取。
+    fresh: bool,
+    /// 正在为取像素操作抓快照：期间重复的操作直接忽略。
+    refreshing: bool,
+    /// 抓帧或状态查询循环；替换或丢弃即取消。
     _task: Option<Task<()>>,
+}
+
+impl Mirror {
+    /// 画面由 DWM 缩略图实时显示（Windows），底图不是逐帧更新的。
+    fn live(&self) -> bool {
+        #[cfg(windows)]
+        return self.thumbnail.is_some();
+        #[cfg(not(windows))]
+        false
+    }
 }
 
 /// 镜像换帧的结果：换下的旧画面（交给贴图窗口释放纹理）与窗口尺寸是否变化。
@@ -171,18 +209,56 @@ pub fn create(
     create_with(cx, image, annotations, placement, drag_text, Vec::new(), None)
 }
 
-/// 窗口贴图：`image` 为截图时的窗口画面，创建后立即开始实时镜像 `window`。
+/// 画中画：`image` 为截图时的画面，创建后立即开始实时显示 `source`（一个窗口或一块屏幕区域）。
 pub fn create_mirror(
     cx: &mut App,
     image: RgbaImage,
     annotations: Vec<Annotation>,
     placement: Placement,
-    window: snap_core::capture::NativeWindow,
+    source: LiveSource,
 ) -> Result<(), String> {
-    create_with(cx, image, annotations, placement, None, Vec::new(), Some(window))
+    create_with(cx, image, annotations, placement, None, Vec::new(), Some(source))
 }
 
-/// 同 [`create`]；`frames` 至少两帧时为动态贴图，创建后即开始循环播放；`mirror` 为窗口贴图的镜像来源。
+/// 建立画中画的来源。返回 Err 时贴图仍贴出截图时的静态画面，并提示原因。
+///
+/// - 窗口来源在 Windows 上用 DWM 缩略图显示；截图时已经画了标注的例外，缩略图会盖住标注，
+///   改为逐帧抓取并把标注合成上去。
+/// - 区域来源采集整块显示器再裁出区域，贴图自己必须排除在采集之外，否则会被采进画面、一层层套进去。
+///   Windows 逐个窗口设置排除；macOS 的采集过滤器、X11 的逐帧剔除都直接排除本应用的全部窗口，这里无需处理。
+fn live_mirror(window: &Window, source: LiveSource, annotated: bool) -> Result<Mirror, String> {
+    let region = matches!(source, LiveSource::Region { .. });
+    if region && cfg!(windows) {
+        crate::native::exclude_from_capture(window).map_err(|error| {
+            crate::logging::event("gpui.pin_live_exclude_failed").message(&error).warn();
+            "当前系统不支持区域画中画，已贴出静态画面".to_string()
+        })?;
+    }
+    #[cfg(windows)]
+    let thumbnail = match &source {
+        LiveSource::Window(native) if !annotated => snap_core::capture::live::Thumbnail::new(crate::native::hwnd(window), native)
+            .inspect_err(|error| crate::logging::event("gpui.pin_live_thumbnail_failed").message(error).warn())
+            .ok(),
+        _ => None,
+    };
+    #[cfg(not(windows))]
+    let _ = annotated;
+    Ok(Mirror {
+        #[cfg(windows)]
+        thumbnail,
+        #[cfg(windows)]
+        source_size: None,
+        region,
+        source: Arc::new(std::sync::Mutex::new(snap_core::capture::Mirror::new(source))),
+        running: true,
+        failures: 0,
+        fresh: false,
+        refreshing: false,
+        _task: None,
+    })
+}
+
+/// 同 [`create`]；`frames` 至少两帧时为动态贴图，创建后即开始循环播放；`mirror` 为画中画的来源。
 /// 动图帧与镜像的当前帧都计入贴图总容量。
 fn create_with(
     cx: &mut App,
@@ -191,7 +267,7 @@ fn create_with(
     placement: Placement,
     drag_text: Option<String>,
     frames: Vec<(Arc<RenderImage>, Duration)>,
-    mirror: Option<snap_core::capture::NativeWindow>,
+    mirror: Option<LiveSource>,
 ) -> Result<(), String> {
     snap_core::annotations::validate(&annotations, image.width(), image.height())?;
     let pins = alive(cx);
@@ -278,6 +354,12 @@ fn create_with(
             // 截图时画的标注随贴图带过来：创建时就画出图层，否则要等下一次编辑才显示。
             let mut layers = Layers::with_backdrop(image.clone());
             layers.update(&editor);
+            let annotated = !annotations.is_empty();
+            let (mirror, live_error) = match mirror.map(|source| live_mirror(window, source, annotated)) {
+                Some(Ok(mirror)) => (Some(mirror), None),
+                Some(Err(error)) => (None, Some(error)),
+                None => (None, None),
+            };
             let pin = cx.new(|cx| {
                 // 关闭（非退出）时存入“已关闭”历史，供“恢复关闭的贴图”使用。
                 cx.on_release(|pin: &mut Pin, cx| {
@@ -324,17 +406,16 @@ fn create_with(
                 own: None,
                 toolbar_window: None,
                 animation: (!frames.is_empty()).then(|| Animation { frames, index: 0, playing: true, _tick: None }),
-                mirror: mirror.map(|window| Mirror {
-                    source: Arc::new(std::sync::Mutex::new(snap_core::capture::Mirror::new(window))),
-                    running: true,
-                    failures: 0,
-                    _task: None,
-                }),
+                mirror,
                 _bounds: None,
             }});
             // 贴图移动或缩放时，工具栏窗口跟着重新定位。
             crate::native::frameless(window);
             pin.update(cx, |pin, cx| {
+                if let Some(error) = live_error {
+                    let message = snap_core::i18n::for_language(&pin.language, &error).to_owned();
+                    pin.flash_for(message, 4000, cx);
+                }
                 pin.schedule_frame(cx);
                 pin.schedule_mirror(cx);
                 pin.auto_text_select(cx);
@@ -854,7 +935,7 @@ enum Item {
     ClearAnnotations,
     /// 动态贴图才出现：播放 / 暂停。
     Animation,
-    /// 窗口贴图才出现：实时镜像 / 暂停。
+    /// 画中画才出现：实时更新 / 暂停。
     Mirror,
     Close,
     Separator,
@@ -1138,7 +1219,7 @@ pub struct Pin {
     toolbar_window: Option<AnyWindowHandle>,
     /// 动态贴图的逐帧画面；静态贴图或变换后为 None。
     animation: Option<Animation>,
-    /// 窗口贴图的镜像来源；普通贴图或镜像停止后为 None。
+    /// 画中画的来源；普通贴图或画中画停止后为 None。
     mirror: Option<Mirror>,
     _bounds: Option<Subscription>,
 }
@@ -1220,6 +1301,7 @@ impl Pin {
 
     /// 启动或停止抓帧循环。每轮在后台线程抓一帧，回到主线程换上新画面，再按 [`MIRROR_INTERVAL`] 补足间隔；
     /// 换下的旧画面交还贴图窗口释放纹理，长时间镜像不会累积显存。
+    /// Windows 的 DWM 画中画不逐帧抓取：循环只按 [`LIVE_POLL`] 查询源窗口，尺寸变了才抓一帧。
     fn schedule_mirror(&mut self, cx: &mut Context<Self>) {
         let Some(mirror) = self.mirror.as_mut() else {
             return;
@@ -1228,38 +1310,153 @@ impl Pin {
             mirror._task = None;
             return;
         }
+        #[cfg(windows)]
+        if mirror.live() {
+            mirror._task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    let Ok(Some(grab)) = this.update(cx, |pin, cx| pin.poll_live(cx)) else {
+                        break;
+                    };
+                    if grab && Self::grab_frame(this.clone(), cx).await.is_none() {
+                        break;
+                    }
+                    cx.background_executor().timer(LIVE_POLL).await;
+                }
+            }));
+            return;
+        }
         let source = mirror.source.clone();
         mirror._task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let started = std::time::Instant::now();
-                let target = source.clone();
-                let grabbed = cx
-                    .background_executor()
-                    .spawn(async move { target.lock().map_err(|_| "镜像来源不可用".to_string())?.frame() })
-                    .await;
-                let Ok(Some(tick)) = this.update(cx, |pin, cx| pin.mirror_frame(grabbed, cx)) else {
+                if Self::grab_frame(this.clone(), cx).await.is_none() {
                     break;
-                };
-                if let Some(own) = tick.own {
-                    let pin = this.clone();
-                    let _ = cx.update(|cx| {
-                        own.update(cx, |_, window, cx| {
-                            for old in tick.retired {
-                                cx.drop_image(old, Some(window));
-                            }
-                            // 窗口尺寸变了：贴图窗口按新画面重新计算大小。
-                            if tick.resized {
-                                if let Some(pin) = pin.upgrade() {
-                                    pin.read(cx).fit_window(window);
-                                }
-                            }
-                        })
-                    });
                 }
-                let wait = MIRROR_INTERVAL.saturating_sub(started.elapsed()).max(MIRROR_REST);
+                // 持续采集的来源（区域、macOS 窗口）取帧很便宜，按约 30 帧/秒取；逐帧截取窗口时放慢。
+                let streaming = source.lock().is_ok_and(|source| source.streaming());
+                let (interval, rest) = if streaming { (REGION_INTERVAL, REGION_REST) } else { (MIRROR_INTERVAL, MIRROR_REST) };
+                let wait = interval.saturating_sub(started.elapsed()).max(rest);
                 cx.background_executor().timer(wait).await;
             }
         }));
+    }
+
+    /// 在后台抓一帧换上（见 [`Pin::mirror_frame`]），释放旧纹理，窗口尺寸变了就按新画面重排贴图窗口。
+    /// 返回 None 表示贴图已关闭或镜像已停止；Some(true) 表示换上了新画面。
+    async fn grab_frame(this: WeakEntity<Pin>, cx: &mut AsyncApp) -> Option<bool> {
+        let source = this.update(cx, |pin, _| pin.mirror.as_ref().map(|m| m.source.clone())).ok()??;
+        let grabbed = cx
+            .background_executor()
+            .spawn(async move { source.lock().map_err(|_| "镜像来源不可用".to_string())?.frame() })
+            .await;
+        let tick = this.update(cx, |pin, cx| pin.mirror_frame(grabbed, cx)).ok()??;
+        let replaced = !tick.retired.is_empty();
+        if let Some(own) = tick.own {
+            let _ = cx.update(|cx| {
+                own.update(cx, |_, window, cx| {
+                    for old in tick.retired {
+                        cx.drop_image(old, Some(window));
+                    }
+                    // 窗口尺寸变了：贴图窗口按新画面重新计算大小。
+                    if tick.resized {
+                        if let Some(pin) = this.upgrade() {
+                            pin.read(cx).fit_window(window);
+                        }
+                    }
+                })
+            });
+        }
+        Some(replaced)
+    }
+
+    /// Windows 画中画的定时检查：源窗口关闭时停止（保留最后一张快照），外框尺寸变化时返回 true 要求抓一帧。
+    /// 返回 None 表示画中画已停止。
+    #[cfg(windows)]
+    fn poll_live(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        use snap_core::capture::live::SourceState;
+        let mirror = self.mirror.as_mut().filter(|m| m.running && m.live())?;
+        // 取像素的操作已经用过快照；没用上的（例如被忽略）也不该让下一次操作跳过抓取。
+        mirror.fresh = false;
+        let state = mirror.thumbnail.as_ref()?.state();
+        match state {
+            SourceState::Closed => {
+                log::info!("event=gpui.pin_live_source_closed");
+                self.stop_mirror("窗口已关闭，画中画已停止", cx);
+                None
+            }
+            SourceState::Minimized => Some(false),
+            SourceState::Shown(width, height) => {
+                let previous = mirror.source_size.replace((width, height));
+                Some(previous.is_some_and(|size| size != (width, height)))
+            }
+        }
+    }
+
+    /// Windows 画中画里，取像素的操作（复制、保存、识别、标注、选择文字、图片处理）先抓一帧换上，
+    /// 再重新执行 `then`：底图只是上次快照，直接用会拿到旧画面。返回 true 表示已转为异步，调用方应直接返回；
+    /// 没有显示实时画面（其他平台、已暂停或提示遮住了缩略图）时返回 false，按当前底图继续。
+    fn refresh_live(&mut self, cx: &mut Context<Self>, then: impl FnOnce(&mut Pin, &mut Window, &mut Context<Pin>) + 'static) -> bool {
+        if !self.showing_live() {
+            return false;
+        }
+        let Some(mirror) = self.mirror.as_mut() else {
+            return false;
+        };
+        if std::mem::take(&mut mirror.fresh) {
+            return false;
+        }
+        if mirror.refreshing {
+            return true;
+        }
+        mirror.refreshing = true;
+        cx.spawn(async move |this, cx| {
+            let replaced = Self::grab_frame(this.clone(), cx).await;
+            let _ = this.update(cx, |pin, cx| {
+                let Some(mirror) = pin.mirror.as_mut() else {
+                    return;
+                };
+                mirror.refreshing = false;
+                if replaced == Some(true) {
+                    mirror.fresh = true;
+                    pin.in_own_window(cx, then);
+                } else {
+                    // 抓不到画面（受保护内容、窗口无响应）：不拿旧快照冒充当前画面。
+                    let message = pin.text("无法读取该窗口的当前画面");
+                    pin.flash_for(message, 3000, cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// 区域画中画采集的是整块显示器：贴图的菜单、工具栏盖在区域上时也会被采进画面，同样排除。
+    fn excluded_from_capture(&self) -> bool {
+        self.mirror.as_ref().is_some_and(|m| m.region)
+    }
+
+    /// 图片区域上正显示着 DWM 实时画面（而不是界面框架画的底图）。提示文字要画在图片上，
+    /// 显示提示期间隐藏缩略图，露出底图与提示。
+    fn showing_live(&self) -> bool {
+        self.badge.is_none() && self.mirror.as_ref().is_some_and(|m| m.running && m.live())
+    }
+
+    /// 让 DWM 缩略图对齐当前的图片区域、不透明度与显示状态；每次绘制时调用，参数未变时不提交。
+    #[cfg(windows)]
+    fn sync_live(&mut self, window: &Window) {
+        let visible = self.showing_live();
+        let layout = PinLayout::load();
+        let scale = f64::from(window.scale_factor());
+        let inset = image_inset(&self.appearance.shadow, scale);
+        let (width, height) = layout.displayed(self.image.width(), self.image.height(), self.zoom);
+        let opacity = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let Some(thumbnail) = self.mirror.as_mut().and_then(|m| m.thumbnail.as_mut()) else {
+            return;
+        };
+        let view = snap_core::capture::live::View { dest: (inset, inset, width as i32, height as i32), opacity, visible };
+        if let Err(error) = thumbnail.show(view) {
+            crate::logging::event("gpui.pin_live_update_failed").message(&error).warn();
+        }
     }
 
     /// 换上镜像抓到的一帧。返回 None 表示镜像已停止。最小化或选择文字时保留当前画面；
@@ -1278,7 +1475,7 @@ impl Pin {
                     return Some(idle);
                 }
                 crate::logging::event("gpui.pin_mirror_stopped").message(&error).warn();
-                self.stop_mirror("窗口已关闭或无法读取，镜像已停止", cx);
+                self.stop_mirror("画面已无法读取，画中画已停止", cx);
                 return None;
             }
         };
@@ -1289,7 +1486,7 @@ impl Pin {
         if resized {
             let total = u64::from(image.width()) * u64::from(image.height());
             if !self.editor.shapes().is_empty() || total > core_pins::MAX_IMAGE_PIXELS {
-                self.stop_mirror("窗口尺寸已变化，镜像已停止；重新截图可再次贴出", cx);
+                self.stop_mirror("窗口尺寸已变化，画中画已停止；重新截图可再次贴出", cx);
                 return None;
             }
         }
@@ -1318,13 +1515,50 @@ impl Pin {
         self.flash_for(message, 4000, cx);
     }
 
+    /// 暂停或继续实时画面。Windows 暂停前先换上当前画面，停住的就是看到的那一帧；
+    /// 继续时退出标注与选择文字（它们画在缩略图下面会被盖住），已有标注时不能继续。
     fn toggle_mirror(&mut self, cx: &mut Context<Self>) {
+        let Some(mirror) = self.mirror.as_ref() else {
+            return;
+        };
+        let (running, live) = (mirror.running, mirror.live());
+        if running {
+            if self.refresh_live(cx, |pin, _, cx| pin.toggle_mirror(cx)) {
+                return;
+            }
+        } else if live {
+            if !self.editor.shapes().is_empty() {
+                let message = self.text("清空标注后才能恢复实时画面");
+                self.flash_for(message, 3000, cx);
+                return;
+            }
+            self.leave_text_select(cx);
+            self.annotating = false;
+            self.editor.select(None);
+        }
         if let Some(mirror) = self.mirror.as_mut() {
-            mirror.running = !mirror.running;
+            mirror.running = !running;
             mirror.failures = 0;
         }
         self.schedule_mirror(cx);
         cx.notify();
+    }
+
+    /// 标注、选择文字前调用：Windows 画中画先换上当前画面再暂停，返回 true 表示正在抓取，
+    /// 抓完后重新执行 `then`，调用方应直接返回。其他情况返回 false，照常继续。
+    fn freeze_live(&mut self, cx: &mut Context<Self>, then: impl FnOnce(&mut Pin, &mut Window, &mut Context<Pin>) + 'static) -> bool {
+        if !self.mirror.as_ref().is_some_and(|m| m.running && m.live()) {
+            return false;
+        }
+        if self.refresh_live(cx, then) {
+            return true;
+        }
+        if let Some(mirror) = self.mirror.as_mut() {
+            mirror.running = false;
+        }
+        self.schedule_mirror(cx);
+        cx.notify();
+        false
     }
 
     fn flash(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1355,7 +1589,10 @@ impl Pin {
             self.zoom = next;
             self.fit_window(window);
         }
-        self.flash(format!("{}%", (self.zoom * 100.0).round()), cx);
+        // 实时画面上不弹缩放比例：提示会让缩略图让位给旧快照，画面跳回上一帧。
+        if !self.showing_live() {
+            self.flash(format!("{}%", (self.zoom * 100.0).round()), cx);
+        }
     }
 
     fn close_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1419,7 +1656,13 @@ impl Pin {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        match cx.open_window(options, |window, cx| cx.new(|cx| PinMenu::new(pin, entries, window, cx))) {
+        let exclude = self.excluded_from_capture();
+        match cx.open_window(options, |window, cx| {
+            if exclude {
+                let _ = crate::native::exclude_from_capture(window);
+            }
+            cx.new(|cx| PinMenu::new(pin, entries, window, cx))
+        }) {
             Ok(handle) => {
                 let handle: AnyWindowHandle = handle.into();
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -1488,6 +1731,9 @@ impl Pin {
         if !cfg!(windows) {
             return;
         }
+        if self.refresh_live(cx, |pin, _, cx| pin.drag_out(cx)) {
+            return;
+        }
         let (image, shapes, text) = (self.image.clone(), self.editor.shapes().to_vec(), self.drag_text.clone());
         cx.spawn(async move |this, cx| {
             let payload = match text {
@@ -1520,6 +1766,9 @@ impl Pin {
         if self.busy || self.editor.pending || self.editor.interacting() {
             return;
         }
+        if self.refresh_live(cx, move |pin, _, cx| pin.recognize(mode, cx)) {
+            return;
+        }
         let (image, shapes) = (self.image.clone(), self.editor.shapes().to_vec());
         cx.spawn(async move |_, cx| {
             let composed = cx.background_executor().spawn(async move { composed(&image, &shapes) }).await;
@@ -1533,6 +1782,9 @@ impl Pin {
 
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if self.refresh_live(cx, |pin, window, cx| pin.copy(window, cx)) {
             return;
         }
         self.busy = true;
@@ -1564,6 +1816,9 @@ impl Pin {
             return;
         }
         if self.editor.pending || self.editor.text.is_some() {
+            return;
+        }
+        if self.refresh_live(cx, |pin, window, cx| pin.save(window, cx)) {
             return;
         }
         let (image, shapes) = (self.image.clone(), self.editor.shapes().to_vec());
@@ -1648,6 +1903,9 @@ impl Pin {
             return;
         }
         if self.editor.pending || self.editor.interacting() {
+            return;
+        }
+        if self.refresh_live(cx, move |pin, _, cx| pin.transform(action, cx)) {
             return;
         }
         // 标注随图变换；恢复原图时还原创建时的标注。几何变换前先校验，失败不改图。
@@ -1858,6 +2116,7 @@ impl Pin {
     fn open_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = self.toolbar_bounds(window, cx);
         let pin = cx.entity();
+        let exclude = self.excluded_from_capture();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id: window.display(cx).map(|d| d.id()),
@@ -1877,7 +2136,12 @@ impl Pin {
                 return;
             }
             let view = pin.clone();
-            match cx.open_window(options, |window, cx| cx.new(|cx| PinToolbar::new(view, window, cx))) {
+            match cx.open_window(options, |window, cx| {
+                if exclude {
+                    let _ = crate::native::exclude_from_capture(window);
+                }
+                cx.new(|cx| PinToolbar::new(view, window, cx))
+            }) {
                 Ok(handle) => pin.update(cx, |pin, _| pin.toolbar_window = Some(handle.into())),
                 Err(error) => {
                     crate::logging::event("gpui.pin_toolbar_failed").message(&error).warn();
@@ -1940,6 +2204,13 @@ impl Pin {
     fn action(this: &mut Self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if this.locked || this.busy {
             return;
+        }
+        // 标注画在图片上：Windows 画中画先换上当前画面并暂停，否则会被缩略图盖住。
+        if matches!(action, Action::Tool(_)) {
+            let retry = action.clone();
+            if this.freeze_live(cx, move |pin, window, cx| Self::action(pin, retry, window, cx)) {
+                return;
+            }
         }
         let e = &mut this.editor;
         let job = match action {
@@ -2248,7 +2519,7 @@ impl Pin {
                 (self.opacity - OPACITIES[index]).abs() < 0.001,
             ),
             Item::Animation => (self.text("播放动画"), self.animation.as_ref().is_some_and(|a| a.playing)),
-            Item::Mirror => (self.text("实时镜像"), self.mirror.as_ref().is_some_and(|m| m.running)),
+            Item::Mirror => (self.text("实时更新"), self.mirror.as_ref().is_some_and(|m| m.running)),
             Item::Close => (self.text("关闭贴图"), false),
             Item::Separator => (String::new(), false),
         }
@@ -2262,6 +2533,10 @@ impl Pin {
             return;
         }
         if self.editor.pending || self.editor.interacting() || self.click_through {
+            return;
+        }
+        // 文字层画在图片上：Windows 画中画先换上当前画面并暂停。
+        if self.freeze_live(cx, |pin, window, cx| pin.toggle_text_select(window, cx)) {
             return;
         }
         let cached = self.text_cache.as_ref().filter(|(serial, _)| *serial == self.image_serial).map(|(_, layer)| layer.clone());
@@ -2539,6 +2814,8 @@ impl Render for Pin {
             window.focus(&self.focus, cx);
             self.focused = true;
         }
+        #[cfg(windows)]
+        self.sync_live(window);
         let scale = window.scale_factor();
         let layout = PinLayout::load();
         let inset = image_inset(&self.appearance.shadow, f64::from(scale)) as f32 / scale;

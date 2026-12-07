@@ -428,6 +428,67 @@ impl Capture {
     }
 }
 
+/// 画中画的屏幕区域采集（X11）：复用录屏的根窗口取样，区域所在的显示器作为来源。
+/// 贴图常常就盖在区域上，必须从画面里去掉本应用的窗口，否则会一层层套进去；
+/// 这依赖合成管理器（见 `exclude`），没有合成管理器时拒绝创建。
+pub struct RegionGrabber {
+    capture: Capture,
+}
+
+// SAFETY: 唯一阻止 Send 的是共享内存段的裸指针。该段只属于这个采集器，不与其他对象共享，
+// 只在持有采集器的线程上读取；贴图把采集器放在 Mutex 里，在后台线程之间转交。
+unsafe impl Send for RegionGrabber {}
+
+impl RegionGrabber {
+    /// `x`、`y`、`width`、`height` 为全局物理像素，区域须在一块 RandR 显示器内。
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Result<Self, String> {
+        if width < 2 || height < 2 {
+            return Err("画中画区域太小。".into());
+        }
+        let x11 = connect()?;
+        if !x11.composited() {
+            return Err("区域画中画需要运行合成管理器（开启桌面特效）。".into());
+        }
+        let msb = pixel_order(&x11)?;
+        let (right, bottom) = (i64::from(x) + i64::from(width), i64::from(y) + i64::from(height));
+        let monitor = x11
+            .monitors()
+            .into_iter()
+            .find(|&(mx, my, mw, mh)| {
+                x >= mx && y >= my && right <= i64::from(mx) + i64::from(mw) && bottom <= i64::from(my) + i64::from(mh)
+            })
+            .ok_or("画中画区域不能跨显示器。")?;
+        let region = Rect { x: (x - monitor.0) as u32, y: (y - monitor.1) as u32, width, height };
+        let len = width as usize * height as usize * 4;
+        let segment = Segment::attach(&x11, len);
+        let exclusion = exclude::Exclusion::new(&x11, len);
+        Ok(Self {
+            capture: Capture {
+                x11,
+                segment,
+                msb,
+                cursor: false,
+                region,
+                source: NativeSource::Monitor { x: monitor.0, y: monitor.1 },
+                size: (monitor.2, monitor.3),
+                pool: FramePool::new(1),
+                interval: Duration::from_millis(33),
+                due: None,
+                exclusion,
+            },
+        })
+    }
+
+    /// 区域当前画面（不含光标、不含本应用窗口）。显示器断开或布局改变时返回错误。
+    pub fn frame(&mut self) -> Result<image::RgbaImage, String> {
+        let BgraImage { width, height, mut data } = self.capture.grab()?;
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(width, height, data).ok_or_else(|| "X11 返回的录屏数据不完整。".into())
+    }
+}
+
 impl CaptureBackend for Capture {
     fn desktop_origin(&self) -> Result<(i32, i32), String> {
         self.current().map(|(x, y, _, _)| (x, y))

@@ -84,15 +84,15 @@ pub fn pin(cx: &mut App) {
     pin_with(cx, None);
 }
 
-/// 窗口贴图：选区正好是一个已识别窗口时，贴出后持续镜像该窗口（见 `pins::create_mirror`）。
+/// 画中画：贴出后持续显示选中的窗口或屏幕区域的实时画面（来源见 `live_source`，显示见 `pins::create_mirror`）。
 pub(super) fn mirror_pin(cx: &mut App) {
-    let native = current(cx).and_then(|session| selected_native(session.read(cx)).map(|(_, native)| native));
-    if let Some(native) = native {
-        pin_with(cx, Some(native));
+    let source = current(cx).and_then(|session| live_source(session.read(cx)));
+    if let Some(source) = source {
+        pin_with(cx, Some(source));
     }
 }
 
-pub(super) fn pin_with(cx: &mut App, mirror: Option<snap_core::capture::NativeWindow>) {
+pub(super) fn pin_with(cx: &mut App, mirror: Option<snap_core::capture::LiveSource>) {
     let Some((session, image, rect, shapes, mask)) = begin_export(cx) else {
         return;
     };
@@ -146,7 +146,7 @@ pub(super) fn pin_with(cx: &mut App, mirror: Option<snap_core::capture::NativeWi
             let result = composed.and_then(|image| {
                 let placement = crate::pins::Placement::Source { origin, scale, display };
                 match mirror {
-                    Some(window) => crate::pins::create_mirror(cx, image, shapes, placement, window),
+                    Some(source) => crate::pins::create_mirror(cx, image, shapes, placement, source),
                     None => crate::pins::create(cx, image, shapes, placement, None),
                 }
             });
