@@ -143,7 +143,13 @@ impl GpuFrames {
                 .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
                 .map_err(|e| e.to_string())
         }
-        #[cfg(not(windows))]
+        // macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`），不需要预先导入。
+        #[cfg(target_os = "macos")]
+        {
+            let _ = pool;
+            Err("macOS 不需要导入编码纹理池。".into())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             match *pool {}
         }
