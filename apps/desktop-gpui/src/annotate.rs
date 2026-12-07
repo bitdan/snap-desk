@@ -241,7 +241,8 @@ pub mod icons {
     icon!(CLOSE, "x");
     icon!(COPY, "copy");
     icon!(SCAN_TEXT, "scan-text");
-    icon!(LANGUAGES, "languages");
+    icon!(TRANSLATE_TEXT, "translate-text");
+    icon!(SCAN_CHINESE, "scan-chinese");
     icon!(QR_CODE, "qr-code");
     icon!(VIDEO, "video");
     icon!(PAUSE, "pause");
