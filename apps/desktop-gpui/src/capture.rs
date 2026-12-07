@@ -150,7 +150,7 @@ pub struct Session {
     window_targets: Vec<crate::recording::WindowTarget>,
     /// 本次录屏选择录制整个窗口（不保存为偏好）。
     record_window: bool,
-    /// 已识别的顶层窗口及原生句柄（“原生窗口截图”只接受这些窗口）与截图是否含光标。
+    /// 已识别的顶层窗口及原生句柄（“画中画”只接受这些窗口）与截图是否含光标。
     natives: Vec<(Rect, snap_core::capture::NativeWindow)>,
     include_cursor: bool,
     /// 截图时的顶层窗口及其进程名、标题（文件名变量），最上层在前。
@@ -1114,95 +1114,32 @@ fn select_screen(cx: &mut App, _owner: isize) {
     }
 }
 
-/// 选区正好是已识别窗口时的原生句柄（选中的吸附目标是窗口时才显示“原生窗口截图”）。
+/// 选区正好是已识别窗口时的原生句柄（选中的吸附目标是窗口时才显示“画中画”）。
 fn selected_native(s: &Session) -> Option<(Rect, snap_core::capture::NativeWindow)> {
     let selection = s.selection?;
     s.natives.iter().find(|(rect, _)| snap_core::capture::same_bounds(*rect, selection)).cloned()
 }
 
-/// 原生窗口截图：隐藏浮层后用 PrintWindow 等重抓该窗口（取到被遮挡部分），贴回冻结画面；
-/// 窗口位置或尺寸变化时保留原图。成功与失败都恢复浮层。
-fn native_window(cx: &mut App, _owner: isize) {
-    let Some(session) = current(cx) else {
-        return;
-    };
-    let prepared = session.update(cx, |s, cx| {
-        if s.busy || s.selection_locked() {
-            return None;
-        }
-        let (rect, native) = selected_native(s)?;
-        s.busy = true;
-        s.editor.error = None;
-        cx.notify();
-        Some((rect, native, s.include_cursor, s.origin, s.windows.clone()))
-    });
-    let Some((old, native, include_cursor, origin, handles)) = prepared else {
-        return;
-    };
-    let visible = move |cx: &mut App, visible: bool| {
-        for handle in &handles {
-            let _ = handle.update(cx, |_, window, _| crate::native::set_visible_async(window, visible));
-        }
-    };
-    visible(cx, false);
-    let shown = visible.clone();
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        // 等浮层真正从屏幕上消失再抓取。
-        cx.background_executor().timer(Duration::from_millis(180)).await;
-        let grabbed = cx
-            .background_executor()
-            .spawn(async move { snap_core::capture::native_window(&native, include_cursor) })
-            .await;
-        cx.update(|cx| {
-            let result = session.update(cx, |s, cx| {
-                s.busy = false;
-                let (image, x, y) = grabbed?;
-                let size = (s.image.width(), s.image.height());
-                let rect = snap_core::capture::clipped(x, y, image.width(), image.height(), origin, size)
-                    .ok_or("窗口已移出截图范围。")?;
-                if !snap_core::capture::same_bounds(rect, old) {
-                    return Err("窗口位置或尺寸已变化，请重新截图。".to_string());
-                }
-                image::imageops::replace(
-                    Arc::make_mut(&mut s.image),
-                    &image,
-                    i64::from(x) - i64::from(origin.0),
-                    i64::from(y) - i64::from(origin.1),
-                );
-                cx.notify();
-                Ok((0..s.displays.len()).map(|i| (s.windows.get(i).copied(), s.region(i))).collect::<Vec<_>>())
-            });
-            match result {
-                Ok(regions) => {
-                    let image = session.read(cx).image.clone();
-                    for (handle, region) in regions {
-                        let Some(overlay) = handle.and_then(|h| h.downcast::<Overlay>()) else {
-                            continue;
-                        };
-                        let frame = display_frame(&image, region);
-                        let _ = overlay.update(cx, |view, window, cx| {
-                            let old = std::mem::replace(&mut view.frame, frame);
-                            cx.drop_image(old, Some(window));
-                            cx.notify();
-                        });
-                    }
-                    log::info!("event=gpui.capture_native_replaced");
-                }
-                Err(error) => {
-                    crate::logging::event("gpui.capture_native_failed").message(&error).warn();
-                    session.update(cx, |s, cx| {
-                        s.editor.error = Some(error);
-                        cx.notify();
-                    });
-                }
-            }
-            shown(cx, true);
-            if let Some(first) = session.read(cx).windows.first().copied() {
-                let _ = first.update(cx, |_, window, _| window.activate_window());
-            }
-        });
-    })
-    .detach();
+/// 画中画的来源：选区正好是已识别窗口时跟随窗口（被遮挡也能显示）；否则在支持的平台上，
+/// 矩形选区整个落在一块显示器内时显示这块屏幕区域。异形选区和跨屏选区没有画中画。
+fn live_source(s: &Session) -> Option<snap_core::capture::LiveSource> {
+    if let Some((_, native)) = selected_native(s) {
+        return Some(snap_core::capture::LiveSource::Window(native));
+    }
+    if !snap_core::capture::live_region_supported() || s.active_shape().is_some() {
+        return None;
+    }
+    let rect = s.selection?;
+    if rect.width < 2 || rect.height < 2 {
+        return None;
+    }
+    // 选区坐标相对截图原点，换算成全局物理像素再与各显示器比较。
+    let (x, y) = (s.origin.0 + rect.x as i32, s.origin.1 + rect.y as i32);
+    let (right, bottom) = (i64::from(x) + i64::from(rect.width), i64::from(y) + i64::from(rect.height));
+    let display = s.displays.iter().find(|d| {
+        x >= d.x && y >= d.y && right <= i64::from(d.x) + i64::from(d.width) && bottom <= i64::from(d.y) + i64::from(d.height)
+    })?;
+    Some(snap_core::capture::LiveSource::Region { x, y, width: rect.width, height: rect.height, scale: display.scale })
 }
 
 /// 清空标注并重新框选。
@@ -3096,9 +3033,8 @@ impl Render for Overlay {
                 export_button("capture-reselect", annotate::icons::RESELECT, s.text("清空标注并重新框选"), false, reselect),
                 export_button("capture-fullscreen", annotate::icons::MONITOR, s.text("选择整个屏幕 Ctrl/⌘+A"), false, select_screen),
             ];
-            if !replaying && !s.selection_locked() && selected_native(s).is_some() {
-                actions.push(export_button("capture-native", annotate::icons::APP_WINDOW, s.text("原生窗口截图"), false, native_window));
-                actions.push(export_button("capture-mirror", annotate::icons::CAST, s.text("窗口贴图：实时显示该窗口"), false, |cx, _| mirror_pin(cx)));
+            if !replaying && !s.selection_locked() && live_source(s).is_some() {
+                actions.push(export_button("capture-mirror", annotate::icons::PICTURE_IN_PICTURE, s.text("画中画"), false, |cx, _| mirror_pin(cx)));
             }
             if !replaying {
                 actions.push(export_button("capture-scroll", annotate::icons::SCROLL, s.text("滚动截图：框选正文后慢慢滚动"), false, scroll));

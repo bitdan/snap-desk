@@ -255,8 +255,7 @@ pub mod icons {
     icon!(MONITOR, "monitor");
     icon!(RESELECT, "rotate-ccw");
     icon!(GRIP, "grip-vertical");
-    icon!(APP_WINDOW, "app-window");
-    icon!(CAST, "cast");
+    icon!(PICTURE_IN_PICTURE, "picture-in-picture-2");
     icon!(CHECK, "check");
     icon!(INFO, "info");
     icon!(ARROW_END, "move-right");

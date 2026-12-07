@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 #[path = "desktop_windows.rs"]
 pub mod windows;
+/// 画中画的 DWM 缩略图（Windows）。
+#[cfg(windows)]
+#[path = "live_windows.rs"]
+pub mod live;
+/// 画中画的 ScreenCaptureKit 采集流（macOS）。
+#[cfg(target_os = "macos")]
+#[path = "live_macos.rs"]
+pub mod live;
 pub mod history;
 pub mod recent;
 pub mod regions;
@@ -656,66 +664,113 @@ fn snap_windows(desktop: &mut Desktop, scale: f64, size: (u32, u32)) {
     accessibility::collect(&desktop.windows, &mut desktop.targets, origin, size, scale);
 }
 
-/// 原生窗口抓取不接受任意窗口句柄，只允许当前会话已识别的窗口。
-pub fn native_window(
-    window: &NativeWindow,
-    include_cursor: bool,
-) -> Result<(RgbaImage, i32, i32), String> {
-    // PrintWindow 可能等待目标进程。超时后主会话恢复，后台线程持有自己的 GDI 资源直到返回；
-    // 全局限一个原生任务，避免对无响应窗口反复点击创建无界线程。
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static RUNNING: AtomicBool = AtomicBool::new(false);
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("上次原生窗口截图仍在等待目标响应，请使用区域截图。".into());
-    }
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            RUNNING.store(false, Ordering::SeqCst);
-        }
-    }
-    let window = window.clone();
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    if let Err(error) = std::thread::Builder::new()
-        .name("native-window-capture".into())
-        .spawn(move || {
-            let _reset = Reset;
-            let _ = sender.send(native_window_inner(&window, include_cursor));
-        })
-    {
-        RUNNING.store(false, Ordering::SeqCst);
-        return Err(error.to_string());
-    }
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .map_err(|_| "原生窗口截图超时或中断，请使用区域截图。".to_string())?
-}
-
-/// 窗口贴图的镜像来源：先用 PrintWindow；画面全黑（硬件加速的全屏视频、游戏、UWP 等）时改用
+/// 画中画的抓帧来源：先用 PrintWindow；画面全黑（硬件加速的全屏视频、游戏、UWP 等）时改用
 /// Windows Graphics Capture，并保留该会话逐帧取画面。贴图关闭时随之释放。
+/// Windows 上实时画面由 DWM 缩略图（[`live`]）显示，这里只在复制、保存等需要像素时抓一帧；
+/// 其他平台由贴图逐帧调用。只接受截图会话已识别的窗口，不接受任意窗口句柄。
+/// 屏幕区域来源用 WGC（Windows）或 ScreenCaptureKit（macOS）采集区域所在的显示器并裁出区域，
+/// 由贴图逐帧调用。macOS 的窗口来源同样用 ScreenCaptureKit 持续采集，建立失败时退回逐帧截取窗口。
 pub struct Mirror {
-    window: NativeWindow,
+    source: LiveSource,
     #[cfg(windows)]
     grabber: Option<crate::recording::capture::WindowGrabber>,
+    #[cfg(target_os = "linux")]
+    grabber: Option<crate::recording::capture::RegionGrabber>,
+    #[cfg(target_os = "macos")]
+    stream: Option<live::Stream>,
+    /// 窗口来源建立采集流失败（例如系统拒绝）：之后逐帧截取窗口，不再反复尝试。
+    #[cfg(target_os = "macos")]
+    polling: bool,
+    /// 窗口来源曾成功建立过采集流。
+    #[cfg(target_os = "macos")]
+    streamed: bool,
+}
+
+/// 画中画显示什么。
+#[derive(Clone)]
+pub enum LiveSource {
+    /// 截图会话识别出的窗口：跟随窗口内容，被遮挡也能显示。
+    Window(NativeWindow),
+    /// 屏幕上的固定区域（全局物理像素）：显示该区域当前的桌面画面，被遮挡时显示遮挡它的窗口。
+    /// 只支持 Windows 与 macOS，且区域须在一块显示器内；`scale` 为该显示器的像素/点之比
+    /// （macOS 据此换算回点坐标，Windows 不使用）。
+    Region { x: i32, y: i32, width: u32, height: u32, scale: f64 },
+}
+
+/// 当前平台是否支持屏幕区域的画中画：贴图自身必须能排除在采集之外
+/// （Windows 10 2004 起的 WDA_EXCLUDEFROMCAPTURE，macOS 的 ScreenCaptureKit 过滤器，
+/// X11 在运行合成管理器时逐帧剔除本应用窗口；Wayland 不支持）。
+pub fn live_region_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    return x11_composited();
+    #[cfg(not(target_os = "linux"))]
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// X11 会话是否运行着合成管理器。截图工具栏每次绘制都会询问，结果缓存几秒；
+/// 合成管理器可以随时启停，过期后重新查询。
+#[cfg(target_os = "linux")]
+fn x11_composited() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.lock() else {
+        return false;
+    };
+    if let Some((at, composited)) = *cache {
+        if at.elapsed() < Duration::from_secs(5) {
+            return composited;
+        }
+    }
+    let composited = !crate::x11::wayland() && crate::x11::X11::connect().is_ok_and(|x11| x11.composited());
+    *cache = Some((Instant::now(), composited));
+    composited
 }
 
 impl Mirror {
-    pub fn new(window: NativeWindow) -> Self {
+    pub fn new(source: LiveSource) -> Self {
         Self {
-            window,
-            #[cfg(windows)]
+            source,
+            #[cfg(any(windows, target_os = "linux"))]
             grabber: None,
+            #[cfg(target_os = "macos")]
+            stream: None,
+            #[cfg(target_os = "macos")]
+            polling: false,
+            #[cfg(target_os = "macos")]
+            streamed: false,
         }
     }
 
-    /// 取一帧，语义同 [`mirror_window`]。
+    /// 画面来自持续采集的流，可以高频取帧；逐帧截取窗口时为 false，调用方应放慢节奏。
+    pub fn streaming(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(self.source, LiveSource::Region { .. }) || !self.polling;
+        #[cfg(not(target_os = "macos"))]
+        matches!(self.source, LiveSource::Region { .. })
+    }
+
+    /// 取一帧。窗口来源语义同 [`mirror_window`]；区域来源返回区域当前画面。
+    /// 持续采集的来源在画面没有变化时返回 `Ok(None)`，调用方保留上一帧。
     pub fn frame(&mut self) -> Result<Option<RgbaImage>, String> {
+        let window = match &self.source {
+            LiveSource::Window(window) => window,
+            LiveSource::Region { x, y, width, height, scale } => {
+                let (x, y, width, height, scale) = (*x, *y, *width, *height, *scale);
+                return self.region_frame(x, y, width, height, scale);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        if !self.polling {
+            let window = window.clone();
+            return self.window_stream_frame(&window);
+        }
         #[cfg(windows)]
         if self.grabber.is_some() {
-            if self.window.is_minimized().map_err(|e| e.to_string())? {
+            if window.is_minimized().map_err(|e| e.to_string())? {
                 return Ok(None);
             }
-            let size = (self.window.width().map_err(|e| e.to_string())?, self.window.height().map_err(|e| e.to_string())?);
+            let size = (window.width().map_err(|e| e.to_string())?, window.height().map_err(|e| e.to_string())?);
             let grabber = self.grabber.as_mut().expect("grabber");
             return match grabber.frame(std::time::Duration::from_millis(500)) {
                 Ok(image) => Ok(Some(fit_window(image, size))),
@@ -726,10 +781,10 @@ impl Mirror {
                 }
             };
         }
-        let image = mirror_window(&self.window)?;
+        let image = mirror_window(window)?;
         #[cfg(windows)]
         if image.as_ref().is_some_and(looks_blank) {
-            let (id, pid) = (self.window.id()?, self.window.pid()?);
+            let (id, pid) = (window.id()?, window.pid()?);
             match crate::recording::capture::WindowGrabber::new(id, pid) {
                 Ok(grabber) => {
                     self.grabber = Some(grabber);
@@ -743,6 +798,101 @@ impl Mirror {
             }
         }
         Ok(image)
+    }
+
+    /// 区域来源的一帧：首次调用时建立显示器采集会话，之后复用；会话失效时下一帧重建。
+    #[cfg(windows)]
+    fn region_frame(&mut self, x: i32, y: i32, width: u32, height: u32, _scale: f64) -> Result<Option<RgbaImage>, String> {
+        if self.grabber.is_none() {
+            self.grabber = Some(crate::recording::capture::WindowGrabber::region(x, y, width, height)?);
+        }
+        let grabber = self.grabber.as_mut().expect("grabber");
+        match grabber.frame(std::time::Duration::from_millis(500)) {
+            Ok(image) => Ok(Some(image)),
+            Err(error) => {
+                self.grabber = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// 区域来源（macOS）：首次调用时建立采集流，之后复用；流失效时下一帧重建。
+    #[cfg(target_os = "macos")]
+    fn region_frame(&mut self, x: i32, y: i32, width: u32, height: u32, scale: f64) -> Result<Option<RgbaImage>, String> {
+        if self.stream.is_none() {
+            self.stream = Some(live::Stream::region(x, y, width, height, scale)?);
+        }
+        self.stream_frame()
+    }
+
+    /// 区域来源（X11）：首次调用时连接 X 服务器并准备取样，之后复用；失败时下一帧重建。
+    #[cfg(target_os = "linux")]
+    fn region_frame(&mut self, x: i32, y: i32, width: u32, height: u32, _scale: f64) -> Result<Option<RgbaImage>, String> {
+        if self.grabber.is_none() {
+            self.grabber = Some(crate::recording::capture::RegionGrabber::new(x, y, width, height)?);
+        }
+        let grabber = self.grabber.as_mut().expect("grabber");
+        match grabber.frame() {
+            Ok(image) => Ok(Some(image)),
+            Err(error) => {
+                self.grabber = None;
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    fn region_frame(&mut self, _x: i32, _y: i32, _width: u32, _height: u32, _scale: f64) -> Result<Option<RgbaImage>, String> {
+        Err("当前平台暂不支持区域画中画。".into())
+    }
+
+    /// 窗口来源（macOS）：ScreenCaptureKit 持续采集窗口本身。窗口最小化时保留上一帧；
+    /// 窗口改变大小时按新尺寸重建流，贴图随新画面重排。首次建立失败就改为逐帧截取窗口。
+    #[cfg(target_os = "macos")]
+    fn window_stream_frame(&mut self, window: &NativeWindow) -> Result<Option<RgbaImage>, String> {
+        if window.is_minimized().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let points = (window.width().map_err(|e| e.to_string())?, window.height().map_err(|e| e.to_string())?);
+        if self.stream.as_ref().is_some_and(|stream| stream.points() != Some(points)) {
+            self.stream = None;
+        }
+        if self.stream.is_none() {
+            let scale = window
+                .current_monitor()
+                .ok()
+                .and_then(|monitor| monitor.scale_factor().ok())
+                .map(f64::from)
+                .filter(|scale| *scale > 0.0)
+                .unwrap_or(1.0);
+            match live::Stream::window(window.id().map_err(|e| e.to_string())?, points, scale) {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.streamed = true;
+                }
+                // 用过采集流之后的重建失败（窗口刚关闭等）照常报错，由贴图累计失败次数。
+                Err(error) if self.streamed => return Err(error),
+                Err(error) => {
+                    log::warn!("event=capture.mirror_stream_failed error={error}");
+                    self.polling = true;
+                    return mirror_window(window);
+                }
+            }
+        }
+        self.stream_frame()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stream_frame(&mut self) -> Result<Option<RgbaImage>, String> {
+        let stream = self.stream.as_mut().expect("stream");
+        match stream.frame(std::time::Duration::from_millis(1000)) {
+            Ok(image) => Ok(image),
+            // 流失效：下一帧重建。
+            Err(error) => {
+                self.stream = None;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -792,9 +942,9 @@ fn grab_window(window: &NativeWindow, size: (u32, u32)) -> Result<RgbaImage, Str
     Ok(fit_window(grabber.frame(std::time::Duration::from_millis(1500))?, size))
 }
 
-/// 窗口贴图（实时镜像）的一帧：重抓窗口内容（被遮挡的部分也能取到），不含光标。
-/// 与 [`native_window`] 不同，它由贴图自己的后台任务逐帧调用，不占用截图的全局原生任务名额；
-/// 目标无响应时只卡住这一张贴图的下一帧。窗口最小化时返回 `Ok(None)`，调用方保留上一帧。
+/// 画中画的一帧：重抓窗口内容（被遮挡的部分也能取到），不含光标。
+/// 由贴图自己的后台任务调用，目标无响应时只卡住这一张贴图的下一帧。
+/// 窗口最小化时返回 `Ok(None)`，调用方保留上一帧。
 pub fn mirror_window(window: &NativeWindow) -> Result<Option<RgbaImage>, String> {
     if window.is_minimized().map_err(|e| e.to_string())? {
         return Ok(None);

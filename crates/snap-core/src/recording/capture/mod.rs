@@ -39,7 +39,7 @@ pub use macos::{now, source_dimensions, supported};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{now, source_dimensions, supported};
+pub use linux::{now, source_dimensions, supported, RegionGrabber};
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn source_dimensions(_source: NativeSource) -> Result<(u32, u32), String> {
