@@ -6,7 +6,7 @@
 
 <p align="center">
   A free, open-source, cross-platform screenshot and screen recording app for Windows, macOS (Apple silicon), and Linux.<br />
-  Screenshots, scrolling capture, annotation, pinning, recording, OCR, translation, and clipboard history in one app.
+  Screenshots, scrolling capture, annotation, pinning and Picture in Picture, recording with an editor, OCR, translation, and clipboard history in one app.
 </p>
 
 <p align="center">
@@ -65,21 +65,22 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 ![Scrolling capture with the live stitching preview on the right](docs/assets/screenshots/scroll-capture.png)
 
 - ✅ Vertical or horizontal scrolling: the first scroll inside the selection sets the direction; scroll horizontally with a touchpad or tilt wheel, or hold Shift while scrolling
-- ✅ Automatic stitching, with back-and-forth scrolling along the same axis; press Ctrl+C or the screenshot shortcut again to finish, Esc to cancel
+- ✅ Keeps up with continuous scrolling; automatic stitching, with back-and-forth scrolling along the same axis; press Ctrl+C or the screenshot shortcut again to finish, Esc to cancel
 - ✅ Live preview and failure recovery
 - ✅ PNG export with a white or transparent background
-- ✅ Afterwards, crop both ends, then copy, save, pin, or recognize text
+- ✅ Afterwards, blank ends are cropped automatically and can be adjusted; then copy, save, pin, or recognize text
 
 ### Screen Recording
 
 ![Recording: toolbar for range, audio, pointer, and input effects after selecting a region](docs/assets/screenshots/recording.png)
 
-- ✅ Region or full-display recording, MP4 / GIF
+- ✅ Region, window, or full-display recording, MP4 / GIF
 - ✅ System audio, microphone, mouse pointer
 - ✅ Countdown, pause/resume
 - ✅ Live annotation that fades out or is cleared by hand
+- ✅ Edit after recording: auto zoom on clicks (zoom in or spotlight), draggable zoom spans, a redrawn cursor, background / padding / rounded corners / shadow, aspect ratio, motion blur, and trimming; the original recording is kept for re-exporting
 - ✅ Input effects: key hints, click rings, pointer trails, drag paths, scroll hints
-- ✅ Adjustable frame rate, quality, bitrate, and encoder
+- ✅ Adjustable frame rate, quality, bitrate, and encoder; 120 FPS on high refresh displays
 
 ### Image Pinning
 
@@ -88,6 +89,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 | ![A pinned image floating above a page](docs/assets/screenshots/pin.png) | ![Pin toolbar below the image: annotation, zoom, image adjustments, and recognition](docs/assets/screenshots/pin-toolbar.png) |
 
 - ✅ Pin captures, image files, or clipboard text / rich text / colors
+- ✅ Picture in Picture: a live view of a window or a screen region that follows videos and terminal output
 - ✅ Always on top, zoom, opacity, lock, click-through
 - ✅ Groups and shared appearance (shadow, corner radius, border)
 - ✅ Rotate, flip, grayscale, invert, auto adjust
@@ -136,6 +138,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 - ✅ Online: DeepL, Groq, DeepSeek, OpenAI, custom text services
 - ✅ Local: Ollama and other compatible services
 - ✅ Selected-text, screenshot, and pinned-image translation, plus a standalone window
+- ✅ Screenshot translation happens in place: translations are drawn over the original text in its colors and stay editable as annotations
 - ✅ Automatic Chinese ↔ English, plus Japanese, Korean, French, German
 - ✅ Translate back, swap languages, keep on top
 

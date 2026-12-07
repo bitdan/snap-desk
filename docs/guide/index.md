@@ -52,9 +52,9 @@ lead: Snap Desk 常驻在托盘，用快捷键唤出各项功能。这一页带�
 
 <ul class="cards">
   <li><a href="clipboard/">剪贴板历史</a><span>翻出之前复制过的内容；多选后一次复制、一次粘贴。</span></li>
-  <li><a href="pin/">桌面贴图</a><span>把截图、图片或文字钉在桌面上，置顶、缩放、继续标注。</span></li>
+  <li><a href="pin/">桌面贴图</a><span>把截图、图片或文字钉在桌面上，置顶、缩放、继续标注；画中画实时显示窗口或屏幕区域。</span></li>
   <li><a href="scroll/">滚动截图</a><span>截下整段聊天记录或长网页，自动拼成一张长图。</span></li>
-  <li><a href="recording/">录屏</a><span>录成 MP4 或 GIF，可录声音、显示按键，边录边标注。</span></li>
+  <li><a href="recording/">录屏</a><span>录成 MP4 或 GIF，录完加上点击缩放、按键提示和背景，边录还能边标注。</span></li>
   <li><a href="ocr/">文字识别</a><span>框选一块区域，直接得到可以复制的文字。</span></li>
   <li><a href="shelf/">顶部暂存架</a><span>把常用的文字、图片、链接放在屏幕顶部，随取随用。</span></li>
 </ul>
