@@ -479,7 +479,9 @@ pub fn window_snapshot(origin: (i32, i32), size: (u32, u32)) -> Result<WindowSna
     let mut targets = Vec::new();
     let mut found = Vec::new();
     for window in windows::application_windows()?.into_iter().take(256) {
-        let visible = window.is_visible() && !window.is_minimized().unwrap_or(true);
+        let visible = window.is_visible()
+            && !window.is_minimized().unwrap_or(true)
+            && !window.id().is_ok_and(windows::is_cloaked);
         let on_screen = if visible {
             window
                 .x()
@@ -728,24 +730,39 @@ impl Mirror {
         #[cfg(windows)]
         if image.as_ref().is_some_and(looks_blank) {
             let (id, pid) = (self.window.id()?, self.window.pid()?);
-            if let Ok(grabber) = crate::recording::capture::WindowGrabber::new(id, pid) {
-                self.grabber = Some(grabber);
-                return self.frame();
+            match crate::recording::capture::WindowGrabber::new(id, pid) {
+                Ok(grabber) => {
+                    self.grabber = Some(grabber);
+                    return self.frame();
+                }
+                // 两种方式都读不到画面：报错让贴图保留上一帧，不换成黑图。
+                Err(error) => {
+                    log::warn!("event=capture.mirror_wgc_failed error={error}");
+                    return Err(UNREADABLE.into());
+                }
             }
         }
         Ok(image)
     }
 }
 
-/// PrintWindow 的结果几乎全黑：硬件加速画面常见，换 WGC 重取（真是黑色窗口时结果相同）。
+/// PrintWindow 只给黑图、WGC 也取不到时的提示：保留原截图，不换成黑图。
+#[cfg(windows)]
+const UNREADABLE: &str = "无法读取该窗口的画面（硬件加速或受保护内容），已保留原截图。";
+
+/// PrintWindow 的结果内容区几乎全黑：硬件加速画面常见，换 WGC 重取（真是黑色窗口时结果相同）。
+/// 只看四边各内缩 1/8 的内部：PrintWindow 常常画出标题栏、边框或状态栏，内容区却是黑的，
+/// 按整图统计会被这些边缘拉过阈值而漏判。
 #[cfg(windows)]
 fn looks_blank(image: &RgbaImage) -> bool {
     let (w, h) = image.dimensions();
-    let step_x = (w / 64).max(1);
-    let step_y = (h / 64).max(1);
+    let (x0, x1) = (w / 8, w - w / 8);
+    let (y0, y1) = (h / 8, h - h / 8);
+    let step_x = ((x1 - x0) / 64).max(1);
+    let step_y = ((y1 - y0) / 64).max(1);
     let (mut total, mut lit) = (0u32, 0u32);
-    for y in (0..h).step_by(step_y as usize) {
-        for x in (0..w).step_by(step_x as usize) {
+    for y in (y0..y1).step_by(step_y as usize) {
+        for x in (x0..x1).step_by(step_x as usize) {
             let p = image.get_pixel(x, y);
             total += 1;
             if p[0] > 8 || p[1] > 8 || p[2] > 8 {
@@ -820,7 +837,9 @@ fn native_window_inner(
             Ok(image) => image,
             Err(error) => {
                 log::warn!("event=capture.native_wgc_failed error={error}");
-                printed?
+                // PrintWindow 本身失败时报它的错；只给出黑图时也报错，调用方保留原截图，不贴回黑图。
+                printed?;
+                return Err(UNREADABLE.into());
             }
         },
     };
@@ -888,7 +907,13 @@ mod tests {
                 image.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
             }
         }
-        assert!(!looks_blank(&image), "有标题栏等内容时沿用 PrintWindow");
+        assert!(looks_blank(&image), "只有标题栏、内容区全黑时也改用 WGC");
+        for x in 100..300 {
+            for y in 120..180 {
+                image.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        assert!(!looks_blank(&image), "内容区有画面时沿用 PrintWindow");
         assert_eq!(fit_window(image.clone(), (400, 300)).dimensions(), (400, 300));
         let cropped = fit_window(image.clone(), (390, 290));
         assert_eq!((cropped.dimensions(), cropped.get_pixel(0, 0)[0]), ((390, 290), 240), "多出的右下部分裁掉");
