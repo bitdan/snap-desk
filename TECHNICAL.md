@@ -40,7 +40,7 @@ Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步
 | ✅ | Ollama 等本机兼容服务 | 本机 API | 通过 `/v1/chat/completions` 接入；不代表已适配各平台的原生专用协议 |
 | ✅ | 自定义兼容文本模型 | 在线 API / 本机 API | 配置完整接口地址、模型 ID 与所需凭据 |
 
-翻译只走服务管理中添加的服务（离线的 CTranslate2 引擎已移除，最后一版见标签 `archive/offline-translation`）；在线文本翻译只发送待翻译文字，不直接接收截图文件。截图与贴图先由所选 OCR 提取文字，再在识别工作区内就地翻译；从翻译窗口发起的截图仍把原文交回翻译窗口。
+翻译只走服务管理中添加的服务（离线的 CTranslate2 引擎已移除，最后一版见标签 `archive/offline-translation`）；在线文本翻译只发送待翻译文字，不直接接收截图文件。截图翻译在截图浮层内完成：所选 OCR 识别选区，按段落翻译后把译文作为一组可编辑标注画回原位（底色遮盖原文，放不下的行舍去）；贴图翻译在识别工作区内就地翻译；从翻译窗口发起的截图仍把原文交回翻译窗口。
 
 ## 服务配置与凭据
 
@@ -125,14 +125,15 @@ apps/desktop-gpui/     # 桌面应用（主程序 snap-desk-gpui，打包时复�
   src/shell.rs         # 启动组装、托盘、全局快捷键与单实例转发
   src/capture*.rs · selection.rs · magnifier.rs · scroll.rs · recording.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出）、滚动截图与录屏
   src/annotate*.rs · live_annotate.rs  # 标注（annotate_layers 预览图层、annotate_toolbar 工具栏）
-  src/pins.rs · native.rs              # 桌面贴图与平台窗口能力
+  src/pins.rs · native.rs              # 桌面贴图（含画中画的实时刷新）与平台窗口能力
+  src/polish_window.rs · polish_export.rs  # 录屏编辑窗口（录后编辑）与导出进度
   src/clipboard*.rs · shelf.rs         # 剪贴板历史与顶部暂存架
   src/recognition*.rs · translation_window.rs  # OCR、二维码 / 条形码与翻译
   src/settings_*.rs    # 设置窗口（settings_window.rs 外壳与共用控件，其余为各分类页）
   src/updater.rs       # 在线更新（portable.ps1 为独立 EXE 的替换脚本）
   assets/              # 界面图标与服务商品牌图
 crates/snap-core/      # 与界面无关的业务核心
-  src/capture/         # 桌面采集与窗口/控件候选（Windows、macOS、Linux X11/Wayland）、选区合成
+  src/capture/         # 桌面采集与窗口/控件候选（Windows、macOS、Linux X11/Wayland）、选区合成；画中画来源（live_windows.rs 的 DWM 缩略图、live_macos.rs 的 ScreenCaptureKit 流，区域取帧复用 recording/capture）
   src/settings/        # 设置模型、校验、落盘与快捷键事务
   src/recognition/     # 服务目录、OCR、贴图文字层（选择文字）、翻译与凭据
   src/clipboard/       # 历史模型、分类、SQLite 仓库与 Windows 图片剪贴板
