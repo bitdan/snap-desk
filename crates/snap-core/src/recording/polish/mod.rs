@@ -1115,7 +1115,9 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(export(&video, &Params::default(), EncodingPreference::Auto, &cancel, |_| {}).is_err());
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names.len(), 2, "只剩原片与轨道：{names:?}");
+        // 轨道在应用数据目录，保存目录里只剩原片。
+        assert_eq!(names, ["录屏.mp4"], "只剩原片：{names:?}");
+        sidecar::remove(&video);
     }
 
     /// 性能：1080p60 导出速度（`cargo test --release -- --ignored polish_speed --nocapture`）。
