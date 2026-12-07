@@ -558,6 +558,7 @@ impl<'a> Renderer<'a> {
 }
 
 /// 一帧要画的内容，坐标与尺寸均为输出像素。
+#[derive(Clone)]
 pub(crate) struct Plan {
     /// 快门期间的视野（1–8 个，多于一个即运动模糊）。
     pub views: Vec<camera::View>,
@@ -586,6 +587,7 @@ pub(crate) struct PlanCursor {
 }
 
 /// 这一帧可见的按键提示：（按下时刻，键名），时间单位 100 ns。
+#[derive(Clone)]
 pub(crate) struct KeyHints {
     pub keys: Vec<(i64, String)>,
     pub pts: i64,
@@ -812,6 +814,74 @@ enum Job {
     /// GPU 合成后直接回读的 NV12（只发给接收 NV12 的编码器）。
     Nv12 { pts: i64, data: Vec<u8> },
     Audio(AudioPacket),
+}
+
+/// 等着按顺序发给编码线程的工作。GPU 帧保留计划与原画面：取回失败时用 CPU 照同一计划重画。
+enum Queued {
+    Ready(Job),
+    Gpu { pts: i64, plan: Plan, image: BgraImage },
+}
+
+/// 合成线程的出队顺序：GPU 帧在途时，后面的音频与 CPU 帧排在它之后，编码器收到的顺序与解码顺序一致。
+struct Outbox {
+    queue: std::collections::VecDeque<Queued>,
+    gpu: Option<gpu::GpuFrames>,
+    output: snap_gpu::Output,
+    canvas: (u32, u32),
+}
+
+impl Outbox {
+    /// 发出队首的工作，直到队首是 GPU 帧且在途帧不超过 `keep` 个（`keep` 为 0 时全部取回）。
+    /// GPU 取回失败时这一帧和后面在途的帧都按计划用 CPU 重画，并停用 GPU。编码线程已退出时返回 false。
+    fn flush(
+        &mut self,
+        keep: usize,
+        composer: &compose::Composer,
+        shapes: &[CursorShape],
+        recycle: &std::sync::mpsc::Receiver<Vec<u8>>,
+        report: &mut ExportReport,
+        jobs: &std::sync::mpsc::SyncSender<Job>,
+    ) -> bool {
+        loop {
+            match self.queue.front() {
+                None => return true,
+                Some(Queued::Gpu { .. }) if self.gpu.as_ref().is_some_and(|gpu| gpu.in_flight() <= keep) => return true,
+                Some(_) => {}
+            }
+            let job = match self.queue.pop_front() {
+                Some(Queued::Ready(job)) => job,
+                Some(Queued::Gpu { pts, plan, image }) => {
+                    let started = Instant::now();
+                    let mut data = recycle.try_recv().unwrap_or_default();
+                    let fetched = match self.gpu.as_mut().map(|gpu| gpu.finish(&mut data)) {
+                        Some(Ok(stats)) => {
+                            report.gpu_frames += 1;
+                            report.gpu_wait_millis += stats.gpu_millis;
+                            true
+                        }
+                        Some(Err(error)) => {
+                            log::warn!("event=polish.gpu_failed module=recording frame={} reason={error:?}", report.gpu_frames);
+                            report.fallback = Some(error);
+                            self.gpu = None;
+                            false
+                        }
+                        None => false,
+                    };
+                    let job = match fetched {
+                        true if self.output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
+                        true => Job::Video { pts, image: BgraImage { width: self.canvas.0, height: self.canvas.1, data } },
+                        false => Job::Video { pts, image: draw(composer, shapes, &plan, &image) },
+                    };
+                    report.compose_millis += started.elapsed().as_secs_f64() * 1000.0;
+                    job
+                }
+                None => return true,
+            };
+            if jobs.send(job).is_err() {
+                return false;
+            }
+        }
+    }
 }
 
 /// 导出使用的合成方式：自动（GPU 可用时用 GPU，否则 CPU）或强制 CPU（基准对比）。
@@ -1055,6 +1125,9 @@ pub(crate) fn export_with(
                 snap_gpu::Output::Bgra
             };
             let canvas_size = renderer.composer().layout.canvas;
+            let mut outbox = Outbox { queue: std::collections::VecDeque::new(), gpu: gpu_frames, output, canvas: canvas_size };
+            // 提交后保留的在途帧数：留一个空位给下一帧，GPU 画这几帧时合成线程去准备下一帧。
+            let keep = snap_gpu::FRAMES_IN_FLIGHT - 1;
             let mut audio_frames = 0i64;
             // GIF 按目标帧率分时段取帧；跳过的帧只推进镜头与光标状态。
             let mut last_slot: Option<i64> = None;
@@ -1062,7 +1135,7 @@ pub(crate) fn export_with(
                 if cancel.load(Ordering::Acquire) {
                     return Err("已取消美化导出。".into());
                 }
-                let job = match packet? {
+                let queued = match packet? {
                     Packet::Audio { samples } => {
                         if gif || samples.is_empty() || samples.len() % CHANNELS != 0 {
                             continue;
@@ -1080,7 +1153,7 @@ pub(crate) fn export_with(
                         let pts = sample_time(audio_frames);
                         let duration = sample_time(audio_frames + count) - pts;
                         audio_frames += count;
-                        Job::Audio(AudioPacket { pts, duration, samples })
+                        Queued::Ready(Job::Audio(AudioPacket { pts, duration, samples }))
                     }
                     Packet::Video { pts, image } => {
                         let t_ms = pts as f64 / 10_000.0;
@@ -1103,42 +1176,36 @@ pub(crate) fn export_with(
                         }
                         let composing = Instant::now();
                         let plan = renderer.plan(source_pts as f64 / 10_000.0);
-                        let mut gpu_frame = None;
-                        if let Some(ready) = gpu_frames.as_mut() {
-                            let mut data = recycle_rx.try_recv().unwrap_or_default();
-                            match ready.render(&track.shapes, &plan, &image, output, &mut data) {
-                                Ok(stats) => {
-                                    report.gpu_frames += 1;
-                                    report.gpu_wait_millis += stats.gpu_millis;
-                                    gpu_frame = Some(data);
-                                }
-                                Err(error) => {
-                                    // 这一帧及之后都用 CPU；镜头与光标状态在计划里已推进，两种合成衔接无跳变。
-                                    log::warn!("event=polish.gpu_failed module=recording frame={} reason={error:?}", report.gpu_frames);
-                                    report.fallback = Some(error);
-                                }
+                        let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &image, output)) {
+                            Some(Ok(())) => true,
+                            Some(Err(error)) => {
+                                // 这一帧及之后都用 CPU（在途帧出队时按各自计划重画）；镜头与光标状态在计划里已推进，衔接无跳变。
+                                log::warn!("event=polish.gpu_failed module=recording frame={} reason={error:?}", report.gpu_frames);
+                                report.fallback = Some(error);
+                                outbox.gpu = None;
+                                false
                             }
-                        }
-                        if gpu_frame.is_none() {
-                            gpu_frames = None;
-                        }
-                        let job = match gpu_frame {
-                            Some(data) if output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
-                            Some(data) => Job::Video { pts, image: BgraImage { width: canvas_size.0, height: canvas_size.1, data } },
-                            None => Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &image) },
+                            None => false,
+                        };
+                        let queued = if submitted {
+                            Queued::Gpu { pts, plan, image }
+                        } else {
+                            Queued::Ready(Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &image) })
                         };
                         report.compose_millis += composing.elapsed().as_secs_f64() * 1000.0;
                         if let Some(total) = total {
                             progress((pts as f64 / total as f64).clamp(0.0, 1.0));
                         }
-                        job
+                        queued
                     }
                 };
+                outbox.queue.push_back(queued);
                 // 编码线程提前失败时发送会失败，下面取它的错误。
-                if job_tx.send(job).is_err() {
+                if !outbox.flush(keep, renderer.composer(), &track.shapes, &recycle_rx, &mut report, &job_tx) {
                     break;
                 }
             }
+            outbox.flush(0, renderer.composer(), &track.shapes, &recycle_rx, &mut report, &job_tx);
             Ok(())
         })();
         // 关闭队列让编码线程收尾（未收到帧率时直接退出）；取消或出错时也先等它释放文件，再由 Partial 删除。

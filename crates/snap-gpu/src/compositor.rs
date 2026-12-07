@@ -1,10 +1,23 @@
 //! 逐帧合成：上传录制画面 → 一个渲染通道里画底图与视野、特效、光标、叠加层 → 可选 NV12 计算通道 → 回读。
 //!
 //! 所有 GPU 对象在 [`Compositor::new`] 中按画布与录制画面尺寸一次创建并复用；逐帧只调用 `write_texture`、
-//! `write_buffer` 与一次提交。回读用同步等待（`poll(Wait)`）：导出流水线里解码、合成、编码各占一个线程，
-//! 合成线程等 GPU 的这段时间并不阻塞另外两段。
+//! `write_buffer` 与一次提交。回读分两步：[`Compositor::submit`] 提交并开始映射一个环形回读缓冲，
+//! [`Compositor::finish`] 按提交顺序等最早一帧完成并复制出来。最多 [`FRAMES_IN_FLIGHT`] 帧同时在途，
+//! 调用方准备下一帧（计划、上传）时 GPU 在画上一帧，等待时间被重叠掉。
+//!
+//! 在途帧共用录制画面纹理、参数缓冲与渲染目标：wgpu 的 `write_*` 排在下一次提交之前、上一次提交之后执行，
+//! 所以改写这些资源不影响已提交的帧；只有回读缓冲必须每帧一个。
 use crate::{context::Context, nv12_sizes, GpuError};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
+
+/// 同时在途的帧数（回读缓冲个数）。3 帧足以覆盖解码与计划的抖动；4K BGRA 时回读缓冲共约 100 MB。
+pub const FRAMES_IN_FLIGHT: usize = 3;
+/// 单帧等待 GPU 的上限；超过视为设备卡死，调用方回退到 CPU。
+const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// 一段输出的固定几何：画布、录制画面尺寸、底图与画面内框。
 pub struct Scene<'a> {
@@ -83,7 +96,7 @@ pub struct FrameStats {
     pub upload_bytes: u64,
     /// GPU → CPU 回读字节数（映射后复制到调用方缓冲的部分）。
     pub readback_bytes: u64,
-    /// 提交到回读完成的等待时间（毫秒），近似 GPU 执行加传输时间。
+    /// 取回时阻塞等待 GPU 的时间（毫秒）；在途帧足够时 GPU 已提前画完，接近 0。
     pub gpu_millis: f64,
 }
 
@@ -142,10 +155,23 @@ pub struct Compositor {
     overlay: Option<OverlaySlot>,
     /// NV12 计算通道；宽高为奇数或超出存储缓冲上限时为 None，只能回读 BGRA。
     nv12: Option<Nv12Stage>,
-    /// 回读缓冲：容量取 BGRA（行按 256 字节对齐）与 NV12 中较大者。
-    staging: wgpu::Buffer,
+    /// 环形回读缓冲（[`FRAMES_IN_FLIGHT`] 个）：容量取 BGRA（行按 256 字节对齐）与 NV12 中较大者。
+    staging: Vec<wgpu::Buffer>,
+    /// 已提交、尚未取回的帧，按提交顺序。
+    pending: VecDeque<Pending>,
+    /// 下一帧使用的回读缓冲序号。
+    next_slot: usize,
     /// 逐帧复用的特效参数缓冲，避免每帧分配。
     scratch: Vec<u8>,
+}
+
+/// 一帧在途：所用回读缓冲、提交序号与映射结果。
+struct Pending {
+    slot: usize,
+    output: Output,
+    read_len: u64,
+    submission: wgpu::SubmissionIndex,
+    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 struct Nv12Stage {
@@ -395,7 +421,9 @@ impl Compositor {
         };
         let bgra_len = u64::from(padded_row(cw)) * u64::from(ch);
         let staging_len = nv12.as_ref().map_or(bgra_len, |stage| stage.padded_len.max(bgra_len));
-        let staging = buffer("snap-gpu readback", staging_len, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let staging = (0..FRAMES_IN_FLIGHT)
+            .map(|_| buffer("snap-gpu readback", staging_len, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST))
+            .collect();
         let compositor = Self {
             canvas: scene.canvas,
             source: scene.source,
@@ -424,6 +452,8 @@ impl Compositor {
             overlay: None,
             nv12,
             staging,
+            pending: VecDeque::with_capacity(FRAMES_IN_FLIGHT),
+            next_slot: 0,
             scratch: Vec::with_capacity(INITIAL_MARKS * MARK_FLOATS * 4),
             ctx,
         };
@@ -520,8 +550,26 @@ impl Compositor {
         self.ctx.errors.take()
     }
 
-    /// 合成一帧并回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）。
+    /// 合成一帧并立即回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）；须没有在途帧。
     pub fn render(&mut self, frame: &FrameDesc<'_>, output: Output, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
+        if !self.pending.is_empty() {
+            return Err("还有在途帧，先用 finish 取回。".into());
+        }
+        let uploaded = self.submit(frame, output)?;
+        let read = self.finish(out)?;
+        Ok(FrameStats { upload_bytes: uploaded.upload_bytes, ..read })
+    }
+
+    /// 在途帧数。
+    pub fn in_flight(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 提交一帧的合成与回读，不等待；返回的统计只有上传字节数。已有 [`FRAMES_IN_FLIGHT`] 帧在途时返回错误。
+    pub fn submit(&mut self, frame: &FrameDesc<'_>, output: Output) -> Result<FrameStats, GpuError> {
+        if self.pending.len() >= self.staging.len() {
+            return Err("在途帧已满，先用 finish 取回最早一帧。".into());
+        }
         let (sw, sh) = self.source;
         let (cw, ch) = self.canvas;
         if frame.source_bgra.len() != sw as usize * sh as usize * 4 {
@@ -622,6 +670,8 @@ impl Compositor {
                 }
             }
         }
+        let slot = self.next_slot;
+        let staging = &self.staging[slot];
         let read_len = match (output, self.nv12.as_ref()) {
             (Output::Nv12, Some(stage)) => {
                 {
@@ -630,7 +680,7 @@ impl Compositor {
                     pass.set_bind_group(0, &stage.bind, &[]);
                     pass.dispatch_workgroups((stage.stride / 4).div_ceil(WORKGROUP), (ch / 2).div_ceil(WORKGROUP), 1);
                 }
-                encoder.copy_buffer_to_buffer(&stage.buffer, 0, &self.staging, 0, stage.padded_len);
+                encoder.copy_buffer_to_buffer(&stage.buffer, 0, staging, 0, stage.padded_len);
                 stage.padded_len
             }
             _ => {
@@ -638,7 +688,7 @@ impl Compositor {
                 encoder.copy_texture_to_buffer(
                     wgpu::TexelCopyTextureInfo { texture: &self.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     wgpu::TexelCopyBufferInfo {
-                        buffer: &self.staging,
+                        buffer: staging,
                         layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ch) },
                     },
                     wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
@@ -646,27 +696,58 @@ impl Compositor {
                 u64::from(row) * u64::from(ch)
             }
         };
-        let started = Instant::now();
         let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
-        let slice = self.staging.slice(..read_len);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
+        let (sender, mapped) = mpsc::channel();
+        staging.slice(..read_len).map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.ctx
+        self.pending.push_back(Pending { slot, output, read_len, submission, mapped });
+        self.next_slot = (slot + 1) % self.staging.len();
+        Ok(stats)
+    }
+
+    /// 等最早提交的一帧完成并回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）；返回回读字节数与等待时间。
+    /// 失败时丢弃全部在途帧（调用方改用 CPU 重画它们）。
+    pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
+        let result = self.read_oldest(out);
+        if result.is_err() {
+            self.abandon();
+        }
+        result
+    }
+
+    /// 丢弃全部在途帧并取消映射，之后可以重新提交。
+    pub fn abandon(&mut self) {
+        for pending in self.pending.drain(..) {
+            // 映射未完成或已完成都可以取消；缓冲回到可复用状态。
+            self.staging[pending.slot].unmap();
+        }
+        self.next_slot = 0;
+    }
+
+    fn read_oldest(&mut self, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
+        let Some(pending) = self.pending.pop_front() else {
+            return Err("没有在途帧。".into());
+        };
+        let Pending { slot, output, read_len, submission, mapped } = pending;
+        let (cw, ch) = self.canvas;
+        let mut stats = FrameStats::default();
+        let started = Instant::now();
+        let waited = self
+            .ctx
             .device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(10)) })
-            .map_err(|e| GpuError(format!("等待 GPU 合成超时或失败：{e}")))?;
-        let mapped = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|_| GpuError::from("GPU 回读没有完成。"))?
-            .map_err(|e| GpuError(format!("GPU 回读映射失败：{e}")));
-        if let Err(error) = mapped {
-            // 映射失败时缓冲仍处于待映射状态，取消映射后下一帧才能复用。
-            self.staging.unmap();
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) })
+            .map_err(|e| GpuError(format!("等待 GPU 合成超时或失败：{e}")))
+            .and_then(|_| mapped.recv_timeout(WAIT_LIMIT).map_err(|_| GpuError::from("GPU 回读没有完成。")))
+            .and_then(|result| result.map_err(|e| GpuError(format!("GPU 回读映射失败：{e}"))));
+        let staging = &self.staging[slot];
+        if let Err(error) = waited {
+            // 映射失败时缓冲仍处于待映射状态，取消映射后才能复用。
+            staging.unmap();
             return Err(error);
         }
         stats.gpu_millis = started.elapsed().as_secs_f64() * 1000.0;
+        let slice = staging.slice(..read_len);
         let copied = (|| -> Result<u64, GpuError> {
             let view = slice.get_mapped_range().map_err(|e| GpuError(format!("GPU 回读映射失败：{e}")))?;
             out.clear();
@@ -694,7 +775,7 @@ impl Compositor {
             }
             Ok(out.len() as u64)
         })();
-        self.staging.unmap();
+        staging.unmap();
         stats.readback_bytes = copied?;
         self.ctx.errors.take()?;
         Ok(stats)
