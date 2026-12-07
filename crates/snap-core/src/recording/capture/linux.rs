@@ -435,6 +435,10 @@ pub struct RegionGrabber {
     capture: Capture,
 }
 
+// SAFETY: 唯一阻止 Send 的是共享内存段的裸指针。该段只属于这个采集器，不与其他对象共享，
+// 只在持有采集器的线程上读取；贴图把采集器放在 Mutex 里，在后台线程之间转交。
+unsafe impl Send for RegionGrabber {}
+
 impl RegionGrabber {
     /// `x`、`y`、`width`、`height` 为全局物理像素，区域须在一块 RandR 显示器内。
     pub fn new(x: i32, y: i32, width: u32, height: u32) -> Result<Self, String> {
