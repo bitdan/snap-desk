@@ -24,7 +24,7 @@ const MIN_KEEP: u32 = 16;
 const LINE_HIT: f32 = 12.0;
 /// 预览四周的留白与底部操作栏的高度（逻辑像素），用于计算初始窗口大小。
 const PADDING: f32 = 16.0;
-const FOOTER: f32 = 56.0;
+const FOOTER: f32 = 48.0;
 const MIN_WIDTH: f32 = 560.0;
 const MIN_HEIGHT: f32 = 320.0;
 const ACCENT: u32 = 0x2563eb;
@@ -427,32 +427,26 @@ impl ResultView {
         }
     }
 
-    /// 底部操作按钮：图标加文字；主操作（复制）为蓝底。
-    fn button(&self, id: &'static str, icon: &'static [u8], label: String, primary: bool) -> Stateful<Div> {
-        let c = crate::theme::c();
-        let (fg, bg) = if primary { (0xffffff, ACCENT) } else { (c.text, c.surface) };
+    /// 底部操作按钮：与截图工具栏一致，只有图标，悬停显示说明；主操作（复制）为蓝底方块。
+    fn button(&self, id: &'static str, icon: &'static [u8], tip: String, primary: bool) -> Stateful<Div> {
+        if !primary {
+            return annotate::icon_button(id, icon, tip, false, self.busy);
+        }
         let button = div()
             .id(id)
-            .h(px(32.0))
-            .px(px(12.0))
+            .size(px(30.0))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.0))
+            .justify_center()
             .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(if primary { ACCENT } else { c.border }))
-            .bg(rgb(bg))
-            .text_sm()
-            .text_color(rgb(fg))
-            .child(annotate::icon(icon, fg).size(px(15.0)))
-            .child(label);
+            .bg(rgb(ACCENT))
+            .child(annotate::icon(icon, 0xffffff))
+            .tooltip(move |_, cx| cx.new(|_| annotate::Tooltip(tip.clone().into())).into());
         if self.busy {
             button.opacity(0.5)
-        } else if primary {
-            button.cursor_pointer().hover(|s| s.bg(rgb(0x1d4ed8)))
         } else {
-            button.cursor_pointer().hover(|s| s.bg(rgb(c.hover)))
+            button.cursor_pointer().hover(|s| s.bg(rgb(0x1d4ed8)))
         }
     }
 }
@@ -497,90 +491,70 @@ impl Render for ResultView {
             preview.overflow_y_scroll().flex_col().items_center()
         }
         .child(picture);
-        let (w, h) = self.image.dimensions();
         let (cw, ch) = self.cropped_size();
-        let mut info = div()
+        // 左侧只显示当前（裁剪后）尺寸；出错时在其后显示一行红字。
+        let info = div()
             .mr_auto()
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .text_xs()
-            .text_color(rgb(c.muted))
-            .child(div().text_color(rgb(c.text)).child(format!("{cw} × {ch} px")));
-        if self.start + self.end > 0 {
-            info = info.child(format!("{} {w} × {h}", self.t("原图"))).child(
+            .child(div().flex_none().text_color(rgb(c.muted)).child(format!("{cw} × {ch}")))
+            .children(self.notice.as_ref().map(|notice| {
                 div()
-                    .id("scroll-crop-reset")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_color(rgb(ACCENT))
-                    .hover(|s| s.bg(rgb(c.hover)))
-                    .child(self.t("重置裁剪"))
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                        view.start = 0;
-                        view.end = 0;
-                        cx.notify();
-                    })),
-            );
-        }
-        if self.auto != (0, 0) && (self.start, self.end) != self.auto {
-            info = info.child(
-                div()
-                    .id("scroll-crop-auto")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_color(rgb(ACCENT))
-                    .hover(|s| s.bg(rgb(c.hover)))
-                    .child(self.t("自动裁剪"))
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                        (view.start, view.end) = view.auto;
-                        cx.notify();
-                    })),
-            );
-        }
-        if let Some(notice) = &self.notice {
-            info = info.child(
-                div()
+                    .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .text_color(rgb(c.warn_text))
-                    .child(self.t(notice)),
-            );
-        }
+                    .child(self.t(notice))
+            }));
+        let cropped = self.start + self.end > 0;
+        let can_auto = self.auto != (0, 0) && (self.start, self.end) != self.auto;
+        let crop_tools = cropped || can_auto;
         let footer = div()
             .flex_none()
             .h(px(FOOTER))
             .px(px(PADDING))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(2.0))
             .border_t_1()
             .border_color(rgb(c.border))
             .child(info)
+            .children(can_auto.then(|| {
+                self.button("scroll-crop-auto", icons::FOCUS, self.t("自动裁剪"), false)
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        (view.start, view.end) = view.auto;
+                        cx.notify();
+                    }))
+            }))
+            .children(cropped.then(|| {
+                let (w, h) = self.image.dimensions();
+                self.button("scroll-crop-reset", icons::RESELECT, format!("{}（{} {w} × {h}）", self.t("重置裁剪"), self.t("原图")), false)
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.start = 0;
+                        view.end = 0;
+                        cx.notify();
+                    }))
+            }))
+            .children(crop_tools.then(annotate::divider))
             .child(
                 self.button("scroll-result-ocr", icons::SCAN_TEXT, self.t("识别文字"), false)
                     .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.recognize(cx))),
             )
             .child(
-                self.button("scroll-result-pin", icons::PIN, self.t("贴图"), false)
-                    .tooltip({
-                        let tip = self.t("贴到桌面，可继续标注 Ctrl/⌘+P");
-                        move |_, cx| cx.new(|_| annotate::Tooltip(tip.clone().into())).into()
-                    })
+                self.button("scroll-result-pin", icons::PIN, self.t("贴到桌面，可继续标注 Ctrl/⌘+P"), false)
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.pin(window, cx))),
             )
             .child(
-                self.button("scroll-result-save", icons::SAVE, self.t("保存"), false)
+                self.button("scroll-result-save", icons::SAVE, format!("{} Ctrl/⌘+S", self.t("保存")), false)
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.save(window, cx))),
             )
+            .child(div().w(px(4.0)))
             .child(
-                self.button("scroll-result-copy", icons::COPY, self.t("复制"), true)
+                self.button("scroll-result-copy", icons::COPY, format!("{} Enter", self.t("复制")), true)
                     .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.copy(window, cx))),
             );
         div()
