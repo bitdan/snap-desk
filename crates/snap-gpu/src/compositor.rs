@@ -75,6 +75,9 @@ pub enum Source<'a> {
     /// 解码器原样输出的 NV12（BT.601 有限范围）：`stride` 为行字节数，`rows` 为解码帧总行数
     /// （可比画面高，UV 平面从 `stride × rows` 开始）。在 GPU 上按与 CPU 相同的整数公式转成 BGRA。
     Nv12 { data: &'a [u8], stride: u32, rows: u32 },
+    /// 已用 [`Compositor::import_shared_nv12`] 导入的第 `slot` 张共享 NV12 纹理（Windows 零拷贝解码）。
+    /// 解码端写完后把共享围栏推进到 `fence_value`，GPU 等到这个值再读；画面不经过内存。
+    Shared { slot: usize, fence_value: u64 },
 }
 
 /// 一帧的输入。
@@ -145,6 +148,8 @@ pub struct Compositor {
     source_texture: wgpu::Texture,
     /// NV12 录制画面的 Y、UV 平面与转换成 BGRA 的管线（目标为 `source_texture`）。
     yuv: YuvStage,
+    #[cfg(windows)]
+    shared: Option<SharedFrames>,
     _base_texture: wgpu::Texture,
     target: wgpu::Texture,
     compose_pipeline: wgpu::RenderPipeline,
@@ -189,7 +194,15 @@ struct YuvStage {
     luma: wgpu::Texture,
     chroma: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
+}
+
+/// 从解码器导入的共享 NV12 纹理（每张一个 Y / UV 平面绑定组）与共享围栏。
+#[cfg(windows)]
+struct SharedFrames {
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    slots: Vec<(wgpu::Texture, wgpu::BindGroup)>,
 }
 
 struct Nv12Stage {
@@ -382,7 +395,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma_view) },
             ],
         });
-        let yuv = YuvStage { luma, chroma, pipeline: yuv_pipeline, bind: yuv_bind };
+        let yuv = YuvStage { luma, chroma, pipeline: yuv_pipeline, layout: yuv_layout, bind: yuv_bind };
 
         // 特效：存储缓冲里的实例，普通 alpha 混合。
         let mark_shader = module("snap-gpu marks", include_str!("shaders/marks.wgsl"));
@@ -469,6 +482,8 @@ impl Compositor {
             clip,
             source_texture,
             yuv,
+            #[cfg(windows)]
+            shared: None,
             _base_texture: base_texture,
             target,
             compose_pipeline,
@@ -619,6 +634,11 @@ impl Compositor {
                 }
             }
             Source::Bgra(_) => {}
+            Source::Shared { slot, .. } => {
+                if !self.has_shared_slot(slot) {
+                    return Err("共享画面没有导入或序号越界。".into());
+                }
+            }
         }
         if frame.views.len() > MAX_VIEWS {
             return Err("视野数量超过上限。".into());
@@ -640,6 +660,8 @@ impl Compositor {
                 write_plane(queue, &self.yuv.chroma, u64::from(stride) * u64::from(rows), stride, (cw2, ch2), data);
                 stats.upload_bytes += u64::from(sw) * u64::from(sh) + u64::from(cw2) * u64::from(ch2) * 2;
             }
+            // 画面已在显存里，不上传。
+            Source::Shared { .. } => {}
         }
 
         // 合成参数：内框、裁剪范围、圆角与视野、聚光。
@@ -685,7 +707,12 @@ impl Compositor {
         let device = &self.ctx.device;
         let target_view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snap-gpu frame") });
-        if matches!(frame.source, Source::Nv12 { .. }) {
+        let yuv_bind = match frame.source {
+            Source::Bgra(_) => None,
+            Source::Nv12 { .. } => Some(&self.yuv.bind),
+            Source::Shared { slot, .. } => self.shared_bind(slot),
+        };
+        if let Some(yuv_bind) = yuv_bind {
             let source_view = self.source_texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("snap-gpu yuv"),
@@ -700,7 +727,7 @@ impl Compositor {
                 ..Default::default()
             });
             pass.set_pipeline(&self.yuv.pipeline);
-            pass.set_bind_group(0, &self.yuv.bind, &[]);
+            pass.set_bind_group(0, yuv_bind, &[]);
             pass.draw(0..3, 0..1);
         }
         {
@@ -770,6 +797,9 @@ impl Compositor {
                 u64::from(row) * u64::from(ch)
             }
         };
+        if let Source::Shared { fence_value, .. } = frame.source {
+            self.wait_shared(fence_value)?;
+        }
         let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
         let (sender, mapped) = mpsc::channel();
         staging.slice(..read_len).map_async(wgpu::MapMode::Read, move |result| {
@@ -853,6 +883,118 @@ impl Compositor {
         stats.readback_bytes = copied?;
         self.ctx.errors.take()?;
         Ok(stats)
+    }
+
+    /// 导入解码器的共享 NV12 纹理与共享围栏（Windows NT 句柄；本函数只打开引用，句柄仍归调用方关闭）。
+    /// 纹理须为 `size`（偶数，不小于录制画面）、在本设备所在适配器上创建；之后的帧可以用 [`Source::Shared`]。
+    #[cfg(windows)]
+    pub fn import_shared_nv12(
+        &mut self,
+        fence: windows::Win32::Foundation::HANDLE,
+        textures: &[windows::Win32::Foundation::HANDLE],
+        size: (u32, u32),
+    ) -> Result<(), GpuError> {
+        use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+        if !self.ctx.device.features().contains(wgpu::Features::TEXTURE_FORMAT_NV12) {
+            return Err("设备不支持 NV12 纹理。".into());
+        }
+        let (sw, sh) = self.source;
+        if size.0 % 2 != 0 || size.1 % 2 != 0 || size.0 < sw || size.1 < sh || textures.is_empty() {
+            return Err("共享纹理尺寸与录制画面不一致。".into());
+        }
+        // 先在原生设备上打开全部句柄，释放 hal 设备的借用后再交给 wgpu 包装。
+        let (fence, resources) = {
+            // SAFETY: 只调用 OpenSharedHandle 打开新的引用，不改变 wgpu 管理的对象。
+            let device = unsafe { self.ctx.device.as_hal::<wgpu::hal::api::Dx12>() }.ok_or("合成设备不是 DX12。")?;
+            let raw = device.raw_device();
+            let open_error = |e: windows::core::Error| GpuError(format!("无法打开解码器共享的资源：{e}"));
+            let mut opened_fence: Option<ID3D12Fence> = None;
+            unsafe { raw.OpenSharedHandle(fence, &mut opened_fence) }.map_err(open_error)?;
+            let mut resources = Vec::with_capacity(textures.len());
+            for &handle in textures {
+                let mut resource: Option<ID3D12Resource> = None;
+                unsafe { raw.OpenSharedHandle(handle, &mut resource) }.map_err(open_error)?;
+                resources.push(resource.ok_or("共享纹理为空。")?);
+            }
+            (opened_fence.ok_or("共享围栏为空。")?, resources)
+        };
+        let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("snap-gpu shared nv12"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::NV12,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let mut slots = Vec::with_capacity(resources.len());
+        for resource in resources {
+            // SAFETY: 资源来自本设备同一适配器、按 descriptor 的格式与尺寸创建且已初始化（解码器先写入再推进围栏）；
+            // 打开的共享资源处于 COMMON 状态，对应 UNINITIALIZED 的初始状态。
+            let texture = unsafe {
+                let raw = wgpu::hal::dx12::Device::texture_from_raw(resource, descriptor.format, descriptor.dimension, extent, 1, 1);
+                self.ctx.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(raw, &descriptor, wgpu::TextureUses::UNINITIALIZED)
+            };
+            let plane = |aspect, format| {
+                texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), aspect, ..Default::default() })
+            };
+            let luma = plane(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
+            let chroma = plane(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+            let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("snap-gpu shared yuv"),
+                layout: &self.yuv.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&luma) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&chroma) },
+                ],
+            });
+            slots.push((texture, bind));
+        }
+        self.ctx.errors.take()?;
+        self.shared = Some(SharedFrames { fence, slots });
+        Ok(())
+    }
+
+    /// 是否已导入共享画面。
+    pub fn has_shared(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.shared.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn has_shared_slot(&self, slot: usize) -> bool {
+        self.shared_bind(slot).is_some()
+    }
+
+    #[cfg(windows)]
+    fn shared_bind(&self, slot: usize) -> Option<&wgpu::BindGroup> {
+        self.shared.as_ref()?.slots.get(slot).map(|(_, bind)| bind)
+    }
+
+    #[cfg(not(windows))]
+    fn shared_bind(&self, _: usize) -> Option<&wgpu::BindGroup> {
+        None
+    }
+
+    /// 让 GPU 队列在执行本帧前等共享围栏到 `value`（解码端的复制完成）；不阻塞 CPU。
+    #[cfg(windows)]
+    fn wait_shared(&self, value: u64) -> Result<(), GpuError> {
+        let shared = self.shared.as_ref().ok_or("共享画面没有导入。")?;
+        // SAFETY: 只在 wgpu 将要提交的同一队列上插入一个等待；本合成器是这条队列唯一的提交者所在线程。
+        let queue = unsafe { self.ctx.queue.as_hal::<wgpu::hal::api::Dx12>() }.ok_or("合成队列不是 DX12。")?;
+        unsafe { queue.as_raw().Wait(&shared.fence, value) }.map_err(|e| GpuError(format!("无法等待解码器共享围栏：{e}")))
+    }
+
+    #[cfg(not(windows))]
+    fn wait_shared(&self, _: u64) -> Result<(), GpuError> {
+        Err("当前平台不支持共享画面。".into())
     }
 
     /// 把特效写进 `scratch`（每个 16 个 f32），返回数量；完全透明或不在范围内的特效跳过。

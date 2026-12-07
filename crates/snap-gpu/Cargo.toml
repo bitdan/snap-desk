@@ -17,6 +17,8 @@ pollster = "0.4"
 # 版本与 GPUI 在 Linux 上使用的 wgpu 相同，Linux 不会多链接一份 wgpu。
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+# 导入解码器共享的 D3D11 纹理与围栏（零拷贝解码）；版本必须与 wgpu-hal 使用的 windows 相同，原生类型才能互通。
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }

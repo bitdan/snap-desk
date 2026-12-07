@@ -99,9 +99,11 @@ impl Context {
         }
         // 纹理尺寸放宽到适配器上限（4K、竖屏画布超过默认的 2048）。
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).using_alignment(adapter.limits());
+        // NV12 纹理格式用于直接采样解码器共享过来的画面（Windows 零拷贝解码），不支持时走上传路径。
+        let optional = adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("snap-gpu"),
-            required_features: wgpu::Features::empty(),
+            required_features: optional,
             required_limits: limits.clone(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
@@ -128,6 +130,15 @@ impl Context {
 
     pub fn adapter(&self) -> &AdapterSummary {
         &self.summary
+    }
+
+    /// DX12 设备所在适配器的 LUID（高 32 位为 HighPart）；解码器在同一块显卡上创建 D3D11 设备才能共享纹理。
+    #[cfg(windows)]
+    pub fn adapter_luid(&self) -> Option<i64> {
+        // SAFETY: 只读取原生设备的 LUID，不改变 wgpu 管理的任何状态。
+        let device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }?;
+        let luid = unsafe { device.raw_device().GetAdapterLuid() };
+        Some((i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart))
     }
 
     /// 设备是否已丢失；丢失后应丢弃此上下文，下次重新创建。

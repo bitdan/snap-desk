@@ -17,7 +17,7 @@ use super::{
     config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
     cursor_track::{sidecar_path, CursorShape, Track},
     input_track::{self, InputTrack},
-    decoder::{DecodeOptions, Decoder, Nv12Frame, Packet},
+    decoder::{DecodeOptions, Decoder, Nv12Frame, Packet, SharedFrame, SharedHandles},
     encoder,
     frame::BgraImage,
     sidecar,
@@ -820,6 +820,8 @@ enum Job {
 pub(crate) enum SourceFrame {
     Bgra(BgraImage),
     Nv12(Nv12Frame),
+    /// 留在显存里的硬件解码帧（Windows 零拷贝）；GPU 读完后释放才能复用那张共享纹理。
+    Shared(SharedFrame),
 }
 
 impl SourceFrame {
@@ -827,6 +829,7 @@ impl SourceFrame {
         match self {
             Self::Bgra(image) => image.dimensions(),
             Self::Nv12(frame) => (frame.width, frame.height),
+            Self::Shared(frame) => frame.visible(),
         }
     }
 
@@ -836,6 +839,11 @@ impl SourceFrame {
             Self::Bgra(image) => std::borrow::Cow::Borrowed(image),
             // 构造 Nv12Frame 时已检查长度，转换不会失败；万一失败用黑帧代替，不中断导出。
             Self::Nv12(frame) => std::borrow::Cow::Owned(frame.to_bgra().unwrap_or_else(|_| BgraImage::new(frame.width, frame.height))),
+            // 显存里的帧先回读成 NV12；回读失败时同样用黑帧代替。
+            Self::Shared(frame) => {
+                let (width, height) = frame.visible();
+                std::borrow::Cow::Owned(frame.read_nv12().and_then(|nv12| nv12.to_bgra()).unwrap_or_else(|_| BgraImage::new(width, height)))
+            }
         }
     }
 }
@@ -940,6 +948,8 @@ pub(crate) struct ExportReport {
     pub fallback: Option<String>,
     /// 解码是否用了硬件（Windows D3D11）。
     pub hardware_decode: bool,
+    /// 解码帧是否留在显存里直接交给 GPU 合成（Windows 零拷贝）。
+    pub zero_copy: bool,
     pub copies: stats::CopySnapshot,
     pub peak_memory_bytes: u64,
 }
@@ -963,9 +973,10 @@ impl ExportReport {
             0.0
         };
         log::info!(
-            "event=polish.export_finished module=recording backend={} hardware_decode={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
+            "event=polish.export_finished module=recording backend={} hardware_decode={} zero_copy={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
             if self.gpu_frames > 0 { "gpu" } else { "cpu" },
             self.hardware_decode,
+            self.zero_copy,
             self.adapter.as_deref().unwrap_or(""),
             self.canvas.0,
             self.canvas.1,
@@ -1040,7 +1051,15 @@ pub(crate) fn export_with(
     let hardware_decode = AtomicBool::new(false);
     // GPU 合成可用时让解码器直接给 NV12（Windows 硬件解码），颜色转换留给 GPU；GPU 之后失败时由合成线程在 CPU 上转换。
     let gpu_wanted = backend == Backend::Auto && gpu::enabled();
-    let decode_options = DecodeOptions { hardware: gpu_wanted, nv12: gpu_wanted && gpu::context().is_ok() };
+    let gpu_context = if gpu_wanted { gpu::context().ok() } else { None };
+    let decode_options = DecodeOptions {
+        hardware: gpu_wanted,
+        nv12: gpu_context.is_some(),
+        // 零拷贝：在合成器的显卡上解码，画面留在显存里共享给 GPU 合成。
+        gpu_adapter: gpu_context.as_ref().and_then(|context| gpu::adapter_luid(context)),
+    };
+    // 解码线程把共享纹理池的句柄交给合成线程导入（没有时为 None）。
+    let (shared_tx, shared_rx) = std::sync::mpsc::sync_channel::<Option<SharedHandles>>(1);
     let mut report = ExportReport { canvas, ..ExportReport::default() };
     let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
     let result = std::thread::scope(|scope| -> Result<(), String> {
@@ -1055,13 +1074,14 @@ pub(crate) fn export_with(
                 }
             };
             hardware_decode.store(decoder.hardware(), Ordering::Relaxed);
+            let _ = shared_tx.send(decoder.shared_handles());
             if meta_tx.send(Ok((decoder.fps().unwrap_or(60), decoder.duration(), decoder.has_audio()))).is_err() {
                 return;
             }
             loop {
                 let started = Instant::now();
                 let Some(next) = decoder.next().transpose() else { break };
-                if matches!(next, Ok(Packet::Video { .. } | Packet::Nv12 { .. })) {
+                if matches!(next, Ok(Packet::Video { .. } | Packet::Nv12 { .. } | Packet::Shared { .. })) {
                     decode_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     decoded_frames.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1139,9 +1159,16 @@ pub(crate) fn export_with(
             let mut gpu_frames: Option<gpu::GpuFrames> = None;
             if backend == Backend::Auto && gpu::enabled() {
                 match gpu::context().and_then(|context| gpu::GpuFrames::new(context, renderer.composer(), size)) {
-                    Ok(ready) => {
+                    Ok(mut ready) => {
                         let adapter = ready.adapter();
                         report.adapter = Some(format!("{} ({})", adapter.name, adapter.backend));
+                        // 零拷贝：导入解码器的共享纹理池；失败时共享帧逐帧回读成 NV12 再上传，画面不受影响。
+                        if let Ok(Some(handles)) = shared_rx.recv() {
+                            match ready.import_shared(&handles) {
+                                Ok(()) => report.zero_copy = true,
+                                Err(error) => log::info!("event=polish.gpu_shared_unavailable module=recording reason={error:?}"),
+                            }
+                        }
                         gpu_frames = Some(ready);
                     }
                     Err(error) => {
@@ -1191,6 +1218,7 @@ pub(crate) fn export_with(
                         let (pts, frame) = match video {
                             Packet::Video { pts, image } => (pts, SourceFrame::Bgra(image)),
                             Packet::Nv12 { pts, frame } => (pts, SourceFrame::Nv12(frame)),
+                            Packet::Shared { pts, frame } => (pts, SourceFrame::Shared(frame)),
                             Packet::Audio { .. } => continue,
                         };
                         let t_ms = pts as f64 / 10_000.0;
@@ -1405,7 +1433,7 @@ mod tests {
                     frames += 1;
                 }
                 Packet::Audio { samples } => audio += samples.len(),
-                Packet::Nv12 { .. } => panic!("默认解码不返回 NV12"),
+                Packet::Nv12 { .. } | Packet::Shared { .. } => panic!("默认解码只返回 BGRA"),
             }
         }
         assert!((58..=61).contains(&frames), "帧数与原片一致：{frames}");
@@ -1467,7 +1495,7 @@ mod tests {
                     frames += 1;
                 }
                 Packet::Audio { samples } => audio += samples.len(),
-                Packet::Nv12 { .. } => panic!("默认解码不返回 NV12"),
+                Packet::Nv12 { .. } | Packet::Shared { .. } => panic!("默认解码只返回 BGRA"),
             }
         }
         assert!((44..=46).contains(&frames), "1.5 秒 × 30 帧：{frames}");
@@ -1532,7 +1560,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let video = sample_recording(dir.path(), (320, 240), 30, 1);
         let mut software = Decoder::open(&video, (320, 240)).unwrap();
-        let mut hardware = Decoder::open_with(&video, (320, 240), DecodeOptions { hardware: true, nv12: true }).unwrap();
+        let mut hardware = Decoder::open_with(&video, (320, 240), DecodeOptions { hardware: true, nv12: true, ..DecodeOptions::default() }).unwrap();
         if !hardware.hardware() {
             eprintln!("没有可用的 D3D11 硬件解码，只检查软件解码的 NV12 输出");
         }
@@ -1548,7 +1576,7 @@ mod tests {
             let actual = loop {
                 match hardware.next().unwrap() {
                     Some(Packet::Nv12 { pts, frame }) => break Some((pts, frame)),
-                    Some(Packet::Video { .. }) => panic!("要求 NV12 时不应返回 BGRA"),
+                    Some(Packet::Video { .. } | Packet::Shared { .. }) => panic!("只要求 NV12 时不应返回 BGRA 或共享帧"),
                     Some(Packet::Audio { .. }) => continue,
                     None => break None,
                 }
@@ -1562,6 +1590,53 @@ mod tests {
             compared += 1;
         }
         assert!(compared >= 10, "只比较了 {compared} 帧");
+    }
+
+    /// 零拷贝：显存里的共享帧直接合成，结果与同一帧回读成 NV12 再上传逐字节一致；
+    /// 解码帧数超过共享纹理池的张数，确认用完的纹理会回到池里（否则解码线程会卡住）。
+    #[cfg(windows)]
+    #[test]
+    fn shared_decoder_frames_compose_like_uploaded_frames() {
+        let Ok(context) = snap_gpu::Context::new(snap_gpu::ContextOptions::default()) else {
+            eprintln!("跳过：没有硬件 GPU");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        let options = DecodeOptions { hardware: true, nv12: true, gpu_adapter: gpu::adapter_luid(&context) };
+        let mut decoder = Decoder::open_with(&video, (320, 240), options).unwrap();
+        let Some(handles) = decoder.shared_handles() else {
+            eprintln!("跳过：这块显卡不能共享解码画面");
+            return;
+        };
+        let params = Params::default();
+        let composer = compose::Composer::fit(params.canvas((320, 240)), (320, 240), &params);
+        let mut frames = gpu::GpuFrames::new(context.clone(), &composer, (320, 240)).unwrap();
+        frames.import_shared(&handles).unwrap();
+        let mut uploaded = gpu::GpuFrames::new(context, &composer, (320, 240)).unwrap();
+        let plan = Plan {
+            views: vec![camera::View { center: (150.0, 110.0), scale: 1.4 }],
+            spotlight: None,
+            marks: Vec::new(),
+            cursor: None,
+            keys: None,
+        };
+        let mut compared = 0;
+        while let Some(packet) = decoder.next().unwrap() {
+            let Packet::Shared { frame, .. } = packet else { continue };
+            let nv12 = frame.read_nv12().unwrap();
+            let (mut zero_copy, mut expected) = (Vec::new(), Vec::new());
+            // 共享帧要等 GPU 读完（finish）才能释放，和导出时一样。
+            let source = SourceFrame::Shared(frame);
+            frames.submit(&[], &plan, &source, snap_gpu::Output::Bgra).unwrap();
+            frames.finish(&mut zero_copy).unwrap();
+            drop(source);
+            uploaded.submit(&[], &plan, &SourceFrame::Nv12(nv12), snap_gpu::Output::Bgra).unwrap();
+            uploaded.finish(&mut expected).unwrap();
+            assert!(zero_copy == expected, "第 {compared} 帧零拷贝合成与上传路径不一致");
+            compared += 1;
+        }
+        assert!(compared >= 25, "共享帧数 {compared}，应超过纹理池张数且接近 30");
     }
 
     #[cfg(windows)]
@@ -1583,7 +1658,7 @@ mod tests {
                             println!(
                                 "{name}@{fps} {:<4} {:<2} {speed:>5.2}x realtime | decode {:>5.2} compose {:>6.2} (gpu wait {:>5.2}) convert {:>5.2} encode {:>5.2} ms/frame | uploads {:.1} readbacks {:.1} cpu copies {:.1} /frame | peak {:.0} MB | {} {}",
                                 if r.gpu_frames > 0 { "gpu" } else { "cpu" },
-                                if r.hardware_decode { "hw" } else { "sw" },
+                                if r.zero_copy { "zc" } else if r.hardware_decode { "hw" } else { "sw" },
                                 if r.decoded_frames == 0 { 0.0 } else { r.decode_millis / r.decoded_frames as f64 },
                                 r.per_frame(r.compose_millis),
                                 if r.gpu_frames == 0 { 0.0 } else { r.gpu_wait_millis / r.gpu_frames as f64 },
