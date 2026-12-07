@@ -87,7 +87,8 @@ impl Context {
         }))
         .map_err(|e| GpuError(format!("没有可用的 GPU 适配器：{e}")))?;
         let info = adapter.get_info();
-        let software = info.device_type == wgpu::DeviceType::Cpu;
+        // Microsoft（0x1414）适配器即 WARP / Basic Render Driver，按软件适配器处理。
+        let software = info.device_type == wgpu::DeviceType::Cpu || info.vendor == 0x1414;
         let summary = AdapterSummary { name: info.name.clone(), backend: format!("{:?}", info.backend), software };
         if software && !options.allow_software {
             return Err(GpuError(format!("只有软件适配器（{}），不使用 GPU 合成。", info.name)));

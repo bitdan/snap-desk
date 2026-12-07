@@ -223,9 +223,9 @@ mod tests {
     };
     use std::mem::MaybeUninit;
 
-    /// 没有任何适配器（如没有 Vulkan 的 Linux CI）时跳过；测试允许软件适配器（Windows 的 WARP）。
+    /// 没有硬件适配器（无 GPU 的 CI）时跳过：Windows CI 的 WARP 在 DX12 下会访问冲突使整个测试进程崩溃。
     fn test_context() -> Option<Arc<Context>> {
-        match Context::new(ContextOptions { allow_software: true }) {
+        match Context::new(ContextOptions { allow_software: false }) {
             Ok(context) => Some(context),
             Err(error) => {
                 eprintln!("跳过 GPU 测试：{error}");
