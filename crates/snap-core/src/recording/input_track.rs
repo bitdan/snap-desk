@@ -1,5 +1,5 @@
-//! 美化录制的键盘与滚轮轨道：录制时只记录快捷键提示的文字与滚轮转动（不画进画面），保存为视频旁的
-//! `.input` 文件；美化导出时按键提示画在成片角落、滚轮提示画在滚动处，都不会被镜头缩放裁掉。
+//! 美化录制的键盘与滚轮轨道：录制时只记录快捷键提示的文字与滚轮转动（不画进画面），保存为这段录像的
+//! 输入轨道（位置见 `sidecar`）；美化导出时按键提示画在成片角落、滚轮提示画在滚动处，都不会被镜头缩放裁掉。
 //! 快捷键只在录屏设置开启“按键提示”时记录，普通文字输入本来就不会产生提示（见 `input`）。
 use super::config::{InputEffects, KeyPosition};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,9 @@ pub struct InputTrack {
     pub wheels: Vec<WheelTurn>,
 }
 
-/// 视频旁的输入文件：`录屏.mp4` → `录屏.input`。
+/// 读取这段录像的输入轨道用的路径（见 [`super::sidecar`]）。
 pub fn sidecar_path(video: &Path) -> PathBuf {
-    video.with_extension("input")
+    super::sidecar::read_path(video, super::sidecar::Kind::Input)
 }
 
 /// 录制时收集的原始输入（源时刻，单位 100 ns；滚轮位置为虚拟桌面物理像素）。
@@ -125,8 +125,7 @@ mod tests {
         assert_eq!(track.keys, vec![KeyPress { t_ms: 0, label: "CTRL+C".into() }, KeyPress { t_ms: 800, label: "CTRL+V".into() }]);
         assert_eq!(track.wheels, vec![WheelTurn { t_ms: 100, x: 10, y: 20, delta: 120 }], "画面外与暂停中的滚动丢弃");
         let dir = tempfile::tempdir().unwrap();
-        let path = sidecar_path(&dir.path().join("录屏.mp4"));
-        assert_eq!(path.file_name().unwrap(), "录屏.input");
+        let path = dir.path().join("录屏.input");
         track.write(&path).unwrap();
         assert_eq!(InputTrack::read(&path).unwrap(), track);
         let style = InputTrack::key_style(24, 800, KeyPosition::TopLeft);
