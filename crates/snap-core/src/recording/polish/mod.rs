@@ -19,6 +19,7 @@ use super::{
     decoder::{Decoder, Packet},
     encoder,
     frame::BgraImage,
+    sidecar,
 };
 use crate::capture::Rect;
 use serde::{Deserialize, Serialize};
@@ -89,7 +90,7 @@ pub enum Background {
 /// 点击光圈等键鼠特效的默认颜色：左键、右键、双击。
 pub const DEFAULT_CLICK_COLORS: [[u8; 3]; 3] = [[0x40, 0xa0, 0xff], [0xff, 0x70, 0x50], [0xbe, 0x64, 0xff]];
 
-/// 美化参数；由美化窗口调整，随视频保存为 `原名.polish.json`（见 [`Params::load`]）。
+/// 美化参数；由美化窗口调整，保存在这段录像的编辑数据里（见 [`Params::load`]）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Params {
@@ -144,6 +145,8 @@ pub struct Params {
     pub trim_end_ms: Option<f64>,
     /// 手动编辑过的缩放片段；None 表示按点击自动生成。
     pub regions: Option<Vec<zoom::Region>>,
+    /// 导出成功后把原片移到回收站，这段录像的编辑数据一并删除。
+    pub delete_original: bool,
 }
 
 impl Default for Params {
@@ -181,14 +184,15 @@ impl Default for Params {
             trim_start_ms: 0.0,
             trim_end_ms: None,
             regions: None,
+            delete_original: false,
         }
     }
 }
 
 impl Params {
-    /// 视频旁的参数文件：`录屏.mp4` → `录屏.polish.json`。
+    /// 读取这段录像参数用的路径（见 [`sidecar`]）。
     pub fn path(video: &Path) -> PathBuf {
-        video.with_extension("polish.json")
+        sidecar::read_path(video, sidecar::Kind::Params)
     }
 
     /// 读取保存的参数；不存在或损坏时用默认值。数值逐项夹到合法范围。
@@ -202,7 +206,11 @@ impl Params {
 
     pub fn save(&self, video: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(Self::path(video), bytes).map_err(|_| "无法保存美化参数。".to_string())
+        let path = sidecar::write_path(video, sidecar::Kind::Params).map_err(|_| "无法保存美化参数。".to_string())?;
+        std::fs::write(path, bytes).map_err(|_| "无法保存美化参数。".to_string())?;
+        // 旧版写在视频旁的参数文件已迁到新位置。
+        sidecar::remove_legacy(video, sidecar::Kind::Params);
+        Ok(())
     }
 
     /// 作为新录像默认值的部分：去掉只属于这段录像的裁剪与手动缩放片段。
@@ -996,7 +1004,7 @@ mod tests {
             raw(i64::from(seconds) * 1000 - 20, 200, 150, 0),
         ];
         let arrow = CursorShape { width: 8, height: 8, hotspot: (0, 0), rgba: [255, 255, 255, 255].repeat(64) };
-        Track::build(&samples, vec![arrow], size, (0, 0), Some).write(&sidecar_path(&video)).unwrap();
+        Track::build(&samples, vec![arrow], size, (0, 0), Some).write(&sidecar::write_path(&video, sidecar::Kind::Cursor).unwrap()).unwrap();
         video
     }
 
@@ -1154,7 +1162,7 @@ mod tests {
         if std::env::var_os("SNAP_DESK_POLISH_REGIONS_ONLY").is_some() {
             return;
         }
-        // 使用视频旁保存的参数（没有时为默认值），便于对比不同设置。
+        // 使用这段录像保存的参数（没有时为默认值），便于对比不同设置。
         let output = export(&video, &Params::load(&video), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}).unwrap();
         println!("polished: {}", output.display());
     }
@@ -1256,20 +1264,25 @@ mod tests {
     }
 
     #[test]
-    fn params_round_trip_next_to_video_and_are_sanitized() {
+    fn params_round_trip_and_are_sanitized() {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("录屏.mp4");
-        assert_eq!(Params::path(&video).file_name().unwrap(), "录屏.polish.json");
         assert_eq!(Params::load(&video), Params::default(), "没有文件时用默认值");
+        // 旧版写在视频旁的参数：能读取，保存后迁走。
+        let legacy = dir.path().join("录屏.polish.json");
+        std::fs::write(&legacy, r#"{"zoomScale": 2.0}"#).unwrap();
+        assert_eq!(Params::load(&video).zoom_scale, 2.0);
         let edited = vec![zoom::Region { start_ms: 100.0, end_ms: 900.0, focus: (10.0, 20.0), scale: 2.5 }];
         let custom = Params { zoom_scale: 2.5, background: Background::Solid([1, 2, 3]), ripple: false, regions: Some(edited), ..Params::default() };
         custom.save(&video).unwrap();
+        assert!(!legacy.exists(), "保存后旧文件删除");
         assert_eq!(Params::load(&video), custom);
         std::fs::write(Params::path(&video), r#"{"padding": 9.0, "cursorScale": -1}"#).unwrap();
         let clamped = Params::load(&video);
         assert_eq!((clamped.padding, clamped.cursor_scale), (0.25, 0.5));
         std::fs::write(Params::path(&video), b"not json").unwrap();
         assert_eq!(Params::load(&video), Params::default(), "损坏时用默认值");
+        sidecar::remove(&video);
     }
 
     /// 预览与导出共用绘制：同一时刻的预览帧与成品解码出的帧只差编码损失。
@@ -1310,7 +1323,7 @@ mod tests {
         let video = sample_recording(dir.path(), (320, 240), 30, 1);
         assert_eq!(recorded_input(&video), None, "没有输入文件");
         let raw = input_track::Collected { keys: vec![(1_000_000, "CTRL+S".into())], wheels: vec![(1_000_000, (100, 120), 120)] };
-        InputTrack::build(&raw, KeyPosition::BottomRight, (320, 240), (0, 0), Some).write(&input_track::sidecar_path(&video)).unwrap();
+        InputTrack::build(&raw, KeyPosition::BottomRight, (320, 240), (0, 0), Some).write(&sidecar::write_path(&video, sidecar::Kind::Input).unwrap()).unwrap();
         assert_eq!(recorded_input(&video).map(|input| input.position), Some(KeyPosition::BottomRight));
         let params = Params { zoom: false, padding: 0.0, effect_duration_ms: 800, ..Params::default() };
         let shown = preview(&video, &params, 500.0).unwrap();

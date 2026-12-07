@@ -143,6 +143,7 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
     cx.default_global::<Running>().0 = Some(handle);
     log::info!("event=gpui.polish_started");
     let started = std::time::Instant::now();
+    let delete_original = params.delete_original;
     let job = {
         let (video, progress, cancel) = (video.clone(), progress.clone(), cancel.clone());
         cx.background_executor().spawn(async move {
@@ -173,6 +174,19 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
             match result {
                 Ok(output) => {
                     log::info!("event=gpui.polish_finished elapsed_ms={}", started.elapsed().as_millis());
+                    if delete_original {
+                        match snap_core::trash::move_to_trash(&video) {
+                            Ok(()) => {
+                                snap_core::recording::sidecar::remove(&video);
+                                log::info!("event=gpui.polish_original_trashed");
+                            }
+                            Err(error) => {
+                                crate::logging::event("gpui.polish_trash_failed").message(&error).warn();
+                                crate::toast::show(cx, "导出完成，原片未能移到回收站，已保留", output);
+                                return;
+                            }
+                        }
+                    }
                     crate::toast::show(cx, "导出完成，单击在文件夹中显示", output);
                 }
                 Err(_) if cancelled => log::info!("event=gpui.polish_cancelled"),

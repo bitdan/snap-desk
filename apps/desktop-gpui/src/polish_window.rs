@@ -1,8 +1,8 @@
 //! 美化窗口：美化录制完成后打开，左侧预览任意时刻的成品画面，右侧调整缩放、背景、外框与光标效果，
-//! 确认后导出（参数随视频保存为 `原名.polish.json`，再次打开时恢复）。
+//! 确认后导出（参数存进这段录像的编辑数据，再次打开时恢复）。
 //!
 //! 右侧设置按类别分页：最右侧一列图标（缩放、外观、光标）切换，每次只展开一类；“光标”页还有键鼠特效
-//! （点击光圈、移动尾迹、拖动轨迹、滚轮与按键提示，及尺寸、时长、颜色；滚轮与快捷键记在视频旁的 `.input`
+//! （点击光圈、移动尾迹、拖动轨迹、滚轮与按键提示，及尺寸、时长、颜色；滚轮与快捷键记在录像的输入轨道
 //! 文件，按键提示画在成品角落）。第一次打开时特效沿用录屏设置里的选择；下方固定导出区，
 //! 在导出按钮旁选择 MP4 或 GIF（美化录制一律录 MP4，录制前不再区分格式）。
 //!
@@ -265,6 +265,11 @@ impl PolishWindow {
         }
         if let Err(error) = self.params.save(&self.video) {
             crate::logging::event("gpui.polish_params_save_failed").message(&error).warn();
+        }
+        // 只改了导出后是否删除原片：画面不变，不必重画预览。
+        if Params { delete_original: self.params.delete_original, ..before.clone() } == self.params {
+            cx.notify();
+            return;
         }
         let zoom_changed = (before.zoom, before.zoom_scale, &before.regions) != (self.params.zoom, self.params.zoom_scale, &self.params.regions);
         if self.playing.is_some() {
@@ -1206,6 +1211,10 @@ impl Render for PolishWindow {
             .gap(px(8.0))
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(self.t("导出格式")))
             .child(formats)
+            .child(row().child(
+                chip("delete-original", self.t("导出后把原片移到回收站"), p.delete_original)
+                    .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.change(cx, |p| p.delete_original = !p.delete_original))),
+            ))
             .children(self.loading.then(|| div().text_xs().text_color(rgb(c.muted)).child(self.t("正在生成预览…"))))
             .child(
                 div()

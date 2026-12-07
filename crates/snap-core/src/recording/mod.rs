@@ -24,6 +24,7 @@ mod pipeline;
 pub mod polish;
 pub mod preferences;
 pub mod refresh;
+pub mod sidecar;
 pub mod stats;
 pub mod timeline;
 #[cfg(test)]

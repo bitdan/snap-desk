@@ -80,6 +80,8 @@ fn main() {
             return;
         }
         updater::initialize(cx);
+        // 清掉已删除录像的编辑数据（光标轨道、编辑参数等）。
+        snap_core::recording::sidecar::prune_in_background();
         // Linux 桌面能力探测含 D-Bus 往返，启动时后台预热，设置页读取时不必等待。
         #[cfg(target_os = "linux")]
         snap_core::desktop_support::warm_up();

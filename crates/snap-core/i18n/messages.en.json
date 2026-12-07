@@ -1529,6 +1529,8 @@
   "单击取消": "Click to cancel",
   "导出完成，单击在文件夹中显示": "Exported, click to show in folder",
   "导出失败，单击查看原录屏": "Export failed, click to show the original",
+  "导出完成，原片未能移到回收站，已保留": "Exported. The original could not be moved to the trash and was kept",
+  "导出后把原片移到回收站": "Move the original to the trash after export",
   "录屏编辑": "Recording editor",
   "设为默认": "Set as default",
   "已是默认": "Default",

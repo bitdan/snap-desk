@@ -1,7 +1,7 @@
 //! 录屏流水线：帧采集、有界编码队列、音频提交和最终发布。
 use super::{
     audio, capture, compositor, config::RecorderConfig, cursor_sampler, cursor_track, encoder, err, frame, frame::QueuedFrame,
-    input, input_track, measured_capture, output, stats, timeline, Host, Phase, RecordingState,
+    input, input_track, measured_capture, output, sidecar, stats, timeline, Host, Phase, RecordingState,
 };
 use std::{
     fs,
@@ -575,7 +575,7 @@ fn collect_input(
     }
 }
 
-/// 把快捷键提示与滚轮写成视频旁的输入文件。失败只记日志：美化窗口没有它时不显示按键与滚轮提示。
+/// 把快捷键提示与滚轮写进这段录像的编辑数据。失败只记日志：美化窗口没有它时不显示按键与滚轮提示。
 fn write_input_track(
     id: u64,
     config: &RecorderConfig,
@@ -593,13 +593,14 @@ fn write_input_track(
         offset,
         |source| clock.project_audio(source),
     );
-    match track.write(&input_track::sidecar_path(std::path::Path::new(video))) {
+    let path = sidecar::write_path(std::path::Path::new(video), sidecar::Kind::Input);
+    match path.and_then(|path| track.write(&path)) {
         Ok(()) => log::info!("event=recording.input_track_saved module=recording op=rec-{id} keys={} wheels={}", track.keys.len(), track.wheels.len()),
         Err(_) => log::warn!("event=recording.input_track_failed module=recording op=rec-{id}"),
     }
 }
 
-/// 把光标样本写成视频旁的轨道文件。失败只记日志：视频已经发布，美化导出时再提示缺少轨道。
+/// 把光标样本写进这段录像的编辑数据。失败只记日志：视频已经发布，美化导出时再提示缺少轨道。
 fn write_cursor_track(
     id: u64,
     config: &RecorderConfig,
@@ -621,8 +622,8 @@ fn write_cursor_track(
         offset,
         |source| clock.project_audio(source),
     );
-    let path = cursor_track::sidecar_path(std::path::Path::new(video));
-    match track.write(&path) {
+    let path = sidecar::write_path(std::path::Path::new(video), sidecar::Kind::Cursor);
+    match path.and_then(|path| track.write(&path)) {
         Ok(()) => log::info!(
             "event=recording.cursor_track_saved module=recording op=rec-{id} samples={} records={} shapes={} breaks={}",
             collected.samples.len(),
