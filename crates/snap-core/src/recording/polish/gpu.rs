@@ -3,7 +3,7 @@
 //! CPU 合成器（[`super::compose::Composer`]）仍是像素基准：底图（背景 + 阴影）由它算好后整张上传，
 //! 视野、聚光、特效与光标在着色器里按同一公式绘制，按键提示在 CPU 上栅格化成叠加层、内容变化时才上传。
 //! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
-use super::{compose::Composer, KeyHints, Plan, PlanMark};
+use super::{compose::Composer, KeyHints, Plan, PlanMark, SourceFrame};
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
 use std::sync::{Arc, Mutex};
@@ -107,7 +107,7 @@ impl GpuFrames {
         output: Output,
         out: &mut Vec<u8>,
     ) -> Result<snap_gpu::FrameStats, String> {
-        self.submit(shapes, plan, image, output)?;
+        self.submit(shapes, plan, &SourceFrame::Bgra(image.clone()), output)?;
         self.finish(out)
     }
 
@@ -124,8 +124,9 @@ impl GpuFrames {
     }
 
     /// 提交一帧的合成，不等待 GPU。
-    pub fn submit(&mut self, shapes: &[CursorShape], plan: &Plan, image: &BgraImage, output: Output) -> Result<(), String> {
-        let source = (f64::from(image.width), f64::from(image.height));
+    pub fn submit(&mut self, shapes: &[CursorShape], plan: &Plan, frame: &SourceFrame, output: Output) -> Result<(), String> {
+        let (width, height) = frame.size();
+        let source = (f64::from(width), f64::from(height));
         self.views.clear();
         self.views.extend(plan.views.iter().map(|view| view.rect(source)));
         self.marks.clear();
@@ -167,15 +168,22 @@ impl GpuFrames {
             None => false,
         };
         let frame = snap_gpu::FrameDesc {
-            source_bgra: &image.data,
+            source: match frame {
+                SourceFrame::Bgra(image) => snap_gpu::Source::Bgra(&image.data),
+                SourceFrame::Nv12(nv12) => snap_gpu::Source::Nv12 {
+                    data: &nv12.data,
+                    stride: u32::try_from(nv12.stride).map_err(|_| "NV12 行宽超出范围。".to_string())?,
+                    rows: u32::try_from(nv12.rows).map_err(|_| "NV12 行数超出范围。".to_string())?,
+                },
+            },
             views: &self.views,
             spotlight: plan.spotlight.map(|(center, radius, strength)| snap_gpu::Spotlight { center, radius, strength }),
             marks: &self.marks,
             cursor,
             overlay,
         };
-        self.compositor.submit(&frame, output).map_err(|e| e.to_string())?;
-        COPIES.gpu_upload(image.data.len());
+        let stats = self.compositor.submit(&frame, output).map_err(|e| e.to_string())?;
+        COPIES.gpu_upload(stats.upload_bytes as usize);
         Ok(())
     }
 
@@ -366,10 +374,11 @@ mod tests {
             })
             .collect();
         for (plan, image) in &inputs {
-            frames.submit(&shapes, plan, image, Output::Nv12).unwrap();
+            frames.submit(&shapes, plan, &SourceFrame::Bgra(image.clone()), Output::Nv12).unwrap();
         }
         assert_eq!(frames.in_flight(), snap_gpu::FRAMES_IN_FLIGHT);
-        assert!(frames.submit(&shapes, &inputs[0].0, &inputs[0].1, Output::Nv12).is_err(), "在途帧已满时应拒绝提交");
+        let extra = SourceFrame::Bgra(inputs[0].1.clone());
+        assert!(frames.submit(&shapes, &inputs[0].0, &extra, Output::Nv12).is_err(), "在途帧已满时应拒绝提交");
         for want in &expected {
             let mut out = Vec::new();
             frames.finish(&mut out).unwrap();
@@ -377,6 +386,39 @@ mod tests {
         }
         assert_eq!(frames.in_flight(), 0);
         assert!(frames.finish(&mut Vec::new()).is_err(), "没有在途帧时应返回错误");
+    }
+
+    #[test]
+    fn nv12_source_converts_on_the_gpu_exactly_like_the_cpu_decoder() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let (w, h) = (source.width as usize, source.height as usize);
+        let mut tight = vec![0u8; w * h * 3 / 2];
+        // 已初始化的 u8 可以安全视为 MaybeUninit<u8>。
+        let target = unsafe { std::slice::from_raw_parts_mut(tight.as_mut_ptr().cast::<MaybeUninit<u8>>(), tight.len()) };
+        crate::recording::encoder::pixels_for_tests::nv12_into(&source, target).unwrap();
+        // 模拟解码器的行宽对齐与补高：行宽 +20、多 8 行，补齐部分填杂值，不得出现在画面里。
+        let (stride, rows) = (w + 20, h + 8);
+        let mut data = vec![0x5au8; stride * (rows + rows / 2)];
+        for y in 0..h {
+            data[y * stride..y * stride + w].copy_from_slice(&tight[y * w..(y + 1) * w]);
+        }
+        for y in 0..h / 2 {
+            let from = w * h + y * w;
+            data[stride * rows + y * stride..][..w].copy_from_slice(&tight[from..from + w]);
+        }
+        let nv12 = crate::recording::decoder::Nv12Frame::new(data, stride, rows, source.width, source.height).unwrap();
+        let converted = nv12.to_bgra().unwrap();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        let mut from_bgra = Vec::new();
+        frames.submit(&shapes, &plan, &SourceFrame::Bgra(converted), Output::Bgra).unwrap();
+        frames.finish(&mut from_bgra).unwrap();
+        let mut from_nv12 = Vec::new();
+        frames.submit(&shapes, &plan, &SourceFrame::Nv12(nv12), Output::Bgra).unwrap();
+        frames.finish(&mut from_nv12).unwrap();
+        assert_eq!(from_bgra.len(), from_nv12.len());
+        let mismatched = from_bgra.iter().zip(&from_nv12).filter(|(a, b)| a != b).count();
+        assert_eq!(mismatched, 0, "GPU 上的 NV12 转换与 CPU 解码转换不一致的字节数");
     }
 
     #[test]
