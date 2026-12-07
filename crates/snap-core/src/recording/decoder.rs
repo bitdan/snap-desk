@@ -13,6 +13,8 @@ pub enum Packet {
     Video { pts: i64, image: BgraImage },
     /// 未转换的 NV12 画面，只在 [`DecodeOptions::nv12`] 时（Windows）返回；`pts` 为 100 ns。
     Nv12 { pts: i64, frame: Nv12Frame },
+    /// 留在显存里的画面（共享 NV12 纹理池中的一张），只在 [`DecodeOptions::gpu_adapter`] 时（Windows）返回。
+    Shared { pts: i64, frame: SharedFrame },
     /// 交错立体声 i16，按到达顺序连续拼接（录制产物的音轨本身连续）。
     Audio { samples: Vec<i16> },
 }
@@ -24,6 +26,35 @@ pub struct DecodeOptions {
     pub hardware: bool,
     /// Windows：视频以 [`Packet::Nv12`] 返回，不在 CPU 上转 BGRA。其他平台忽略，仍返回 BGRA。
     pub nv12: bool,
+    /// Windows 零拷贝：GPU 合成所在适配器的 LUID。硬件解码在这块显卡上进行，画面复制进共享纹理池，
+    /// 以 [`Packet::Shared`] 返回，不回读到内存；共享失败时退回 NV12 / BGRA。其他平台忽略。
+    pub gpu_adapter: Option<i64>,
+}
+
+/// 共享纹理池的 NT 句柄（Windows），交给 GPU 合成器导入；句柄随解码器关闭。
+#[cfg(windows)]
+pub use platform::{SharedFrame, SharedHandles};
+
+/// 其他平台没有共享画面，这两个类型无法构造。
+#[cfg(not(windows))]
+pub enum SharedFrame {}
+#[cfg(not(windows))]
+pub enum SharedHandles {}
+
+#[cfg(not(windows))]
+impl SharedFrame {
+    pub fn slot(&self) -> usize {
+        match *self {}
+    }
+    pub fn visible(&self) -> (u32, u32) {
+        match *self {}
+    }
+    pub fn fence_value(&self) -> u64 {
+        match *self {}
+    }
+    pub fn read_nv12(&self) -> Result<Nv12Frame, String> {
+        match *self {}
+    }
 }
 
 /// 解码帧原样的 NV12（BT.601 有限范围）：可见画面为左上角 `width × height`（录制尺寸），
@@ -79,6 +110,18 @@ impl Decoder {
         Ok(Self { inner, skip_before: i64::MIN })
     }
 
+    /// 共享纹理池（[`DecodeOptions::gpu_adapter`] 且创建成功时）；之后的画面以 [`Packet::Shared`] 返回。
+    pub fn shared_handles(&self) -> Option<SharedHandles> {
+        #[cfg(windows)]
+        {
+            self.inner.shared_handles()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// 实际是否在用硬件解码（要求了但设备不可用时为 false）。
     pub fn hardware(&self) -> bool {
         #[cfg(windows)]
@@ -109,7 +152,7 @@ impl Decoder {
     pub fn next(&mut self) -> Result<Option<Packet>, String> {
         loop {
             match self.inner.next()? {
-                Some(Packet::Video { pts, .. } | Packet::Nv12 { pts, .. }) if pts < self.skip_before => continue,
+                Some(Packet::Video { pts, .. } | Packet::Nv12 { pts, .. } | Packet::Shared { pts, .. }) if pts < self.skip_before => continue,
                 other => return Ok(other),
             }
         }
@@ -171,16 +214,198 @@ pub fn nv12_to_bgra(data: &[u8], stride: usize, rows: usize, width: u32, height:
 #[cfg(windows)]
 mod platform {
     use super::{nv12_to_bgra, DecodeOptions, Nv12Frame, Packet};
-    use std::{marker::PhantomData, path::Path, rc::Rc};
+    use std::{
+        marker::PhantomData,
+        path::Path,
+        rc::Rc,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc, Arc, Mutex,
+        },
+    };
     use windows::{
-        core::{Interface, HSTRING},
+        core::{Interface, HSTRING, PCWSTR},
         Win32::{
-            Foundation::{E_FAIL, HMODULE},
-            Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
+            Foundation::{CloseHandle, E_FAIL, GENERIC_ALL, HANDLE, HMODULE, LUID},
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
+                Direct3D11::*,
+                Dxgi::{
+                    Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+                    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1, DXGI_SHARED_RESOURCE_READ,
+                    DXGI_SHARED_RESOURCE_WRITE,
+                },
+            },
             Media::MediaFoundation::*,
             System::Com::*,
         },
     };
+
+    /// 共享纹理池的张数：解码线程到合成线程的队列（3）+ 合成线程正在处理的帧（1）+ GPU 在途帧（3）
+    /// + 解码线程正在写的一张，再留两张余量。用满时解码线程等合成线程释放。
+    const SHARED_SLOTS: usize = 10;
+
+    fn failed() -> windows::core::Error {
+        windows::core::Error::from_hresult(E_FAIL)
+    }
+
+    /// 解码器 D3D11 设备上的共享 NV12 纹理池与共享围栏：解码帧在显存里复制进空闲的一张，推进围栏，
+    /// GPU 合成器（DX12）等围栏后直接采样；画面用完（合成器取回这一帧）后编号回到空闲队列。
+    struct SharedPool {
+        context: ID3D11DeviceContext4,
+        device: ID3D11Device,
+        fence: ID3D11Fence,
+        fence_handle: HANDLE,
+        textures: Vec<ID3D11Texture2D>,
+        handles: Vec<HANDLE>,
+        /// 纹理尺寸（录制尺寸补到偶数）与可见画面尺寸。
+        size: (u32, u32),
+        visible: (u32, u32),
+        next_value: AtomicU64,
+        free: Mutex<mpsc::Sender<usize>>,
+        /// CPU 回退时回读用的暂存纹理，第一次需要时创建。
+        staging: Mutex<Option<ID3D11Texture2D>>,
+    }
+
+    // SAFETY: D3D11 设备与围栏是自由线程的；立即上下文在创建设备后开启了多线程保护（ID3D11Multithread），
+    // 解码线程的复制与合成线程的回读由运行时串行化；句柄只在 Drop 时关闭。
+    unsafe impl Send for SharedPool {}
+    unsafe impl Sync for SharedPool {}
+
+    impl Drop for SharedPool {
+        fn drop(&mut self) {
+            unsafe {
+                for handle in &self.handles {
+                    let _ = CloseHandle(*handle);
+                }
+                let _ = CloseHandle(self.fence_handle);
+            }
+        }
+    }
+
+    /// 共享纹理池的句柄，交给 GPU 合成器导入；解码器（及其上的画面）存活期间有效。
+    pub struct SharedHandles {
+        pub fence: HANDLE,
+        pub textures: Vec<HANDLE>,
+        /// 纹理尺寸（偶数）。
+        pub size: (u32, u32),
+        _pool: Arc<SharedPool>,
+    }
+
+    // SAFETY: NT 句柄在整个进程内有效，可在任何线程使用；池由 Arc 持有，句柄不会提前关闭。
+    unsafe impl Send for SharedHandles {}
+
+    /// 共享纹理池里的一帧；释放时编号回到空闲队列。合成器必须在 GPU 读完后才释放它。
+    pub struct SharedFrame {
+        pool: Arc<SharedPool>,
+        slot: usize,
+        value: u64,
+    }
+
+    impl SharedFrame {
+        pub fn slot(&self) -> usize {
+            self.slot
+        }
+
+        /// 可见画面尺寸（录制尺寸）。
+        pub fn visible(&self) -> (u32, u32) {
+            self.pool.visible
+        }
+
+        /// 解码端复制完成时共享围栏的值；GPU 等到它再读这一张。
+        pub fn fence_value(&self) -> u64 {
+            self.value
+        }
+
+        /// 回读成 NV12（GPU 合成不可用或失败时的回退），经过一次显存到内存的复制。
+        pub fn read_nv12(&self) -> Result<Nv12Frame, String> {
+            let pool = &self.pool;
+            let mut staging = pool.staging.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                if staging.is_none() {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: pool.size.0,
+                        Height: pool.size.1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut texture = None;
+                    pool.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(native_error)?;
+                    *staging = texture;
+                }
+                let target = staging.as_ref().ok_or("无法创建回读纹理。")?;
+                pool.context.CopyResource(target, &pool.textures[self.slot]);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                pool.context.Map(target, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(native_error)?;
+                // NV12 暂存纹理映射后 UV 平面紧接在 Y 平面（Height 行）之后，行距相同。
+                let (pitch, rows) = (mapped.RowPitch as usize, pool.size.1 as usize);
+                let len = pitch * (rows + rows / 2);
+                let data = if mapped.pData.is_null() { Vec::new() } else { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len).to_vec() };
+                pool.context.Unmap(target, 0);
+                crate::recording::stats::COPIES.gpu_readback(data.len());
+                Nv12Frame::new(data, pitch, rows, pool.visible.0, pool.visible.1)
+            }
+        }
+    }
+
+    impl Drop for SharedFrame {
+        fn drop(&mut self) {
+            let _ = self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).send(self.slot);
+        }
+    }
+
+    /// 在解码器的设备上创建共享纹理池与围栏，返回池与空闲编号的接收端。
+    unsafe fn shared_pool(device: &ID3D11Device, visible: (u32, u32)) -> windows::core::Result<(Arc<SharedPool>, mpsc::Receiver<usize>)> {
+        let size = ((visible.0 + 1) & !1, (visible.1 + 1) & !1);
+        let context: ID3D11DeviceContext4 = device.GetImmediateContext()?.cast()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        device.cast::<ID3D11Device5>()?.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence)?;
+        let fence = fence.ok_or_else(failed)?;
+        let fence_handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+        };
+        let (free_tx, free_rx) = mpsc::channel();
+        let mut pool = SharedPool {
+            context,
+            device: device.clone(),
+            fence,
+            fence_handle,
+            textures: Vec::with_capacity(SHARED_SLOTS),
+            handles: Vec::with_capacity(SHARED_SLOTS),
+            size,
+            visible,
+            next_value: AtomicU64::new(0),
+            free: Mutex::new(free_tx),
+            staging: Mutex::new(None),
+        };
+        for slot in 0..SHARED_SLOTS {
+            let mut texture = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.ok_or_else(failed)?;
+            let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
+            // 句柄先记进池里，后面任何一步失败时由池的 Drop 关闭。
+            pool.handles.push(texture.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, PCWSTR::null())?);
+            pool.textures.push(texture);
+            pool.free.lock().unwrap_or_else(|e| e.into_inner()).send(slot).map_err(|_| failed())?;
+        }
+        Ok((Arc::new(pool), free_rx))
+    }
 
     fn native_error(error: windows::core::Error) -> String {
         format!("无法读取录屏文件：{error}")
@@ -215,6 +440,8 @@ mod platform {
     pub struct Reader {
         // 字段按声明顺序释放：reader 必须先于设备管理器与 runtime。
         reader: IMFSourceReader,
+        /// 共享纹理池与空闲编号（零拷贝解码）；读取器释放后再释放。
+        shared: Option<(Arc<SharedPool>, mpsc::Receiver<usize>)>,
         _manager: Option<IMFDXGIDeviceManager>,
         /// 实际在用硬件解码。
         pub hardware: bool,
@@ -241,16 +468,27 @@ mod platform {
             unsafe {
                 let url = HSTRING::from(path.as_os_str());
                 // 硬件解码任何一步失败（没有 D3D11 视频设备、解码器不接受）都退回软件解码。
-                let hardware = options.hardware.then(|| hardware_reader(&url)).and_then(|attempt| match attempt {
+                let hardware = options.hardware.then(|| hardware_reader(&url, options.gpu_adapter)).and_then(|attempt| match attempt {
                     Ok(pair) => Some(pair),
                     Err(error) => {
                         log::info!("event=recording.decode_hardware_unavailable module=recording reason={error:?}");
                         None
                     }
                 });
-                let (reader, manager) = match hardware {
-                    Some((reader, manager)) => (reader, Some(manager)),
-                    None => (video_reader(&url, None).map_err(native_error)?, None),
+                let (reader, manager, device) = match hardware {
+                    Some((reader, manager, device)) => (reader, Some(manager), Some(device)),
+                    None => (video_reader(&url, None).map_err(native_error)?, None, None),
+                };
+                // 零拷贝：解码设备就在合成器的显卡上时建共享纹理池；失败时画面照常回读。
+                let shared = match (&device, options.gpu_adapter) {
+                    (Some((device, on_gpu_adapter)), Some(_)) if *on_gpu_adapter => match shared_pool(device, size) {
+                        Ok(pool) => Some(pool),
+                        Err(error) => {
+                            log::info!("event=recording.decode_shared_unavailable module=recording reason={error:?}");
+                            None
+                        }
+                    },
+                    _ => None,
                 };
                 // 没有音轨或无法转为 PCM 时只处理视频。
                 let audio = (|| -> windows::core::Result<()> {
@@ -275,6 +513,7 @@ mod platform {
                 let video_stream = video_index(&reader)?;
                 let mut this = Self {
                     reader,
+                    shared,
                     hardware: manager.is_some(),
                     _manager: manager,
                     nv12: options.nv12,
@@ -369,6 +608,11 @@ mod platform {
                 if video && pts < self.skip_before {
                     continue;
                 }
+                if video {
+                    if let Some(frame) = unsafe { self.share(&sample)? } {
+                        return Ok(Some(Packet::Shared { pts, frame }));
+                    }
+                }
                 let bytes = unsafe { contiguous(&sample)? };
                 if video {
                     let (_, rows, stride) = self.frame;
@@ -393,6 +637,32 @@ mod platform {
 
     }
 
+    impl Reader {
+        pub fn shared_handles(&self) -> Option<SharedHandles> {
+            let (pool, _) = self.shared.as_ref()?;
+            Some(SharedHandles { fence: pool.fence_handle, textures: pool.handles.clone(), size: pool.size, _pool: Arc::clone(pool) })
+        }
+
+        /// 把显存里的解码帧复制进一张空闲的共享纹理并推进围栏；样本不在显存（软件解码器）时返回 None。
+        /// 池用满时等合成线程释放一张。
+        unsafe fn share(&self, sample: &IMFSample) -> Result<Option<SharedFrame>, String> {
+            let Some((pool, free)) = self.shared.as_ref() else { return Ok(None) };
+            let buffer = sample.GetBufferByIndex(0).map_err(native_error)?;
+            let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() else { return Ok(None) };
+            let mut raw = std::ptr::null_mut();
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).map_err(native_error)?;
+            let texture = ID3D11Texture2D::from_raw(raw);
+            let index = dxgi.GetSubresourceIndex().map_err(native_error)?;
+            let slot = free.recv().map_err(|_| "共享纹理池已关闭。".to_string())?;
+            let frame = SharedFrame { pool: Arc::clone(pool), slot, value: pool.next_value.fetch_add(1, Ordering::Relaxed) + 1 };
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: pool.size.0, bottom: pool.size.1, back: 1 };
+            pool.context.CopySubresourceRegion(&pool.textures[slot], 0, 0, 0, 0, &texture, index, Some(&region));
+            pool.context.Signal(&pool.fence, frame.value).map_err(native_error)?;
+            pool.context.Flush();
+            Ok(Some(frame))
+        }
+    }
+
     /// 只选中视频流并要求 NV12 输出的 Source Reader；`attributes` 带硬件解码设置。
     unsafe fn video_reader(url: &HSTRING, attributes: Option<&IMFAttributes>) -> windows::core::Result<IMFSourceReader> {
         let reader = MFCreateSourceReaderFromURL(url, attributes)?;
@@ -405,12 +675,24 @@ mod platform {
         Ok(reader)
     }
 
+    /// 指定 LUID 的适配器；找不到时返回 None（改用默认显卡）。
+    unsafe fn adapter_by_luid(luid: i64) -> Option<IDXGIAdapter> {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        factory.EnumAdapterByLuid(LUID { LowPart: luid as u32, HighPart: (luid >> 32) as i32 }).ok()
+    }
+
     /// 用 D3D11 视频设备做硬件解码的 Source Reader；设备管理器须与读取器同生命周期。
-    unsafe fn hardware_reader(url: &HSTRING) -> windows::core::Result<(IMFSourceReader, IMFDXGIDeviceManager)> {
+    /// `adapter` 为 GPU 合成所在显卡的 LUID，返回的布尔值表示设备确实建在那块显卡上（可以共享纹理）。
+    unsafe fn hardware_reader(
+        url: &HSTRING,
+        adapter: Option<i64>,
+    ) -> windows::core::Result<(IMFSourceReader, IMFDXGIDeviceManager, (ID3D11Device, bool))> {
+        let adapter = adapter.and_then(|luid| adapter_by_luid(luid));
         let mut device = None;
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            // 指定适配器时驱动类型必须为 UNKNOWN。
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
@@ -431,7 +713,8 @@ mod platform {
         let attributes = attributes.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
         attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
         attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-        Ok((video_reader(url, Some(&attributes))?, manager))
+        let reader = video_reader(url, Some(&attributes))?;
+        Ok((reader, manager, (device, adapter.is_some())))
     }
 
     /// Source Reader 返回的是实际流下标；首个视频流下标在打开后固定。

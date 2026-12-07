@@ -4,6 +4,7 @@
 //! 视野、聚光、特效与光标在着色器里按同一公式绘制，按键提示在 CPU 上栅格化成叠加层、内容变化时才上传。
 //! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
 use super::{compose::Composer, KeyHints, Plan, PlanMark, SourceFrame};
+use crate::recording::decoder::SharedHandles;
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,19 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared::Untried);
 /// 环境变量 `SNAP_DESK_GPU=0` 关闭 GPU 合成（排查画面问题、对比性能）。
 pub fn enabled() -> bool {
     std::env::var_os("SNAP_DESK_GPU").is_none_or(|value| value != "0")
+}
+
+/// GPU 合成所在显卡的 LUID（Windows），解码器据此在同一块显卡上解码并共享画面。
+pub fn adapter_luid(context: &Context) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        context.adapter_luid()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = context;
+        None
+    }
 }
 
 /// 取共享设备；不可用时返回原因。
@@ -97,6 +111,18 @@ impl GpuFrames {
         self.compositor.context().adapter()
     }
 
+    /// 导入解码器的共享纹理池（Windows 零拷贝解码）；之后的共享帧不经过内存。
+    pub fn import_shared(&mut self, handles: &SharedHandles) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.compositor.import_shared_nv12(handles.fence, &handles.textures, handles.size).map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            match *handles {}
+        }
+    }
+
     /// 合成一帧并立即回读到 `out`（BGRA 或 NV12，紧密排列）；须没有在途帧。
     #[cfg(test)]
     pub fn render(
@@ -125,6 +151,15 @@ impl GpuFrames {
 
     /// 提交一帧的合成，不等待 GPU。
     pub fn submit(&mut self, shapes: &[CursorShape], plan: &Plan, frame: &SourceFrame, output: Output) -> Result<(), String> {
+        // 没有导入共享纹理池时，显存里的帧先回读成 NV12 再按上传路径处理。
+        let readback;
+        let frame = match frame {
+            SourceFrame::Shared(shared) if !self.compositor.has_shared() => {
+                readback = SourceFrame::Nv12(shared.read_nv12()?);
+                &readback
+            }
+            other => other,
+        };
         let (width, height) = frame.size();
         let source = (f64::from(width), f64::from(height));
         self.views.clear();
@@ -175,6 +210,7 @@ impl GpuFrames {
                     stride: u32::try_from(nv12.stride).map_err(|_| "NV12 行宽超出范围。".to_string())?,
                     rows: u32::try_from(nv12.rows).map_err(|_| "NV12 行数超出范围。".to_string())?,
                 },
+                SourceFrame::Shared(shared) => snap_gpu::Source::Shared { slot: shared.slot(), fence_value: shared.fence_value() },
             },
             views: &self.views,
             spotlight: plan.spotlight.map(|(center, radius, strength)| snap_gpu::Spotlight { center, radius, strength }),
