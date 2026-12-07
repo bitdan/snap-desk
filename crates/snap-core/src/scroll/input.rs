@@ -55,6 +55,65 @@ mod platform {
         static COPY_ACTIVE: Cell<bool> = const { Cell::new(true) };
         // 消费同一轮 C 的长按和释放，避免原应用复制正文覆盖长截图。
         static COPY_HELD: Cell<bool> = const { Cell::new(false) };
+        // 被滚动应用的进程；0 表示没找到，此时不按前台窗口过滤。
+        static TARGET_PID: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// 选区中心处最上层的外部窗口所属进程（跳过本程序的边框、预览和控制条）。
+    fn target_pid((left, top, right, bottom): (i64, i64, i64, i64)) -> u32 {
+        use windows::Win32::{
+            Foundation::RECT,
+            Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        };
+        let (x, y) = ((left + right) / 2, (top + bottom) / 2);
+        let own = std::process::id();
+        unsafe {
+            let mut hwnd = GetTopWindow(None).ok();
+            while let Some(current) = hwnd {
+                let mut pid = 0;
+                GetWindowThreadProcessId(current, Some(&mut pid));
+                let mut rect = RECT::default();
+                let mut cloaked = 0u32;
+                let hidden = DwmGetWindowAttribute(
+                    current,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && cloaked != 0;
+                if pid != own
+                    && IsWindowVisible(current).as_bool()
+                    && !IsIconic(current).as_bool()
+                    && !hidden
+                    && GetWindowRect(current, &mut rect).is_ok()
+                    && (i64::from(rect.left)..i64::from(rect.right)).contains(&x)
+                    && (i64::from(rect.top)..i64::from(rect.bottom)).contains(&y)
+                {
+                    return pid;
+                }
+                hwnd = GetWindow(current, GW_HWNDNEXT).ok();
+            }
+        }
+        0
+    }
+
+    /// Esc / Ctrl+C 只在前台是本程序或被滚动的应用时才算长截图的：其他截图工具的浮层
+    /// 或别的应用在前台时原样放行，不吞键，也不取消或结束滚动截图。
+    fn foreground_is_ours() -> bool {
+        let target = TARGET_PID.with(Cell::get);
+        if target == 0 {
+            return true;
+        }
+        let mut pid = 0;
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_invalid() {
+                return true;
+            }
+            GetWindowThreadProcessId(foreground, Some(&mut pid));
+        }
+        pid == target || pid == std::process::id()
     }
     unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && matches!(wparam.0 as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
@@ -91,7 +150,12 @@ mod platform {
         if COPY_HELD.with(Cell::get) {
             return true;
         }
-        if ESCAPE_ACTIVE.with(Cell::get) && COPY_ACTIVE.with(Cell::get) && control && !shift && !alt
+        if ESCAPE_ACTIVE.with(Cell::get)
+            && COPY_ACTIVE.with(Cell::get)
+            && control
+            && !shift
+            && !alt
+            && foreground_is_ours()
         {
             COPY_HELD.with(|held| held.set(true));
             COPY_REQUESTED.with(|requested| requested.set(true));
@@ -122,7 +186,10 @@ mod platform {
             ) {
                 return LRESULT(1);
             }
-            if event.vkCode == u32::from(VK_ESCAPE.0) && ESCAPE_ACTIVE.with(Cell::get) {
+            if event.vkCode == u32::from(VK_ESCAPE.0)
+                && ESCAPE_ACTIVE.with(Cell::get)
+                && foreground_is_ours()
+            {
                 if matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     ESCAPE_REQUESTED.with(|requested| requested.set(true));
                 }
@@ -194,7 +261,9 @@ mod platform {
                         }
                     };
                     TARGET.with(|target| *target.borrow_mut() = Some((direction, bounds)));
-                    log::info!("event=scroll.input_ready module=scroll escape_hook=true");
+                    let target = target_pid(bounds);
+                    TARGET_PID.with(|pid| pid.set(target));
+                    log::info!("event=scroll.input_ready module=scroll escape_hook=true target_found={}", target != 0);
                     let _ = tx.send(Ok(()));
                     // 不使用异步按键状态的最低位（可能被其他进程读取），只检测当前按下边沿。
                     // 低级钩子被系统移除时，轮询仍能接住前台应用中的 Esc。
@@ -213,7 +282,9 @@ mod platform {
                         }
                         let down = GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0;
                         let hooked = ESCAPE_REQUESTED.with(|requested| requested.replace(false));
-                        if ESCAPE_ACTIVE.with(Cell::get) && (hooked || (down && !escape_down)) {
+                        // 轮询兜底同样只认前台属于本程序或被滚动应用时的按键。
+                        let polled = |pressed: bool, before: bool| pressed && !before && foreground_is_ours();
+                        if ESCAPE_ACTIVE.with(Cell::get) && (hooked || polled(down, escape_down)) {
                             log::info!("event=scroll.escape module=scroll hook={hooked}");
                             if cancel() {
                                 // 在途匹配尚未退出时也停止吞掉后续 Esc，不干扰其他应用。
@@ -225,7 +296,7 @@ mod platform {
                         let copy_hooked = COPY_REQUESTED.with(|requested| requested.replace(false));
                         if ESCAPE_ACTIVE.with(Cell::get)
                             && COPY_ACTIVE.with(Cell::get)
-                            && (copy_hooked || (copy_pressed && !copying))
+                            && (copy_hooked || polled(copy_pressed, copying))
                             && finish()
                         {
                             // 完成只停止采集；Esc 仍可中断末帧等待或导出。
@@ -236,6 +307,7 @@ mod platform {
                     let _ = UnhookWindowsHookEx(keyboard_hook);
                     let _ = UnhookWindowsHookEx(hook);
                     TARGET.with(|target| *target.borrow_mut() = None);
+                    TARGET_PID.with(|pid| pid.set(0));
                 })
                 .map_err(|e| e.to_string())?;
             let listener = Self {

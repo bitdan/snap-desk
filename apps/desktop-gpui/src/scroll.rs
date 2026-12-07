@@ -20,7 +20,9 @@ use snap_core::{
 };
 use std::{
     any::Any,
+    cell::Cell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -36,7 +38,10 @@ const POLL: Duration = Duration::from_millis(50);
 const ACCENT: u32 = 0x7c3aed;
 const BAR_WIDTH: f32 = 400.0;
 const BAR_HEIGHT: f32 = 44.0;
-const PREVIEW_WIDTH: f32 = 240.0;
+// 预览窗最大宽度、最小边长与内边距；实际大小随拼接图比例变化。
+const PREVIEW_MAX_WIDTH: f32 = 360.0;
+const PREVIEW_MIN: f32 = 72.0;
+const PREVIEW_PAD: f32 = 6.0;
 const GAP: f32 = 8.0;
 
 /// 采集线程写入、界面轮询读取的共享状态。
@@ -143,11 +148,7 @@ pub fn start(cx: &mut App, request: Request) -> Result<(), String> {
     let region = crate::recording::logical_region(cx, &display, local);
     let screen_bounds = crate::recording::display_bounds(cx, &display);
     let border = open_border(cx, region);
-    let preview = open_preview(
-        cx,
-        preview_bounds(screen_bounds, region),
-        request.language.clone(),
-    );
+    let preview = open_preview(cx, screen_bounds, region, (local.width, local.height));
     let controls = open_controls(cx, bar_bounds(screen_bounds, region), id, request.language);
     {
         let scroller = cx.global_mut::<Scroller>();
@@ -187,15 +188,21 @@ fn bar_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>) -> Bounds<Pixels> 
     Bounds::new(point(x, y), size(width, height))
 }
 
+/// 预览窗按拼接图比例自适应：高度最多与选区等高（至少 220，不超过屏幕），宽度跟随比例；
+/// 图片过宽时以最大宽度为准、高度随之缩小。`content` 为拼接图像素尺寸，只用其比例。
+fn preview_size(screen: Bounds<Pixels>, region: Bounds<Pixels>, content: (u32, u32)) -> Size<Pixels> {
+    let pad = PREVIEW_PAD * 2.0;
+    let max_h = f32::from(region.size.height).max(220.0).min(f32::from(screen.size.height));
+    let (cw, ch) = (content.0.max(1) as f32, content.1.max(1) as f32);
+    let k = ((PREVIEW_MAX_WIDTH - pad) / cw).min((max_h - pad) / ch);
+    let side = |v: f32| ((v * k).max(PREVIEW_MIN - pad) + pad).round();
+    size(px(side(cw)), px(side(ch).min(max_h)))
+}
+
 /// 预览窗优先放在选区右侧，其次左侧；两侧都放不下时放在屏幕右边缘（遮挡选区的部分不进入采集）。
-fn preview_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>) -> Bounds<Pixels> {
-    let (width, gap) = (px(PREVIEW_WIDTH), px(GAP));
-    let height = region
-        .size
-        .height
-        .max(px(220.0))
-        .min(px(560.0))
-        .min(screen.size.height);
+fn preview_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>, content: (u32, u32)) -> Bounds<Pixels> {
+    let preview = preview_size(screen, region, content);
+    let (width, height, gap) = (preview.width, preview.height, px(GAP));
     let right = region.origin.x + region.size.width + gap;
     let screen_right = screen.origin.x + screen.size.width;
     let x = if right + width <= screen_right {
@@ -248,9 +255,11 @@ fn open_border(cx: &mut App, region: Bounds<Pixels>) -> Option<AnyWindowHandle> 
 
 fn open_preview(
     cx: &mut App,
-    bounds: Bounds<Pixels>,
-    language: Language,
+    screen: Bounds<Pixels>,
+    region: Bounds<Pixels>,
+    content: (u32, u32),
 ) -> Option<AnyWindowHandle> {
+    let bounds = preview_bounds(screen, region, content);
     let result = cx.open_window(crate::recording::popup(bounds), |window, cx| {
         crate::recording::protect(window);
         cx.new(|cx| {
@@ -264,7 +273,9 @@ fn open_preview(
             )
             .detach();
             Preview {
-                language,
+                screen,
+                region,
+                bounds,
                 view: None,
                 image: None,
             }
@@ -305,6 +316,8 @@ fn open_controls(
                 hidden: false,
                 waiting: 0,
                 notice: None,
+                frame: bounds,
+                measured: Rc::new(Cell::new(px(0.0))),
             }
         })
     });
@@ -379,9 +392,12 @@ fn decode_preview(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])))
 }
 
-/// 侧边预览：拼接缩略图与当前采集画面位置。
+/// 侧边预览：拼接缩略图与当前采集画面位置，窗口大小随拼接图比例变化。
 struct Preview {
-    language: Language,
+    screen: Bounds<Pixels>,
+    region: Bounds<Pixels>,
+    /// 最近一次请求的窗口位置大小（逻辑坐标）。
+    bounds: Bounds<Pixels>,
     view: Option<ScrollView>,
     image: Option<Arc<RenderImage>>,
 }
@@ -434,12 +450,17 @@ fn marker(view: &ScrollView) -> (f32, f32, f32, f32) {
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let text = |key| t(&self.language, key);
-        let bounds = window.bounds().size;
-        // 画布区域：窗口减去内边距、标题与底部两行文字。
+        if let Some(view) = self.view.as_ref().filter(|v| v.width > 0 && v.height > 0) {
+            let bounds = preview_bounds(self.screen, self.region, (view.width, view.height));
+            if bounds != self.bounds && crate::native::set_bounds(window, bounds) {
+                self.bounds = bounds;
+            }
+        }
+        // 画布区域按当前窗口大小取（窗口调整是异步的，新尺寸到达后再按比例铺满）。
+        let current = window.bounds().size;
         let (area_w, area_h) = (
-            f32::from(bounds.width) - 12.0,
-            f32::from(bounds.height) - 76.0,
+            f32::from(current.width) - PREVIEW_PAD * 2.0,
+            f32::from(current.height) - PREVIEW_PAD * 2.0,
         );
         let mut canvas = div()
             .flex_1()
@@ -450,8 +471,8 @@ impl Render for Preview {
             .overflow_hidden()
             .rounded(px(3.0))
             .bg(rgb(0xe4e4e7));
-        match (self.view.as_ref(), self.image.clone()) {
-            (Some(view), Some(image)) if view.width > 0 && view.height > 0 => {
+        if let (Some(view), Some(image)) = (self.view.as_ref(), self.image.clone()) {
+            if view.width > 0 && view.height > 0 {
                 let k = (area_w / view.width as f32)
                     .min(area_h / view.height as f32)
                     .max(0.0);
@@ -481,66 +502,17 @@ impl Render for Preview {
                         ),
                 );
             }
-            _ => {
-                canvas = canvas
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child(text("准备采集…"))
-            }
         }
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_xs()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(text("滚动截图")),
-            )
-            .children(self.view.as_ref().map(|v| {
-                div()
-                    .text_color(rgb(0x71717a))
-                    .child(format!("{} × {}", v.width, v.height))
-            }));
-        let frames = self
-            .view
-            .as_ref()
-            .map(|v| text("已拼接 {0} 帧").replace("{0}", &v.frames.to_string()));
-        let hint = self
-            .view
-            .as_ref()
-            .map(|v| snap_core::i18n::for_language(&self.language, &v.message).to_owned())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| text("慢慢滚动，停一下再继续。"));
-        let recovering = self.view.as_ref().is_some_and(|v| v.status == "recovering");
-        let failed = self.view.as_ref().is_some_and(|v| v.status == "failed");
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(6.0))
+            .p(px(PREVIEW_PAD))
             .rounded(px(6.0))
             .bg(rgb(0xfafafa))
             .border_1()
             .border_color(rgb(0xd4d4d8))
-            .text_color(rgb(0x27272a))
-            .child(header)
             .child(canvas)
-            .children(frames.map(|f| div().text_xs().text_color(rgb(0x57606a)).child(f)))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(if failed {
-                        0xb91c1c
-                    } else if recovering {
-                        0x92400e
-                    } else {
-                        0x71717a
-                    }))
-                    .child(hint),
-            )
     }
 }
 
@@ -555,6 +527,10 @@ struct Controls {
     /// 会话已关闭但完成通知尚未到达的等待次数。
     waiting: u32,
     notice: Option<String>,
+    /// 最近一次请求的窗口位置大小；窗口宽度跟随面板实际宽度，右边缘固定。
+    frame: Bounds<Pixels>,
+    /// 面板内容的实际宽度（绘制时写入）。
+    measured: Rc<Cell<Pixels>>,
 }
 
 impl Controls {
@@ -663,25 +639,6 @@ impl Controls {
         cx.notify();
     }
 
-    fn status(&self) -> String {
-        let key = match (self.busy, self.view.as_ref()) {
-            (Some(true), _) => "正在取消…",
-            (Some(false), _) => "正在保存…",
-            (None, None) => "准备中…",
-            (None, Some(v)) => match v.status {
-                "failed" => "输出失败",
-                "finishing" => "正在保存…",
-                "sampling" => "请停一下",
-                "no_progress" => "暂无新增",
-                "waiting" => "请稍候",
-                "recovering" => "请往回滚",
-                _ if !v.collecting => "采集结束",
-                _ => "自动拼接",
-            },
-        };
-        self.t(key)
-    }
-
     fn button(
         &self,
         id: &'static str,
@@ -712,9 +669,22 @@ impl Controls {
 }
 
 impl Render for Controls {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 窗口按面板实际宽度收放（右边缘不动），不留透明空白挡住下面的页面。
+        let width = self.measured.get().ceil();
+        if width > px(0.0) && (width - self.frame.size.width).abs() >= px(1.0) {
+            let right = self.frame.origin.x + self.frame.size.width;
+            let bounds = Bounds::new(point(right - width, self.frame.origin.y), size(width, self.frame.size.height));
+            if crate::native::set_bounds(window, bounds) {
+                self.frame = bounds;
+            }
+        }
+        let measured = self.measured.clone();
+        // 不显示状态文字：只留采集指示点和按钮，出错时才显示红色说明。控制条按内容收窄并靠右。
         let base = div()
-            .size_full()
+            .relative()
+            .flex_none()
+            .h_full()
             .flex()
             .items_center()
             .gap(px(7.0))
@@ -723,32 +693,11 @@ impl Render for Controls {
             .bg(rgb(0xfafafa))
             .border_1()
             .border_color(rgb(0xd4d4d8))
-            .text_color(rgb(0x27272a))
-            // Esc 取消且不保存。
-            .on_key_down(cx.listener(|v, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    v.act(true, cx);
-                }
-            }));
+            .text_color(rgb(0x27272a));
         let view = self.view.as_ref();
         let recovering = view.is_some_and(|v| v.collecting && v.status == "recovering");
         let failed = view.is_some_and(|v| v.status == "failed");
         let stopped = self.busy.is_some() || !view.is_some_and(|v| v.collecting);
-        let detail = self.notice.clone().or_else(|| {
-            view.map(|v| {
-                let message = snap_core::i18n::for_language(&self.language, &v.message);
-                if message.is_empty() {
-                    format!(
-                        "{} · {} px",
-                        self.t("{0} 帧").replace("{0}", &v.frames.to_string()),
-                        v.height
-                    )
-                } else {
-                    message.to_owned()
-                }
-            })
-        });
         let can_finish = self.busy.is_none() && view.is_some_and(|v| v.status != "finishing");
         let can_cancel = view.is_some() && self.busy != Some(true);
         let finish_label = self.t(if failed {
@@ -758,40 +707,24 @@ impl Render for Controls {
         } else {
             "完成"
         });
-        base.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(if stopped {
-                            0xa1a1aa
-                        } else {
-                            ACCENT
-                        })))
-                        .child(self.status()),
-                )
-                .children(detail.map(|d| {
-                    div()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(10.0))
-                        .text_color(rgb(if self.notice.is_some() {
-                            0xb91c1c
-                        } else {
-                            0x71717a
-                        }))
-                        .child(d)
-                })),
-        )
+        let panel = base
+            .child(canvas(move |b, _, _| measured.set(b.size.width), |_, _, _, _| {}).absolute().size_full())
+            .child(div().flex_none().size(px(6.0)).rounded_full().bg(rgb(if stopped {
+                0xa1a1aa
+            } else {
+                ACCENT
+            })))
+            .children(self.notice.clone().map(|notice| {
+                div()
+                    .min_w_0()
+                    .max_w(px(220.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xb91c1c))
+                    .child(notice)
+            }))
         // 禁用状态下 act 自身也会拒绝（忙碌、已在保存），点击回调始终绑定。
         .child(
             self.button("scroll-finish", finish_label, true, can_finish)
@@ -824,7 +757,20 @@ impl Render for Controls {
                 cancel.opacity(0.5)
             };
             cancel.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.act(true, cx)))
-        })
+        });
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            // Esc 取消且不保存。
+            .on_key_down(cx.listener(|v, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    v.act(true, cx);
+                }
+            }))
+            .child(panel)
     }
 }
 
@@ -927,7 +873,7 @@ fn copy_image(_image: &RgbaImage, _png: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bar_bounds, marker, preview_bounds, BAR_HEIGHT, GAP, PREVIEW_WIDTH};
+    use super::{bar_bounds, marker, preview_bounds, BAR_HEIGHT, GAP, PREVIEW_MAX_WIDTH, PREVIEW_MIN};
     use gpui_kit::{point, px, size, Bounds};
     use snap_core::scroll::{Bounds as Canvas, ScrollView};
     use std::sync::Arc;
@@ -936,18 +882,27 @@ mod tests {
     fn preview_goes_right_then_left_then_screen_edge() {
         let screen = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)));
         let region = |x: f32, w: f32| Bounds::new(point(px(x), px(100.0)), size(px(w), px(400.0)));
+        let tall = (100, 400);
+        let placed = preview_bounds(screen, region(100.0, 600.0), tall);
+        assert_eq!(placed.origin.x, px(708.0));
+        // 纵向长图：与选区等高，宽度按比例（97 + 内边距 12）。
+        assert_eq!((placed.size.width, placed.size.height), (px(109.0), px(400.0)));
+        let width = placed.size.width;
         assert_eq!(
-            preview_bounds(screen, region(100.0, 600.0)).origin.x,
-            px(708.0)
+            preview_bounds(screen, region(1500.0, 400.0), tall).origin.x,
+            px(1500.0) - px(GAP) - width
         );
         assert_eq!(
-            preview_bounds(screen, region(1500.0, 400.0)).origin.x,
-            px(1500.0 - GAP - PREVIEW_WIDTH)
+            preview_bounds(screen, region(0.0, 1920.0), tall).origin.x,
+            px(1920.0) - width
         );
-        assert_eq!(
-            preview_bounds(screen, region(0.0, 1920.0)).origin.x,
-            px(1920.0 - PREVIEW_WIDTH)
-        );
+        // 横向长图：以最大宽度为准，高度随之缩小。
+        let wide = preview_bounds(screen, region(100.0, 600.0), (4000, 400)).size;
+        assert_eq!(wide.width, px(PREVIEW_MAX_WIDTH));
+        assert!(wide.height < px(100.0) && wide.height >= px(PREVIEW_MIN));
+        // 极长的图：宽度不小于最小边长。
+        let long = preview_bounds(screen, region(100.0, 600.0), (100, 40000)).size;
+        assert_eq!(long.width, px(PREVIEW_MIN));
         let bar = bar_bounds(screen, region(100.0, 600.0));
         assert_eq!((bar.origin.y, bar.size.height), (px(508.0), px(BAR_HEIGHT)));
     }

@@ -7,7 +7,7 @@ use windows::{
     core::{BOOL, PWSTR},
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, RECT},
-        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Graphics::Gdi::*,
         System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -210,6 +210,22 @@ pub fn application_windows() -> Result<Vec<AppWindow>, String> {
         result.map_err(|e| e.to_string())?;
     }
     Ok(state.windows)
+}
+
+/// 被 DWM 隐藏（cloaked）的窗口：看似可见，屏幕上却不显示，例如铺满全屏的 TextInputHost
+/// 输入法宿主、挂起的 UWP 窗口、其他虚拟桌面上的窗口。它们读不到画面，不能作为吸附候选。
+pub fn is_cloaked(id: u32) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(id as usize as *mut _),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
 }
 
 /// 后台线程池会复用线程，所以退出采集时必须恢复旧 DPI 上下文。
