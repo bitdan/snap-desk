@@ -2,7 +2,7 @@
 //!
 //! 时间戳沿用流水线的 100 ns 单位，直接作为 CMTime（timescale = 10_000_000）传入，不做重采样。
 //! 声音：混音器输出的 48 kHz 双声道 PCM16 包装成 CMSampleBuffer，交给 AAC 轨道编码。
-use super::{AudioPacket, BgraImage, Encoder, EncoderKind};
+use super::{AudioPacket, BgraImage, Encoder, EncoderKind, Surface};
 use crate::macos::{ns_string, rust_string, CMTime, Id, StreamDescription};
 use objc2::{
     class,
@@ -141,6 +141,8 @@ pub struct AvFoundation {
     last_pts: Option<i64>,
     finished: bool,
     converted: u64,
+    /// 是否直接编码过 GPU 合成写好的像素缓冲（零拷贝编码）。
+    surfaces: bool,
 }
 
 unsafe fn number(value: i64) -> Id {
@@ -296,6 +298,7 @@ impl AvFoundation {
                 last_pts: None,
                 finished: false,
                 converted: 0,
+                surfaces: false,
             })
         })
     }
@@ -413,6 +416,28 @@ impl Encoder for AvFoundation {
             self.converted += image.data.len() as u64;
             Ok(true)
         })
+    }
+    fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
+        if surface.size() != (self.width, self.height) {
+            return Err("视频帧尺寸与编码器不一致。".into());
+        }
+        if self.last_pts.is_some_and(|last| pts <= last) {
+            return Ok(false);
+        }
+        objc2::rc::autoreleasepool(|_| unsafe {
+            self.begin(pts);
+            if !Self::ready(&self.input, 10) {
+                return Ok(false);
+            }
+            // GPU 已写好 IOSurface 上的像素缓冲，直接交给编码器，不复制像素。
+            self.append(surface.into_raw(), pts)?;
+            self.converted += u64::from(self.width) * u64::from(self.height) * 4;
+            self.surfaces = true;
+            Ok(true)
+        })
+    }
+    fn encodes_surfaces(&self) -> bool {
+        self.surfaces
     }
     fn advance_video(&mut self, end: i64) -> Result<(), String> {
         // 每 100 ms 重复一次最近一帧；只读复用同一缓冲，无需再次复制像素。

@@ -55,7 +55,12 @@ pub trait Encoder {
             let nv12 = surface.read_nv12()?;
             self.push_nv12(&nv12, pts)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let image = surface.read_bgra()?;
+            self.push(&image, pts)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = pts;
             match surface {}

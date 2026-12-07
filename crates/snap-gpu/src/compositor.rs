@@ -78,6 +78,9 @@ pub enum Source<'a> {
     /// 已用 [`Compositor::import_shared_nv12`] 导入的第 `slot` 张共享 NV12 纹理（Windows 零拷贝解码）。
     /// 解码端写完后把共享围栏推进到 `fence_value`，GPU 等到这个值再读；画面不经过内存。
     Shared { slot: usize, fence_value: u64 },
+    /// 录制画面尺寸的 BGRA IOSurface（`IOSurfaceRef` 的地址；macOS 零拷贝解码）。包装成 Metal 纹理后在 GPU 上复制，
+    /// 不经过内存；调用方在 [`Compositor::finish`] 取回这一帧之前不得释放它。见 [`Compositor::supports_iosurface`]。
+    IoSurface { surface: usize },
 }
 
 /// 一帧的输入。
@@ -102,6 +105,9 @@ pub enum Output {
     /// NV12 直接复制进导入的编码器纹理 `slot`（Windows 零拷贝编码，见 [`Compositor::import_encode_surfaces`]），不回读。
     /// GPU 先等 `released` 围栏到 `wait`（编码端已复制走这张纹理上一次的内容），复制完把 `ready` 围栏推进到 `signal`。
     Surface { slot: usize, wait: u64, signal: u64 },
+    /// 合成结果复制进画布尺寸的 BGRA IOSurface（`IOSurfaceRef` 的地址；macOS 零拷贝编码），不回读。
+    /// [`Compositor::finish`] 等 GPU 写完才返回，之后调用方可以把它交给编码器。
+    IoSurface { surface: usize },
 }
 
 /// 一帧的数据搬运与耗时，供导出统计。
@@ -199,6 +205,8 @@ struct YuvStage {
     luma: wgpu::Texture,
     chroma: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
+    /// 导入共享 NV12 纹理时建绑定组用（只有 Windows）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
 }
@@ -693,6 +701,8 @@ impl Compositor {
                     return Err("共享画面没有导入或序号越界。".into());
                 }
             }
+            Source::IoSurface { .. } if !self.supports_iosurface() => return Err("当前设备不能直接使用 IOSurface。".into()),
+            Source::IoSurface { .. } => {}
         }
         if frame.views.len() > MAX_VIEWS {
             return Err("视野数量超过上限。".into());
@@ -700,6 +710,7 @@ impl Compositor {
         match output {
             Output::Nv12 if self.nv12.is_none() => return Err("当前画布尺寸不能直接输出 NV12。".into()),
             Output::Surface { slot, .. } if !self.has_surface_slot(slot) => return Err("编码器纹理没有导入或序号越界。".into()),
+            Output::IoSurface { .. } if !self.supports_iosurface() => return Err("当前设备不能直接使用 IOSurface。".into()),
             _ => {}
         }
         let mut stats = FrameStats::default();
@@ -717,7 +728,7 @@ impl Compositor {
                 stats.upload_bytes += u64::from(sw) * u64::from(sh) + u64::from(cw2) * u64::from(ch2) * 2;
             }
             // 画面已在显存里，不上传。
-            Source::Shared { .. } => {}
+            Source::Shared { .. } | Source::IoSurface { .. } => {}
         }
 
         // 合成参数：内框、裁剪范围、圆角与视野、聚光。
@@ -763,8 +774,13 @@ impl Compositor {
         let device = &self.ctx.device;
         let target_view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snap-gpu frame") });
+        if let Source::IoSurface { surface } = frame.source {
+            // wgpu 持有这张纹理直到提交执行完；Metal 纹理本身保留 IOSurface。
+            let texture = self.wrap_iosurface(surface, self.source, wgpu::TextureUsages::COPY_SRC)?;
+            encoder.copy_texture_to_texture(texture.as_image_copy(), self.source_texture.as_image_copy(), extent(self.source));
+        }
         let yuv_bind = match frame.source {
-            Source::Bgra(_) => None,
+            Source::Bgra(_) | Source::IoSurface { .. } => None,
             Source::Nv12 { .. } => Some(&self.yuv.bind),
             Source::Shared { slot, .. } => self.shared_bind(slot),
         };
@@ -835,6 +851,11 @@ impl Compositor {
                 encoder.copy_buffer_to_buffer(&stage.buffer, 0, staging, 0, stage.padded_len);
                 stage.padded_len
             }
+            (Output::IoSurface { surface }, _) => {
+                let texture = self.wrap_iosurface(surface, self.canvas, wgpu::TextureUsages::COPY_DST)?;
+                encoder.copy_texture_to_texture(self.target.as_image_copy(), texture.as_image_copy(), extent(self.canvas));
+                0
+            }
             (Output::Surface { .. }, Some(stage)) => {
                 // 只写存储缓冲；提交后由原生命令列表复制进编码器纹理。
                 let layout = stage.aligned.as_ref().ok_or("NV12 缓冲放不下编码器纹理的排列。")?;
@@ -860,6 +881,10 @@ impl Compositor {
         let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
         if let Output::Surface { slot, wait, signal } = output {
             self.copy_to_surface(slot, wait, signal)?;
+            self.pending.push_back(Pending { readback: None, output, read_len, submission });
+            return Ok(stats);
+        }
+        if let Output::IoSurface { .. } = output {
             self.pending.push_back(Pending { readback: None, output, read_len, submission });
             return Ok(stats);
         }
@@ -900,8 +925,17 @@ impl Compositor {
         let Pending { readback, output, read_len, submission } = pending;
         let (cw, ch) = self.canvas;
         let mut stats = FrameStats::default();
-        // 交给编码器纹理的帧不回读：编码端按围栏等 GPU，这里只检查设备错误。
+        // 交给编码器纹理的帧不回读。Windows 编码端按围栏等 GPU，这里只检查设备错误；
+        // IOSurface 没有可共享的围栏，在这里等 GPU 写完。
         let Some((slot, mapped)) = readback else {
+            if let Output::IoSurface { .. } = output {
+                let started = Instant::now();
+                self.ctx
+                    .device
+                    .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) })
+                    .map_err(|e| GpuError(format!("等待 GPU 合成超时或失败：{e}")))?;
+                stats.gpu_millis = started.elapsed().as_secs_f64() * 1000.0;
+            }
             self.ctx.errors.take()?;
             return Ok(stats);
         };
@@ -1211,6 +1245,81 @@ impl Compositor {
         Err("当前平台不支持编码器纹理。".into())
     }
 
+    /// 能否用 [`Source::IoSurface`] / [`Output::IoSurface`]：macOS 上统一内存的显卡（Apple 芯片）。
+    /// 独立显卡的 IOSurface 纹理要 Managed 存储并手动同步，暂不支持。
+    pub fn supports_iosurface(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_metal::MTLDevice;
+            // SAFETY: 只读取设备属性。
+            unsafe { self.ctx.device.as_hal::<wgpu::hal::api::Metal>() }.is_some_and(|device| device.raw_device().hasUnifiedMemory())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// 把 BGRA IOSurface（`IOSurfaceRef` 的地址）包装成 `size` 的 wgpu 纹理，与 IOSurface 共用内存。
+    #[cfg(target_os = "macos")]
+    fn wrap_iosurface(&self, surface: usize, size: (u32, u32), usage: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
+        use objc2_io_surface::IOSurfaceRef;
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+        if surface == 0 {
+            return Err("IOSurface 为空。".into());
+        }
+        // SAFETY: 调用方保证地址是存活的 IOSurfaceRef，且在 GPU 用完之前不释放。
+        let iosurface: &IOSurfaceRef = unsafe { &*(surface as *const IOSurfaceRef) };
+        // 'BGRA'
+        if iosurface.width() != size.0 as usize || iosurface.height() != size.1 as usize || iosurface.pixel_format() != 0x4247_5241 {
+            return Err("IOSurface 的尺寸或像素格式与合成器不一致。".into());
+        }
+        let raw = {
+            // SAFETY: 只用原生设备新建一个引用 IOSurface 的纹理，不改变 wgpu 管理的对象。
+            let device = unsafe { self.ctx.device.as_hal::<wgpu::hal::api::Metal>() }.ok_or("合成设备不是 Metal。")?;
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    size.0 as usize,
+                    size.1 as usize,
+                    false,
+                )
+            };
+            descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            device.raw_device().newTextureWithDescriptor_iosurface_plane(&descriptor, iosurface, 0).ok_or("无法把 IOSurface 包装成 Metal 纹理。")?
+        };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("snap-gpu iosurface"),
+            size: extent(size),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage,
+            view_formats: &[],
+        };
+        // SAFETY: 纹理按 descriptor 的格式与尺寸创建、内容已由解码器写好（或即将被整幅覆盖）；Metal 没有资源状态。
+        let texture = unsafe {
+            let hal = wgpu::hal::metal::Device::texture_from_raw(
+                raw,
+                descriptor.format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent { width: size.0, height: size.1, depth: 1 },
+                None,
+            );
+            self.ctx.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &descriptor, wgpu::TextureUses::UNINITIALIZED)
+        };
+        Ok(texture)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn wrap_iosurface(&self, _: usize, _: (u32, u32), _: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
+        Err("当前平台不支持 IOSurface。".into())
+    }
+
     /// 让 GPU 队列在执行本帧前等共享围栏到 `value`（解码端的复制完成）；不阻塞 CPU。
     #[cfg(windows)]
     fn wait_shared(&self, value: u64) -> Result<(), GpuError> {
@@ -1315,6 +1424,10 @@ fn mark_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, marks:
             wgpu::BindGroupEntry { binding: 1, resource: canvas.as_entire_binding() },
         ],
     })
+}
+
+fn extent(size: (u32, u32)) -> wgpu::Extent3d {
+    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 }
 }
 
 /// 记录 NV12 计算通道：按 `layout` 的行距把渲染目标转换进存储缓冲。

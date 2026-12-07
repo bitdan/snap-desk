@@ -13,7 +13,8 @@ pub enum Packet {
     Video { pts: i64, image: BgraImage },
     /// 未转换的 NV12 画面，只在 [`DecodeOptions::nv12`] 时（Windows）返回；`pts` 为 100 ns。
     Nv12 { pts: i64, frame: Nv12Frame },
-    /// 留在显存里的画面（共享 NV12 纹理池中的一张），只在 [`DecodeOptions::gpu_adapter`] 时（Windows）返回。
+    /// 留在显存里的画面：Windows 为共享 NV12 纹理池中的一张（[`DecodeOptions::gpu_adapter`]），
+    /// macOS 为 IOSurface 上的 BGRA 像素缓冲（[`DecodeOptions::iosurface`]）。
     Shared { pts: i64, frame: SharedFrame },
     /// 交错立体声 i16，按到达顺序连续拼接（录制产物的音轨本身连续）。
     Audio { samples: Vec<i16> },
@@ -29,30 +30,29 @@ pub struct DecodeOptions {
     /// Windows 零拷贝：GPU 合成所在适配器的 LUID。硬件解码在这块显卡上进行，画面复制进共享纹理池，
     /// 以 [`Packet::Shared`] 返回，不回读到内存；共享失败时退回 NV12 / BGRA。其他平台忽略。
     pub gpu_adapter: Option<i64>,
+    /// macOS 零拷贝：画面放在 Metal 可用的 IOSurface 上，以 [`Packet::Shared`] 返回，GPU 合成直接读取，
+    /// 不复制到内存。其他平台忽略。
+    pub iosurface: bool,
 }
 
 /// 共享纹理池的 NT 句柄（Windows），交给 GPU 合成器导入；句柄随解码器关闭。
 #[cfg(windows)]
 pub use platform::{SharedFrame, SharedHandles};
+#[cfg(target_os = "macos")]
+pub use platform::SharedFrame;
 
-/// 其他平台没有共享画面，这两个类型无法构造。
-#[cfg(not(windows))]
-pub enum SharedFrame {}
+/// macOS 的共享画面是单个像素缓冲，不需要导入纹理池；Linux 没有共享画面。这些类型无法构造。
 #[cfg(not(windows))]
 pub enum SharedHandles {}
+#[cfg(not(any(windows, target_os = "macos")))]
+pub enum SharedFrame {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl SharedFrame {
-    pub fn slot(&self) -> usize {
-        match *self {}
-    }
     pub fn visible(&self) -> (u32, u32) {
         match *self {}
     }
-    pub fn fence_value(&self) -> u64 {
-        match *self {}
-    }
-    pub fn read_nv12(&self) -> Result<Nv12Frame, String> {
+    pub fn read_bgra(&self) -> Result<BgraImage, String> {
         match *self {}
     }
 }
@@ -101,7 +101,9 @@ impl Decoder {
     pub fn open_with(path: &Path, size: (u32, u32), options: DecodeOptions) -> Result<Self, String> {
         #[cfg(windows)]
         let inner = platform::Reader::open(path, size, options)?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let inner = platform::Reader::open(path, size, options.iosurface)?;
+        #[cfg(not(any(windows, target_os = "macos")))]
         let inner = {
             // 其他平台没有硬件解码与 NV12 输出的选项，按默认解码。
             let _ = options;
@@ -315,6 +317,11 @@ mod platform {
         /// 解码端复制完成时共享围栏的值；GPU 等到它再读这一张。
         pub fn fence_value(&self) -> u64 {
             self.value
+        }
+
+        /// 回读并在 CPU 上转成 BGRA（CPU 合成的回退）。
+        pub fn read_bgra(&self) -> Result<super::BgraImage, String> {
+            self.read_nv12()?.to_bgra()
         }
 
         /// 回读成 NV12（GPU 合成不可用或失败时的回退），经过一次显存到内存的复制。
@@ -801,6 +808,12 @@ mod platform {
     #[link(name = "CoreVideo", kind = "framework")]
     extern "C" {
         static kCVPixelBufferPixelFormatTypeKey: Id;
+        static kCVPixelBufferIOSurfacePropertiesKey: Id;
+        static kCVPixelBufferMetalCompatibilityKey: Id;
+        fn CVPixelBufferGetIOSurface(buffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferGetWidth(buffer: *mut c_void) -> usize;
+        fn CVPixelBufferRetain(buffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferRelease(buffer: *mut c_void);
         fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
         fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
         fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *mut c_void;
@@ -842,12 +855,58 @@ mod platform {
         msg_send![tracks, firstObject]
     }
 
+    /// IOSurface 上的一帧 BGRA 像素缓冲（macOS 零拷贝解码）；持有一个引用，释放时归还解码器的缓冲池。
+    /// GPU 合成器读完（取回这一帧）之前不得释放。
+    pub struct SharedFrame {
+        buffer: *mut c_void,
+        visible: (u32, u32),
+    }
+
+    // SAFETY: CVPixelBuffer 的引用计数与只读访问是线程安全的；解码线程交出后不再碰它。
+    unsafe impl Send for SharedFrame {}
+
+    impl SharedFrame {
+        pub fn visible(&self) -> (u32, u32) {
+            self.visible
+        }
+
+        /// 画面所在 IOSurface（`IOSurfaceRef` 的地址），在这一帧存活期间有效。
+        pub fn iosurface(&self) -> usize {
+            unsafe { CVPixelBufferGetIOSurface(self.buffer) as usize }
+        }
+
+        /// 复制成内存里的 BGRA（GPU 合成不可用或失败时的回退）。
+        pub fn read_bgra(&self) -> Result<crate::recording::frame::BgraImage, String> {
+            unsafe {
+                CVPixelBufferLockBaseAddress(self.buffer, 1);
+                let base = CVPixelBufferGetBaseAddress(self.buffer) as *const u8;
+                let stride = CVPixelBufferGetBytesPerRow(self.buffer);
+                let rows = CVPixelBufferGetHeight(self.buffer);
+                let image = if base.is_null() {
+                    Err("录屏文件解码失败。".to_string())
+                } else {
+                    copy_bgra(std::slice::from_raw_parts(base, stride * rows), stride, rows, self.visible.0, self.visible.1)
+                };
+                CVPixelBufferUnlockBaseAddress(self.buffer, 1);
+                image
+            }
+        }
+    }
+
+    impl Drop for SharedFrame {
+        fn drop(&mut self) {
+            unsafe { CVPixelBufferRelease(self.buffer) };
+        }
+    }
+
     pub struct Reader {
         asset: Retained<AnyObject>,
         reader: Retained<AnyObject>,
         video: Retained<AnyObject>,
         audio_output: Option<Retained<AnyObject>>,
         size: (u32, u32),
+        /// 画面放在 IOSurface 上，尺寸相符时整帧交给 GPU（见 [`super::DecodeOptions::iosurface`]）。
+        iosurface: bool,
         /// 已取出但还没返回的一段（另一路时间更早时先返回那一路）。
         pending_video: Option<(i64, *mut c_void)>,
         pending_audio: Option<(i64, *mut c_void)>,
@@ -870,7 +929,7 @@ mod platform {
     }
 
     impl Reader {
-        pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
+        pub fn open(path: &Path, size: (u32, u32), iosurface: bool) -> Result<Self, String> {
             let path = path.to_str().ok_or("录屏路径包含无法识别的字符。")?;
             objc2::rc::autoreleasepool(|_| unsafe {
                 let url: Id = msg_send![class!(NSURL), fileURLWithPath: ns_string(path)];
@@ -883,11 +942,12 @@ mod platform {
                 let rate: f32 = msg_send![track, nominalFrameRate];
                 let duration: CMTime = msg_send![&*asset, duration];
                 let audio_track = first_track(&*asset as *const AnyObject as Id, AVMediaTypeAudio);
-                let (reader, video, audio_output) = build(&asset, track, audio_track, None)?;
+                let (reader, video, audio_output) = build(&asset, track, audio_track, None, iosurface)?;
                 Ok(Self {
                     asset,
                     reader,
                     video,
+                    iosurface,
                     audio: audio_output.is_some(),
                     audio_output,
                     size,
@@ -909,7 +969,7 @@ mod platform {
                     start: CMTime::from_ticks(pts),
                     duration: CMTime::from_ticks(self.duration.map_or(i64::MAX / 4, |d| (d - pts).max(1))),
                 };
-                let (reader, video, _) = build(&self.asset, track, std::ptr::null_mut(), Some(range))?;
+                let (reader, video, _) = build(&self.asset, track, std::ptr::null_mut(), Some(range), self.iosurface)?;
                 for buffer in [self.pending_video.take(), self.pending_audio.take()].into_iter().flatten() {
                     CFRelease(buffer.1);
                 }
@@ -962,6 +1022,17 @@ mod platform {
                 }
                 let (pts, buffer) = self.pending_video.take().expect("已检查");
                 let pixels = CMSampleBufferGetImageBuffer(buffer);
+                // 零拷贝：像素缓冲在 IOSurface 上且正好是录制尺寸时整帧交出，不复制像素。
+                if self.iosurface
+                    && !pixels.is_null()
+                    && !CVPixelBufferGetIOSurface(pixels).is_null()
+                    && CVPixelBufferGetWidth(pixels) == self.size.0 as usize
+                    && CVPixelBufferGetHeight(pixels) == self.size.1 as usize
+                {
+                    let frame = SharedFrame { buffer: CVPixelBufferRetain(pixels), visible: self.size };
+                    CFRelease(buffer);
+                    return Ok(Some(Packet::Shared { pts, frame }));
+                }
                 let result = if pixels.is_null() {
                     Err("录屏文件解码失败。".to_string())
                 } else {
@@ -996,12 +1067,23 @@ mod platform {
     type Outputs = (Retained<AnyObject>, Retained<AnyObject>, Option<Retained<AnyObject>>);
 
     /// 新建读取器：视频 BGRA 输出，有音轨时再加 PCM 输出；`range` 为定位后的读取范围。
-    unsafe fn build(asset: &AnyObject, video_track: Id, audio_track: Id, range: Option<CMTimeRange>) -> Result<Outputs, String> {
+    unsafe fn build(asset: &AnyObject, video_track: Id, audio_track: Id, range: Option<CMTimeRange>, iosurface: bool) -> Result<Outputs, String> {
         let mut error: Id = std::ptr::null_mut();
         let allocated: Allocated<AnyObject> = msg_send![class!(AVAssetReader), alloc];
         let reader: Option<Retained<AnyObject>> = msg_send![allocated, initWithAsset: asset, error: &mut error as *mut Id];
         let reader = reader.ok_or("无法读取录屏文件。")?;
-        let video_settings = dictionary(&[(kCVPixelBufferPixelFormatTypeKey, number(BGRA))]);
+        let video_settings = if iosurface {
+            // 空的 IOSurface 属性字典表示“放在 IOSurface 上”，并要求能包装成 Metal 纹理。
+            let empty: Id = msg_send![class!(NSDictionary), dictionary];
+            let yes: Id = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+            dictionary(&[
+                (kCVPixelBufferPixelFormatTypeKey, number(BGRA)),
+                (kCVPixelBufferIOSurfacePropertiesKey, empty),
+                (kCVPixelBufferMetalCompatibilityKey, yes),
+            ])
+        } else {
+            dictionary(&[(kCVPixelBufferPixelFormatTypeKey, number(BGRA))])
+        };
         let video: Option<Retained<AnyObject>> =
             msg_send![class!(AVAssetReaderTrackOutput), assetReaderTrackOutputWithTrack: video_track, outputSettings: video_settings];
         let video = video.ok_or("无法读取录屏画面。")?;

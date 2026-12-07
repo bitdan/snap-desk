@@ -22,6 +22,10 @@ windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+# 把录屏解码与编码用的 IOSurface 直接包装成 Metal 纹理（零拷贝）；版本必须与 wgpu-hal 使用的相同。
+objc2 = "=0.6.5"
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "objc2-io-surface"] }
+objc2-io-surface = { version = "=0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }

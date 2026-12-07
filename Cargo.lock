@@ -5951,6 +5951,7 @@ dependencies = [
  "dispatch2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -8279,6 +8280,9 @@ name = "snap-gpu"
 version = "0.0.0"
 dependencies = [
  "log",
+ "objc2 0.6.5",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
  "pollster",
  "wgpu",
  "windows 0.62.2",
