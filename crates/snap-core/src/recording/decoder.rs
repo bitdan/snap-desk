@@ -33,21 +33,25 @@ pub struct DecodeOptions {
     /// macOS 零拷贝：画面放在 Metal 可用的 IOSurface 上，以 [`Packet::Shared`] 返回，GPU 合成直接读取，
     /// 不复制到内存。其他平台忽略。
     pub iosurface: bool,
+    /// Linux 零拷贝：要求解码器导出线性 NV12 DMA-BUF（GStreamer 1.24 起的 DMA_DRM 协商），以 [`Packet::Shared`]
+    /// 返回，GPU 合成直接导入；协商失败时按普通方式解码。其他平台忽略。
+    pub dmabuf: bool,
 }
 
 /// 共享纹理池的 NT 句柄（Windows），交给 GPU 合成器导入；句柄随解码器关闭。
 #[cfg(windows)]
 pub use platform::{SharedFrame, SharedHandles};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use platform::SharedFrame;
 
-/// macOS 的共享画面是单个像素缓冲，不需要导入纹理池；Linux 没有共享画面。这些类型无法构造。
+/// macOS（像素缓冲）与 Linux（DMA-BUF）的共享画面逐帧交出，不需要导入纹理池；其他平台没有共享画面。
+/// 这些类型无法构造。
 #[cfg(not(windows))]
 pub enum SharedHandles {}
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub enum SharedFrame {}
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl SharedFrame {
     pub fn visible(&self) -> (u32, u32) {
         match *self {}
@@ -103,7 +107,9 @@ impl Decoder {
         let inner = platform::Reader::open(path, size, options)?;
         #[cfg(target_os = "macos")]
         let inner = platform::Reader::open(path, size, options.iosurface)?;
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        let inner = platform::Reader::open(path, size, options.dmabuf)?;
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let inner = {
             // 其他平台没有硬件解码与 NV12 输出的选项，按默认解码。
             let _ = options;
@@ -1135,10 +1141,13 @@ mod platform {
 mod platform {
     //! GStreamer：filesrc → decodebin，视频经 videoconvert 输出 BGRx，音频经 audioconvert / audioresample
     //! 输出 48 kHz 双声道 S16LE。两个 appsink 都不参与预滚（没有音轨时不会卡住），按需拉取。
-    use super::{copy_bgra, Packet};
+    use super::{copy_bgra, Nv12Frame, Packet};
+    use crate::recording::frame::BgraImage;
     use gstreamer as gst;
     use gstreamer::prelude::*;
+    use gstreamer_allocators as gst_allocators;
     use gstreamer_app as gst_app;
+    use gstreamer_video as gst_video;
     use std::{
         collections::VecDeque,
         path::Path,
@@ -1150,12 +1159,82 @@ mod platform {
 
     const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(10);
 
+    /// 解码器导出的一帧 NV12 DMA-BUF（Linux 零拷贝解码）；持有样本，fd 在它存活期间有效。
+    /// GPU 合成器读完（取回这一帧）之前不得释放。
+    pub struct SharedFrame {
+        _sample: gst::Sample,
+        buffer: snap_gpu::DmaBufNv12,
+        visible: (u32, u32),
+        /// 可以映射到内存读取（线性修饰符），CPU 回退时用。
+        linear: bool,
+    }
+
+    impl SharedFrame {
+        /// 从 DMA_DRM 样本取 fd、平面布局与修饰符；不是单块 DMA-BUF 或缺少平面信息时返回 None。
+        fn from_sample(sample: gst::Sample, visible: (u32, u32)) -> Option<Self> {
+            let structure = sample.caps()?.structure(0)?;
+            // "NV12" 表示线性；"NV12:0x…" 带格式修饰符。
+            let drm = structure.get::<&str>("drm-format").ok()?;
+            let modifier = match drm.split_once(':') {
+                None if drm == "NV12" => 0,
+                Some(("NV12", hex)) => u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()?,
+                _ => return None,
+            };
+            let buffer = sample.buffer()?;
+            if buffer.n_memory() != 1 {
+                return None;
+            }
+            let fd = buffer.peek_memory(0).downcast_memory_ref::<gst_allocators::DmaBufMemory>()?.fd();
+            let meta = buffer.meta::<gst_video::VideoMeta>()?;
+            let (offsets, strides) = (meta.offset(), meta.stride());
+            if offsets.len() < 2 || strides.len() < 2 || strides[0] <= 0 || strides[1] <= 0 {
+                return None;
+            }
+            let planes = [(offsets[0] as u64, strides[0] as u64), (offsets[1] as u64, strides[1] as u64)];
+            Some(Self { buffer: snap_gpu::DmaBufNv12 { fd, modifier, planes }, visible, linear: modifier == 0, _sample: sample })
+        }
+
+        pub fn visible(&self) -> (u32, u32) {
+            self.visible
+        }
+
+        /// 交给 GPU 合成器导入的 DMA-BUF。
+        pub fn dmabuf(&self) -> snap_gpu::DmaBufNv12 {
+            self.buffer
+        }
+
+        /// 映射后复制成内存里的 BGRA（GPU 合成不可用或失败时的回退）；只支持线性布局。
+        pub fn read_bgra(&self) -> Result<BgraImage, String> {
+            if !self.linear {
+                return Err("非线性 DMA-BUF 无法在 CPU 上读取。".into());
+            }
+            let buffer = self._sample.buffer().ok_or("录屏文件解码失败。")?;
+            let map = buffer.map_readable().map_err(|_| "无法映射 DMA-BUF。")?;
+            let data = map.as_slice();
+            let (w, h) = (self.visible.0 as usize, self.visible.1 as usize);
+            let width = w.next_multiple_of(2);
+            let rows = h.div_ceil(2);
+            let mut tight = Vec::with_capacity(width * (h + rows));
+            for (plane, count) in [(0, h), (1, rows)] {
+                let (offset, stride) = (self.buffer.planes[plane].0 as usize, self.buffer.planes[plane].1 as usize);
+                for y in 0..count {
+                    let start = offset + y * stride;
+                    tight.extend_from_slice(data.get(start..start + width).ok_or("DMA-BUF 数据不完整。")?);
+                }
+            }
+            crate::recording::stats::COPIES.gpu_readback(tight.len());
+            Nv12Frame::new(tight, width, h, self.visible.0, self.visible.1)?.to_bgra()
+        }
+    }
+
     pub struct Reader {
         pipeline: gst::Pipeline,
         video_sink: gst_app::AppSink,
         audio_sink: gst_app::AppSink,
         audio_linked: Arc<AtomicBool>,
         size: (u32, u32),
+        /// 画面以 DMA-BUF 交出（见 [`super::DecodeOptions::dmabuf`]）。
+        dmabuf: bool,
         pending: VecDeque<Vec<i16>>,
         video_done: bool,
         /// 定位后只读画面。
@@ -1178,7 +1257,18 @@ mod platform {
     }
 
     impl Reader {
-        pub fn open(path: &Path, size: (u32, u32)) -> Result<Self, String> {
+        /// `dmabuf` 时先试只接收线性 NV12 DMA-BUF 的管线（需要能导出 DMA-BUF 的硬件解码器），失败再按普通方式打开。
+        pub fn open(path: &Path, size: (u32, u32), dmabuf: bool) -> Result<Self, String> {
+            if dmabuf {
+                match Self::open_pipeline(path, size, true) {
+                    Ok(reader) => return Ok(reader),
+                    Err(error) => log::info!("event=recording.decode_dmabuf_unavailable module=recording reason={error:?}"),
+                }
+            }
+            Self::open_pipeline(path, size, false)
+        }
+
+        fn open_pipeline(path: &Path, size: (u32, u32), dmabuf: bool) -> Result<Self, String> {
             gst::init().map_err(|e| format!("GStreamer 初始化失败：{e}"))?;
             let location = path.to_str().ok_or("录屏路径包含无法识别的字符。")?;
             let source = gst::ElementFactory::make("filesrc")
@@ -1189,7 +1279,12 @@ mod platform {
             let video_convert = make("videoconvert")?;
             let audio_convert = make("audioconvert")?;
             let audio_resample = make("audioresample")?;
-            let video_caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").build();
+            let video_caps = if dmabuf {
+                // 不写修饰符的 "NV12" 即线性布局：GPU 能导入，CPU 回退也能映射读取。
+                gst::Caps::builder("video/x-raw").features(["memory:DMABuf"]).field("format", "DMA_DRM").field("drm-format", "NV12").build()
+            } else {
+                gst::Caps::builder("video/x-raw").field("format", "BGRx").build()
+            };
             let audio_caps = gst::Caps::builder("audio/x-raw")
                 .field("format", "S16LE")
                 .field("rate", crate::recording::audio::RATE as i32)
@@ -1203,14 +1298,21 @@ mod platform {
             audio_sink.set_property("async", false);
             let pipeline = gst::Pipeline::builder().build();
             pipeline
-                .add_many([&source, &decode, &video_convert, video_sink.upcast_ref(), &audio_convert, &audio_resample, audio_sink.upcast_ref()])
+                .add_many([&source, &decode, video_sink.upcast_ref(), &audio_convert, &audio_resample, audio_sink.upcast_ref()])
                 .map_err(|e| format!("无法创建解码管线：{e}"))?;
             source.link(&decode).map_err(|e| format!("无法创建解码管线：{e}"))?;
-            video_convert.link(&video_sink).map_err(|e| format!("无法创建解码管线：{e}"))?;
+            // DMA-BUF 画面不经过 videoconvert（它只处理内存里的画面），解码器直接接 appsink。
+            let video_target = if dmabuf {
+                video_sink.clone().upcast::<gst::Element>()
+            } else {
+                pipeline.add(&video_convert).map_err(|e| format!("无法创建解码管线：{e}"))?;
+                video_convert.link(&video_sink).map_err(|e| format!("无法创建解码管线：{e}"))?;
+                video_convert.clone()
+            };
             gst::Element::link_many([&audio_convert, &audio_resample, audio_sink.upcast_ref()]).map_err(|e| format!("无法创建解码管线：{e}"))?;
             let audio_linked = Arc::new(AtomicBool::new(false));
             let linked = audio_linked.clone();
-            let (video_target, audio_target) = (video_convert.clone(), audio_convert.clone());
+            let audio_target = audio_convert.clone();
             decode.connect_pad_added(move |_, pad| {
                 let Some(caps) = pad.current_caps().or_else(|| Some(pad.query_caps(None))) else { return };
                 let Some(name) = caps.structure(0).map(|s| s.name().to_string()) else { return };
@@ -1249,6 +1351,7 @@ mod platform {
                 audio_sink,
                 audio_linked,
                 size,
+                dmabuf,
                 pending: VecDeque::new(),
                 video_done: false,
                 skip_audio: false,
@@ -1295,6 +1398,10 @@ mod platform {
                         self.drain_audio(gst::ClockTime::ZERO);
                         let buffer = sample.buffer().ok_or("录屏文件解码失败。")?;
                         let pts = buffer.pts().map_or(0, |t| (t.nseconds() / 100) as i64);
+                        if self.dmabuf {
+                            let frame = SharedFrame::from_sample(sample.clone(), self.size).ok_or("解码器给出的 DMA-BUF 画面缺少平面信息。")?;
+                            return Ok(Some(Packet::Shared { pts, frame }));
+                        }
                         let structure = sample.caps().and_then(|caps| caps.structure(0)).ok_or("录屏文件解码失败。")?;
                         let height = structure.get::<i32>("height").map_err(|_| "录屏文件解码失败。")? as usize;
                         let map = buffer.map_readable().map_err(|_| "录屏文件解码失败。")?;
