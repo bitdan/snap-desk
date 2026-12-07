@@ -1,0 +1,803 @@
+//! 逐帧合成：上传录制画面 → 一个渲染通道里画底图与视野、特效、光标、叠加层 → 可选 NV12 计算通道 → 回读。
+//!
+//! 所有 GPU 对象在 [`Compositor::new`] 中按画布与录制画面尺寸一次创建并复用；逐帧只调用 `write_texture`、
+//! `write_buffer` 与一次提交。回读用同步等待（`poll(Wait)`）：导出流水线里解码、合成、编码各占一个线程，
+//! 合成线程等 GPU 的这段时间并不阻塞另外两段。
+use crate::{context::Context, nv12_sizes, GpuError};
+use std::{collections::HashMap, sync::Arc, time::Instant};
+
+/// 一段输出的固定几何：画布、录制画面尺寸、底图与画面内框。
+pub struct Scene<'a> {
+    pub canvas: (u32, u32),
+    pub source: (u32, u32),
+    /// 背景与阴影（BGRA，画布尺寸，紧密排列）。CPU 合成器已经按相同参数算好，直接上传为常驻纹理。
+    pub base_bgra: &'a [u8],
+    /// 画面内框 x, y, 宽, 高（输出像素）。
+    pub inner: (f64, f64, f64, f64),
+    /// 圆角半径（输出像素）。
+    pub radius: f64,
+}
+
+/// 聚光：圆心与半径为输出像素，`strength` 0–1。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spotlight {
+    pub center: (f64, f64),
+    pub radius: f64,
+    pub strength: f64,
+}
+
+/// 键鼠特效，坐标与尺寸均为输出像素，颜色为 RGB；按切片顺序绘制。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    /// 抗锯齿线段（移动尾迹、拖动轨迹、滚轮箭头）。
+    Segment { from: (f64, f64), to: (f64, f64), width: f64, color: [u8; 3], alpha: f64 },
+    /// 圆环（点击波纹）：`thickness` 为整个环宽。
+    Ripple { center: (f64, f64), radius: f64, thickness: f64, color: [u8; 3], alpha: f64 },
+}
+
+/// 画光标：`shape` 为 [`Compositor::upload_cursor`] 时的编号，`at` 为热点的输出位置，`tilt` 为角度（度）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorDraw {
+    pub shape: usize,
+    pub at: (f64, f64),
+    pub scale: f64,
+    pub tilt: f64,
+}
+
+/// 文字类叠加层（按键提示等）：CPU 栅格化成预乘 BGRA，内容变化时才上传。
+pub struct Overlay<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 预乘 BGRA，`width × height × 4` 字节。
+    pub premultiplied_bgra: &'a [u8],
+}
+
+/// 一帧的输入。
+pub struct FrameDesc<'a> {
+    /// 录制画面（BGRA，[`Scene::source`] 尺寸，紧密排列）。
+    pub source_bgra: &'a [u8],
+    /// 快门期间的镜头视野（录制画面像素 x, y, 宽, 高），1–8 个；多个时取平均即运动模糊。为空时只画底图。
+    pub views: &'a [(f64, f64, f64, f64)],
+    pub spotlight: Option<Spotlight>,
+    pub marks: &'a [Mark],
+    pub cursor: Option<CursorDraw>,
+    /// 是否画最近一次 [`Compositor::set_overlay`] 上传的叠加层。
+    pub overlay: bool,
+}
+
+/// 回读格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// 紧密排列的 BGRA（GIF、macOS / Linux 编码器）。
+    Bgra,
+    /// 紧密排列的 NV12（BT.601 有限范围；Windows Media Foundation 直接接收）。
+    Nv12,
+}
+
+/// 一帧的数据搬运与耗时，供导出统计。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameStats {
+    /// CPU → GPU 上传字节数（录制画面、特效与参数）。
+    pub upload_bytes: u64,
+    /// GPU → CPU 回读字节数（映射后复制到调用方缓冲的部分）。
+    pub readback_bytes: u64,
+    /// 提交到回读完成的等待时间（毫秒），近似 GPU 执行加传输时间。
+    pub gpu_millis: f64,
+}
+
+/// 单帧最多的视野数（运动模糊采样上限，与 CPU 端 BLUR_SAMPLES 相同）。
+const MAX_VIEWS: usize = 8;
+/// 每个特效在存储缓冲里占 16 个 f32（4 个 vec4）。
+const MARK_FLOATS: usize = 16;
+/// 特效缓冲的初始容量；超过时按两倍扩容并重建绑定组（一次性）。
+const INITIAL_MARKS: usize = 256;
+const WORKGROUP: u32 = 8;
+/// 渲染目标格式：BGRA 字节序，回读后不必交换通道。
+const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+/// 已上传的光标形状：纹理、绑定组与热点（光标图像像素）。
+struct CursorSlot {
+    size: (u32, u32),
+    hotspot: (f64, f64),
+    _texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+}
+
+/// 已上传的叠加层；尺寸不变时复用纹理。
+struct OverlaySlot {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+}
+
+pub struct Compositor {
+    ctx: Arc<Context>,
+    canvas: (u32, u32),
+    source: (u32, u32),
+    inner: (f64, f64, f64, f64),
+    radius: f64,
+    /// 内框整像素范围（x0, y0, x1, y1），特效与光标的裁剪矩形。
+    clip: (u32, u32, u32, u32),
+    source_texture: wgpu::Texture,
+    _base_texture: wgpu::Texture,
+    target: wgpu::Texture,
+    compose_pipeline: wgpu::RenderPipeline,
+    compose_uniform: wgpu::Buffer,
+    compose_bind: wgpu::BindGroup,
+    mark_pipeline: wgpu::RenderPipeline,
+    mark_layout: wgpu::BindGroupLayout,
+    mark_buffer: wgpu::Buffer,
+    mark_capacity: usize,
+    canvas_uniform: wgpu::Buffer,
+    mark_bind: wgpu::BindGroup,
+    cursor_pipeline: wgpu::RenderPipeline,
+    cursor_layout: wgpu::BindGroupLayout,
+    cursor_uniform: wgpu::Buffer,
+    cursors: HashMap<usize, CursorSlot>,
+    overlay_pipeline: wgpu::RenderPipeline,
+    overlay_layout: wgpu::BindGroupLayout,
+    overlay_uniform: wgpu::Buffer,
+    overlay: Option<OverlaySlot>,
+    /// NV12 计算通道；宽高为奇数或超出存储缓冲上限时为 None，只能回读 BGRA。
+    nv12: Option<Nv12Stage>,
+    /// 回读缓冲：容量取 BGRA（行按 256 字节对齐）与 NV12 中较大者。
+    staging: wgpu::Buffer,
+    /// 逐帧复用的特效参数缓冲，避免每帧分配。
+    scratch: Vec<u8>,
+}
+
+struct Nv12Stage {
+    pipeline: wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+    _uniform: wgpu::Buffer,
+    stride: u32,
+    /// GPU 缓冲字节数（含行宽对齐）。
+    padded_len: u64,
+}
+
+fn push_f32(out: &mut Vec<u8>, values: &[f32]) {
+    for value in values {
+        out.extend_from_slice(&value.to_ne_bytes());
+    }
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    push_f32(&mut out, values);
+    out
+}
+
+fn rgb(color: [u8; 3]) -> [f32; 3] {
+    color.map(|c| f32::from(c) / 255.0)
+}
+
+/// 行字节数按 wgpu 的 256 字节拷贝对齐。
+fn padded_row(width: u32) -> u32 {
+    let unpadded = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    unpadded.div_ceil(align) * align
+}
+
+fn texture_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn buffer_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+const UNIFORM: wgpu::BufferBindingType = wgpu::BufferBindingType::Uniform;
+
+impl Compositor {
+    /// 按画布与录制画面尺寸创建全部 GPU 对象并上传底图。尺寸为零、超出设备上限或数据长度不符时返回错误。
+    pub fn new(ctx: Arc<Context>, scene: &Scene<'_>) -> Result<Self, GpuError> {
+        let (cw, ch) = scene.canvas;
+        let (sw, sh) = scene.source;
+        let max = ctx.limits.max_texture_dimension_2d;
+        if cw == 0 || ch == 0 || sw == 0 || sh == 0 || cw.max(ch).max(sw).max(sh) > max {
+            return Err(GpuError(format!("画面尺寸超出 GPU 支持范围：画布 {cw}×{ch}，录制 {sw}×{sh}，上限 {max}")));
+        }
+        if scene.base_bgra.len() != cw as usize * ch as usize * 4 {
+            return Err("底图长度与画布尺寸不一致。".into());
+        }
+        let device = &ctx.device;
+        // 创建期间的校验错误一并在末尾检查，失败时整个合成器不可用。
+        ctx.errors.take()?;
+        let (ix, iy, iw, ih) = scene.inner;
+        // 与 CPU 端 Composer::clip 相同：内框外扩到整像素后夹到画布内。
+        let clip = (
+            ix.floor().max(0.0) as u32,
+            iy.floor().max(0.0) as u32,
+            ((ix + iw).ceil().min(f64::from(cw)).max(0.0)) as u32,
+            ((iy + ih).ceil().min(f64::from(ch)).max(0.0)) as u32,
+        );
+
+        let texture = |label: &str, size: (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let base_texture = texture("snap-gpu base", scene.canvas, wgpu::TextureFormat::Bgra8Unorm, sampled);
+        write_bgra(&ctx.queue, &base_texture, scene.canvas, scene.base_bgra);
+        let source_texture = texture("snap-gpu source", scene.source, wgpu::TextureFormat::Bgra8Unorm, sampled);
+        let target = texture(
+            "snap-gpu target",
+            scene.canvas,
+            TARGET_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let module = |label: &str, source: &'static str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
+        };
+        let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+        };
+        // 渲染管线：无顶点缓冲，三角形列表；`blend` 为 None 时直接覆盖。
+        let render_pipeline = |label: &str, shader: &wgpu::ShaderModule, group: &wgpu::BindGroupLayout, vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(group)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some(vs),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState { format: TARGET_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+
+        // 合成：底图 + 视野 + 聚光，覆盖写入整个画布。
+        let compose_shader = module("snap-gpu compose", include_str!("shaders/compose.wgsl"));
+        let compose_layout = layout(
+            "snap-gpu compose",
+            &[buffer_entry(0, fragment, UNIFORM), texture_entry(1, fragment), texture_entry(2, fragment)],
+        );
+        let compose_pipeline = render_pipeline("snap-gpu compose", &compose_shader, &compose_layout, "vs_full", "fs_compose", None);
+        let compose_uniform = buffer("snap-gpu compose uniform", (16 + 4 * MAX_VIEWS as u64) * 4, uniform_usage);
+        let (base_view, source_view, target_view) = (view(&base_texture), view(&source_texture), view(&target));
+        let compose_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("snap-gpu compose"),
+            layout: &compose_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: compose_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&base_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&source_view) },
+            ],
+        });
+
+        // 特效：存储缓冲里的实例，普通 alpha 混合。
+        let mark_shader = module("snap-gpu marks", include_str!("shaders/marks.wgsl"));
+        let mark_layout = layout(
+            "snap-gpu marks",
+            &[buffer_entry(0, both, wgpu::BufferBindingType::Storage { read_only: true }), buffer_entry(1, wgpu::ShaderStages::VERTEX, UNIFORM)],
+        );
+        let mark_pipeline =
+            render_pipeline("snap-gpu marks", &mark_shader, &mark_layout, "vs_mark", "fs_mark", Some(wgpu::BlendState::ALPHA_BLENDING));
+        let canvas_uniform = buffer("snap-gpu canvas uniform", 16, uniform_usage);
+        ctx.queue.write_buffer(&canvas_uniform, 0, &floats(&[cw as f32, ch as f32, 0.0, 0.0]));
+        let mark_buffer = mark_storage(device, INITIAL_MARKS);
+        let mark_bind = mark_bind_group(device, &mark_layout, &mark_buffer, &canvas_uniform);
+
+        // 光标与叠加层：预乘 alpha 混合。
+        let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let cursor_shader = module("snap-gpu cursor", include_str!("shaders/cursor.wgsl"));
+        let cursor_layout = layout("snap-gpu cursor", &[buffer_entry(0, both, UNIFORM), texture_entry(1, fragment)]);
+        let cursor_pipeline = render_pipeline("snap-gpu cursor", &cursor_shader, &cursor_layout, "vs_cursor", "fs_cursor", premultiplied);
+        let cursor_uniform = buffer("snap-gpu cursor uniform", 16 * 4, uniform_usage);
+        let overlay_shader = module("snap-gpu overlay", include_str!("shaders/overlay.wgsl"));
+        let overlay_layout = layout("snap-gpu overlay", &[buffer_entry(0, both, UNIFORM), texture_entry(1, fragment)]);
+        let overlay_pipeline =
+            render_pipeline("snap-gpu overlay", &overlay_shader, &overlay_layout, "vs_overlay", "fs_overlay", premultiplied);
+        let overlay_uniform = buffer("snap-gpu overlay uniform", 8 * 4, uniform_usage);
+
+        // NV12：只有偶数尺寸且不超过存储缓冲上限时可用。
+        let nv12 = match nv12_sizes(cw, ch) {
+            Some((padded_len, _)) if padded_len <= ctx.limits.max_storage_buffer_binding_size && padded_len <= ctx.limits.max_buffer_size => {
+                let shader = module("snap-gpu nv12", include_str!("shaders/nv12.wgsl"));
+                let compute = wgpu::ShaderStages::COMPUTE;
+                let group = layout(
+                    "snap-gpu nv12",
+                    &[
+                        buffer_entry(0, compute, UNIFORM),
+                        texture_entry(1, compute),
+                        buffer_entry(2, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+                    ],
+                );
+                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("snap-gpu nv12"),
+                    bind_group_layouts: &[Some(&group)],
+                    immediate_size: 0,
+                });
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("snap-gpu nv12"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("cs_nv12"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+                let stride = (cw + 3) & !3;
+                let uniform = buffer("snap-gpu nv12 uniform", 16, uniform_usage);
+                let mut size = Vec::with_capacity(16);
+                for value in [cw, ch, stride, 0] {
+                    size.extend_from_slice(&value.to_ne_bytes());
+                }
+                ctx.queue.write_buffer(&uniform, 0, &size);
+                let output = buffer("snap-gpu nv12", padded_len, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("snap-gpu nv12"),
+                    layout: &group,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+                    ],
+                });
+                Some(Nv12Stage { pipeline, bind, buffer: output, _uniform: uniform, stride, padded_len })
+            }
+            _ => None,
+        };
+        let bgra_len = u64::from(padded_row(cw)) * u64::from(ch);
+        let staging_len = nv12.as_ref().map_or(bgra_len, |stage| stage.padded_len.max(bgra_len));
+        let staging = buffer("snap-gpu readback", staging_len, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let compositor = Self {
+            canvas: scene.canvas,
+            source: scene.source,
+            inner: scene.inner,
+            radius: scene.radius,
+            clip,
+            source_texture,
+            _base_texture: base_texture,
+            target,
+            compose_pipeline,
+            compose_uniform,
+            compose_bind,
+            mark_pipeline,
+            mark_layout,
+            mark_buffer,
+            mark_capacity: INITIAL_MARKS,
+            canvas_uniform,
+            mark_bind,
+            cursor_pipeline,
+            cursor_layout,
+            cursor_uniform,
+            cursors: HashMap::new(),
+            overlay_pipeline,
+            overlay_layout,
+            overlay_uniform,
+            overlay: None,
+            nv12,
+            staging,
+            scratch: Vec::with_capacity(INITIAL_MARKS * MARK_FLOATS * 4),
+            ctx,
+        };
+        compositor.ctx.errors.take()?;
+        Ok(compositor)
+    }
+
+    /// 能否直接输出 NV12（画布宽高为偶数）。
+    pub fn supports_nv12(&self) -> bool {
+        self.nv12.is_some()
+    }
+
+    pub fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
+    /// 光标形状是否已上传。
+    pub fn has_cursor(&self, shape: usize) -> bool {
+        self.cursors.contains_key(&shape)
+    }
+
+    /// 上传一个光标形状（RGBA，未预乘）并缓存；同一编号只需上传一次。
+    pub fn upload_cursor(&mut self, shape: usize, size: (u32, u32), hotspot: (u32, u32), rgba: &[u8]) -> Result<(), GpuError> {
+        if size.0 == 0 || size.1 == 0 || rgba.len() != size.0 as usize * size.1 as usize * 4 {
+            return Err("光标图像长度与尺寸不一致。".into());
+        }
+        let device = &self.ctx.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("snap-gpu cursor"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        write_bgra(&self.ctx.queue, &texture, size, rgba);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("snap-gpu cursor"),
+            layout: &self.cursor_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.cursor_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            ],
+        });
+        self.cursors.insert(shape, CursorSlot { size, hotspot: (f64::from(hotspot.0), f64::from(hotspot.1)), _texture: texture, bind });
+        self.ctx.errors.take()
+    }
+
+    /// 上传叠加层（尺寸不变时复用纹理）；之后的帧以 `overlay: true` 绘制。叠加层须完全落在画布内。
+    pub fn set_overlay(&mut self, overlay: &Overlay<'_>) -> Result<(), GpuError> {
+        let size = (overlay.width, overlay.height);
+        if size.0 == 0
+            || size.1 == 0
+            || overlay.x + size.0 > self.canvas.0
+            || overlay.y + size.1 > self.canvas.1
+            || overlay.premultiplied_bgra.len() != size.0 as usize * size.1 as usize * 4
+        {
+            return Err("叠加层超出画布或长度不一致。".into());
+        }
+        if self.overlay.as_ref().is_none_or(|slot| slot.size != size) {
+            let device = &self.ctx.device;
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("snap-gpu overlay"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("snap-gpu overlay"),
+                layout: &self.overlay_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.overlay_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                ],
+            });
+            self.overlay = Some(OverlaySlot { size, texture, bind });
+        }
+        let Some(slot) = self.overlay.as_ref() else { unreachable!("刚准备好叠加层") };
+        write_bgra(&self.ctx.queue, &slot.texture, size, overlay.premultiplied_bgra);
+        let (cw, ch) = self.canvas;
+        self.ctx.queue.write_buffer(
+            &self.overlay_uniform,
+            0,
+            &floats(&[overlay.x as f32, overlay.y as f32, size.0 as f32, size.1 as f32, cw as f32, ch as f32, 0.0, 0.0]),
+        );
+        self.ctx.errors.take()
+    }
+
+    /// 合成一帧并回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）。
+    pub fn render(&mut self, frame: &FrameDesc<'_>, output: Output, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
+        let (sw, sh) = self.source;
+        let (cw, ch) = self.canvas;
+        if frame.source_bgra.len() != sw as usize * sh as usize * 4 {
+            return Err("录制画面尺寸与合成器不一致。".into());
+        }
+        if frame.views.len() > MAX_VIEWS {
+            return Err("视野数量超过上限。".into());
+        }
+        if output == Output::Nv12 && self.nv12.is_none() {
+            return Err("当前画布尺寸不能直接输出 NV12。".into());
+        }
+        let mut stats = FrameStats::default();
+        let queue = &self.ctx.queue;
+        write_bgra(queue, &self.source_texture, self.source, frame.source_bgra);
+        stats.upload_bytes += frame.source_bgra.len() as u64;
+
+        // 合成参数：内框、裁剪范围、圆角与视野、聚光。
+        let (ix, iy, iw, ih) = self.inner;
+        let (x0, y0, x1, y1) = self.clip;
+        let spot = frame.spotlight.map_or([0.0; 4], |s| [s.center.0 as f32, s.center.1 as f32, s.radius as f32, s.strength.clamp(0.0, 1.0) as f32]);
+        let mut uniform = Vec::with_capacity(16 + 4 * MAX_VIEWS);
+        uniform.extend_from_slice(&[ix as f32, iy as f32, iw as f32, ih as f32]);
+        uniform.extend_from_slice(&[x0 as f32, y0 as f32, x1 as f32, y1 as f32]);
+        uniform.extend_from_slice(&[self.radius as f32, frame.views.len() as f32, sw as f32, sh as f32]);
+        uniform.extend_from_slice(&spot);
+        for index in 0..MAX_VIEWS {
+            match frame.views.get(index) {
+                // 与 CPU 一致：每个视野记左上角与“视野宽 / 内框宽”的比例。
+                Some(&(vx, vy, vw, vh)) => uniform.extend_from_slice(&[vx as f32, vy as f32, (vw / iw) as f32, (vh / ih) as f32]),
+                None => uniform.extend_from_slice(&[0.0; 4]),
+            }
+        }
+        let uniform = floats(&uniform);
+        queue.write_buffer(&self.compose_uniform, 0, &uniform);
+        stats.upload_bytes += uniform.len() as u64;
+
+        // 特效实例；容量不够时扩容（重建缓冲与绑定组，只在特效数量创新高时发生）。
+        let marks = self.pack_marks(frame.marks);
+        if marks > self.mark_capacity {
+            let capacity = marks.next_power_of_two();
+            self.mark_buffer = mark_storage(&self.ctx.device, capacity);
+            self.mark_bind = mark_bind_group(&self.ctx.device, &self.mark_layout, &self.mark_buffer, &self.canvas_uniform);
+            self.mark_capacity = capacity;
+        }
+        if marks > 0 {
+            self.ctx.queue.write_buffer(&self.mark_buffer, 0, &self.scratch);
+            stats.upload_bytes += self.scratch.len() as u64;
+        }
+        let cursor = match frame.cursor {
+            Some(draw) => self.prepare_cursor(draw)?,
+            None => None,
+        };
+        if cursor.is_some() {
+            stats.upload_bytes += 16 * 4;
+        }
+
+        let device = &self.ctx.device;
+        let target_view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snap-gpu frame") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("snap-gpu compose"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.compose_pipeline);
+            pass.set_bind_group(0, &self.compose_bind, &[]);
+            pass.draw(0..3, 0..1);
+            // 特效与光标只画在画面内框里（CPU 端同样裁剪），按键叠加层画在整幅画布上。
+            let clipped = x1 > x0 && y1 > y0;
+            if clipped {
+                pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                if marks > 0 {
+                    pass.set_pipeline(&self.mark_pipeline);
+                    pass.set_bind_group(0, &self.mark_bind, &[]);
+                    pass.draw(0..6, 0..marks as u32);
+                }
+                if let Some(shape) = cursor {
+                    if let Some(slot) = self.cursors.get(&shape) {
+                        pass.set_pipeline(&self.cursor_pipeline);
+                        pass.set_bind_group(0, &slot.bind, &[]);
+                        pass.draw(0..6, 0..1);
+                    }
+                }
+                pass.set_scissor_rect(0, 0, cw, ch);
+            }
+            if frame.overlay {
+                if let Some(slot) = self.overlay.as_ref() {
+                    pass.set_pipeline(&self.overlay_pipeline);
+                    pass.set_bind_group(0, &slot.bind, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+        }
+        let read_len = match (output, self.nv12.as_ref()) {
+            (Output::Nv12, Some(stage)) => {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("snap-gpu nv12"), timestamp_writes: None });
+                    pass.set_pipeline(&stage.pipeline);
+                    pass.set_bind_group(0, &stage.bind, &[]);
+                    pass.dispatch_workgroups((stage.stride / 4).div_ceil(WORKGROUP), (ch / 2).div_ceil(WORKGROUP), 1);
+                }
+                encoder.copy_buffer_to_buffer(&stage.buffer, 0, &self.staging, 0, stage.padded_len);
+                stage.padded_len
+            }
+            _ => {
+                let row = padded_row(cw);
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo { texture: &self.target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.staging,
+                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ch) },
+                    },
+                    wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+                );
+                u64::from(row) * u64::from(ch)
+            }
+        };
+        let started = Instant::now();
+        let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
+        let slice = self.staging.slice(..read_len);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.ctx
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(10)) })
+            .map_err(|e| GpuError(format!("等待 GPU 合成超时或失败：{e}")))?;
+        let mapped = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| GpuError::from("GPU 回读没有完成。"))?
+            .map_err(|e| GpuError(format!("GPU 回读映射失败：{e}")));
+        if let Err(error) = mapped {
+            // 映射失败时缓冲仍处于待映射状态，取消映射后下一帧才能复用。
+            self.staging.unmap();
+            return Err(error);
+        }
+        stats.gpu_millis = started.elapsed().as_secs_f64() * 1000.0;
+        let copied = (|| -> Result<u64, GpuError> {
+            let view = slice.get_mapped_range().map_err(|e| GpuError(format!("GPU 回读映射失败：{e}")))?;
+            out.clear();
+            match (output, self.nv12.as_ref()) {
+                (Output::Nv12, Some(stage)) => {
+                    // 行宽对齐时去掉每行末尾的补齐字节；宽度是 4 的倍数时一次复制。
+                    let (stride, width) = (stage.stride as usize, cw as usize);
+                    let rows = ch as usize + ch as usize / 2;
+                    if stride == width {
+                        out.extend_from_slice(&view[..width * rows]);
+                    } else {
+                        out.reserve(width * rows);
+                        for row in view.chunks_exact(stride).take(rows) {
+                            out.extend_from_slice(&row[..width]);
+                        }
+                    }
+                }
+                _ => {
+                    let (row, width) = (padded_row(cw) as usize, cw as usize * 4);
+                    out.reserve(width * ch as usize);
+                    for line in view.chunks_exact(row).take(ch as usize) {
+                        out.extend_from_slice(&line[..width]);
+                    }
+                }
+            }
+            Ok(out.len() as u64)
+        })();
+        self.staging.unmap();
+        stats.readback_bytes = copied?;
+        self.ctx.errors.take()?;
+        Ok(stats)
+    }
+
+    /// 把特效写进 `scratch`（每个 16 个 f32），返回数量；完全透明或不在范围内的特效跳过。
+    fn pack_marks(&mut self, marks: &[Mark]) -> usize {
+        self.scratch.clear();
+        let mut count = 0;
+        for mark in marks {
+            let values: [f32; MARK_FLOATS] = match *mark {
+                Mark::Segment { from, to, width, color, alpha } => {
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let half = (width / 2.0).max(0.5);
+                    let reach = half + 1.0;
+                    let [r, g, b] = rgb(color);
+                    let bounds = [from.0.min(to.0) - reach, from.1.min(to.1) - reach, from.0.max(to.0) + reach, from.1.max(to.1) + reach];
+                    [
+                        from.0 as f32, from.1 as f32, to.0 as f32, to.1 as f32,
+                        half as f32, alpha as f32, 0.0, 0.0,
+                        r, g, b, 1.0,
+                        bounds[0].floor() as f32, bounds[1].floor() as f32, bounds[2].ceil() as f32, bounds[3].ceil() as f32,
+                    ]
+                }
+                Mark::Ripple { center, radius, thickness, color, alpha } => {
+                    if alpha <= 0.0 || thickness <= 0.0 {
+                        continue;
+                    }
+                    let reach = radius + thickness;
+                    let [r, g, b] = rgb(color);
+                    [
+                        center.0 as f32, center.1 as f32, radius as f32, (thickness / 2.0) as f32,
+                        0.0, alpha as f32, 1.0, 0.0,
+                        r, g, b, 1.0,
+                        (center.0 - reach).floor() as f32, (center.1 - reach).floor() as f32,
+                        (center.0 + reach).ceil() as f32, (center.1 + reach).ceil() as f32,
+                    ]
+                }
+            };
+            push_f32(&mut self.scratch, &values);
+            count += 1;
+        }
+        count
+    }
+
+    /// 写光标参数；形状未上传或倍率无效时返回 None（不画）。
+    fn prepare_cursor(&mut self, draw: CursorDraw) -> Result<Option<usize>, GpuError> {
+        let Some(slot) = self.cursors.get(&draw.shape) else { return Ok(None) };
+        if draw.scale <= 0.0 {
+            return Ok(None);
+        }
+        let (sin, cos) = draw.tilt.to_radians().sin_cos();
+        let (hx, hy) = slot.hotspot;
+        let (w, h) = (f64::from(slot.size.0), f64::from(slot.size.1));
+        // 四角经缩放、绕热点旋转后的外接框（与 CPU 端相同），裁剪由剪刀矩形完成。
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| {
+            let (dx, dy) = ((x - hx) * draw.scale, (y - hy) * draw.scale);
+            (draw.at.0 + dx * cos - dy * sin, draw.at.1 + dx * sin + dy * cos)
+        });
+        let min_x = corners.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor();
+        let max_x = corners.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil();
+        let min_y = corners.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor();
+        let max_y = corners.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil();
+        let (cw, ch) = self.canvas;
+        let values = [
+            draw.at.0 as f32, draw.at.1 as f32, draw.scale as f32, 0.0,
+            cos as f32, sin as f32, hx as f32, hy as f32,
+            min_x as f32, min_y as f32, max_x as f32, max_y as f32,
+            cw as f32, ch as f32, 0.0, 0.0,
+        ];
+        self.ctx.queue.write_buffer(&self.cursor_uniform, 0, &floats(&values));
+        Ok(Some(draw.shape))
+    }
+}
+
+fn mark_storage(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("snap-gpu marks"),
+        size: (capacity * MARK_FLOATS * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn mark_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, marks: &wgpu::Buffer, canvas: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("snap-gpu marks"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: marks.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: canvas.as_entire_binding() },
+        ],
+    })
+}
+
+/// 上传紧密排列的 4 字节像素（BGRA 或 RGBA 由纹理格式决定）。
+fn write_bgra(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32, u32), data: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * 4), rows_per_image: Some(size.1) },
+        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+    );
+}

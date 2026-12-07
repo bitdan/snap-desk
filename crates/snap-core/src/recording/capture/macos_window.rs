@@ -148,6 +148,10 @@ impl Shared {
                 );
                 let target = &mut image.data[y * row..(y + 1) * row];
                 target.copy_from_slice(source);
+                if y == 0 {
+                    // IOSurface 映射到 CPU 后整帧逐行复制，按一次回读计。
+                    crate::recording::stats::COPIES.gpu_readback(row * r.height as usize);
+                }
                 // 窗口圆角外是透明像素；视频不带透明通道，统一视为不透明。
                 for alpha in target.iter_mut().skip(3).step_by(4) {
                     *alpha = 255;

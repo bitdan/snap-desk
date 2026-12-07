@@ -31,6 +31,21 @@ test('core crate 不依赖界面框架且内嵌资源存在', t => {
   assert.ok(issues.some(issue => issue.includes('内嵌资源不存在 missing.sql')))
 })
 
+test('GPU 合成引擎不依赖业务核心与界面框架，着色器内嵌资源必须存在', t => {
+  assert.deepEqual(fixture(t, {
+    'crates/snap-gpu/Cargo.toml': '[dependencies]\nwgpu = "30"\n# 供 snap-core = 调用的说明不算\n',
+    'crates/snap-gpu/src/lib.rs': 'const S: &str = include_str!("shaders/a.wgsl");',
+    'crates/snap-gpu/src/shaders/a.wgsl': '',
+  }), [])
+  const issues = fixture(t, {
+    'crates/snap-gpu/Cargo.toml': '[dependencies]\nsnap-core = { path = "../snap-core" }\n',
+    'crates/snap-gpu/src/lib.rs': 'use snap_core::recording;\nconst S: &str = include_str!("shaders/missing.wgsl");',
+  })
+  assert.ok(issues.some(issue => issue.startsWith('crates/snap-gpu/Cargo.toml') && issue.includes('snap-gpu 不得依赖')))
+  assert.ok(issues.some(issue => issue.startsWith('crates/snap-gpu/src/lib.rs') && issue.includes('snap-gpu 不得依赖')))
+  assert.ok(issues.some(issue => issue.includes('内嵌资源不存在 shaders/missing.wgsl')))
+})
+
 test('应用与工具可以依赖 GPUI，但内嵌资源和路径模块必须存在', t => {
   assert.deepEqual(fixture(t, { 'apps/desktop-gpui/src/main.rs': 'use gpui_kit::App;' }), [])
   const issues = fixture(t, {

@@ -407,6 +407,8 @@ impl Encoder for AvFoundation {
                 return Ok(false);
             }
             let buffer = self.pixel_buffer(image)?;
+            // BGRA 逐行复制进 CVPixelBuffer（VideoToolbox 不能直接借用 Rust 内存）。
+            crate::recording::stats::COPIES.cpu_copy(image.data.len());
             self.append(buffer, pts)?;
             self.converted += image.data.len() as u64;
             Ok(true)

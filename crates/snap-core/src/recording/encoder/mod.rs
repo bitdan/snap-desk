@@ -37,6 +37,19 @@ pub trait Encoder {
     fn converted_bytes(&self) -> u64;
     /// 提交一帧；返回 false 表示时间戳重复、该帧被丢弃（录制继续）。
     fn push(&mut self, image: &BgraImage, pts: i64) -> Result<bool, String>;
+    /// 能否直接接收 NV12（GPU 合成在着色器里转换后回读的格式），见 [`accepts_nv12`]。
+    fn accepts_nv12(&self) -> bool {
+        false
+    }
+    /// 提交已转换好的 NV12（BT.601 有限范围、紧密排列、偶数宽高），省去 CPU 颜色转换；
+    /// 只有 [`Encoder::accepts_nv12`] 为 true 的编码器实现。返回值含义同 [`Encoder::push`]。
+    fn push_nv12(&mut self, _nv12: &[u8], _pts: i64) -> Result<bool, String> {
+        Err("当前编码器不接收 NV12 画面。".into())
+    }
+    /// 颜色转换或补边复制的累计耗时（毫秒），包含在 push 的耗时之内；不单独统计的编码器为 0。
+    fn convert_millis(&self) -> f64 {
+        0.0
+    }
     /// 音视频交给同一个 Sink Writer，时间单位均为 100 ns；GIF 不允许声音。
     fn push_audio(&mut self, _: &AudioPacket) -> Result<(), String> {
         Err("当前编码格式不支持音频。".into())
@@ -44,6 +57,12 @@ pub trait Encoder {
     /// 静态桌面也要推进视频流，否则 MP4 交织器可能长期缓存音频等待下一视频样本。
     fn advance_video(&mut self, _: i64) -> Result<(), String> { Ok(()) }
     fn finish(&mut self, end: i64) -> Result<(), String>;
+}
+
+/// 该格式的编码器是否接收 NV12（导出合成线程在编码器创建前据此选择 GPU 回读格式）。
+/// 只有 Windows Media Foundation 以 NV12 为输入；macOS 与 Linux 编码器、GIF 都接收 BGRA。
+pub fn accepts_nv12(format: OutputFormat) -> bool {
+    cfg!(target_os = "windows") && !matches!(format, OutputFormat::Gif)
 }
 
 pub fn create(

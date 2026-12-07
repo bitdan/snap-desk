@@ -289,7 +289,10 @@ mod platform {
                 let bytes = unsafe { contiguous(&sample)? };
                 if video {
                     let (_, rows, stride) = self.frame;
+                    // 两次整帧 CPU 复制：MF 缓冲 → Vec（硬件解码时含显存回读），NV12 → BGRA。
+                    crate::recording::stats::COPIES.cpu_copy(bytes.len());
                     let image = nv12_to_bgra(&bytes, stride, rows as usize, self.size.0, self.size.1)?;
+                    crate::recording::stats::COPIES.cpu_copy(image.data.len());
                     return Ok(Some(Packet::Video { pts, image }));
                 }
                 let samples = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -333,6 +336,7 @@ fn copy_bgra(data: &[u8], stride: usize, rows: usize, width: u32, height: u32) -
         return Err("解码画面数据不完整。".into());
     }
     let mut image = BgraImage::new(width, height);
+    crate::recording::stats::COPIES.cpu_copy(w * h * 4);
     for (y, out) in image.data.chunks_exact_mut(w * 4).enumerate() {
         out.copy_from_slice(&data[y * stride..y * stride + w * 4]);
         for pixel in out.chunks_exact_mut(4) {

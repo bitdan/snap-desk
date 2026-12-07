@@ -1,0 +1,331 @@
+//! 导出时的 GPU 合成：把 [`super::Renderer`] 的绘制计划换算成 snap-gpu 的指令并回读结果。
+//!
+//! CPU 合成器（[`super::compose::Composer`]）仍是像素基准：底图（背景 + 阴影）由它算好后整张上传，
+//! 视野、聚光、特效与光标在着色器里按同一公式绘制，按键提示在 CPU 上栅格化成叠加层、内容变化时才上传。
+//! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
+use super::{compose::Composer, KeyHints, Plan, PlanMark};
+use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
+use snap_gpu::{Context, ContextOptions, Output};
+use std::sync::{Arc, Mutex};
+
+/// 进程内共享的 GPU 设备：创建一次需要几十到几百毫秒，多次导出复用。
+/// 创建失败后本进程不再尝试（避免每次导出都等一次失败）；设备丢失时丢弃，下次导出重新创建。
+enum Shared {
+    Untried,
+    Ready(Arc<Context>),
+    Unavailable,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared::Untried);
+
+/// 环境变量 `SNAP_DESK_GPU=0` 关闭 GPU 合成（排查画面问题、对比性能）。
+pub fn enabled() -> bool {
+    std::env::var_os("SNAP_DESK_GPU").is_none_or(|value| value != "0")
+}
+
+/// 取共享设备；不可用时返回原因。
+pub fn context() -> Result<Arc<Context>, String> {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Shared::Ready(context) = &*shared {
+        if !context.is_lost() {
+            return Ok(Arc::clone(context));
+        }
+        *shared = Shared::Untried;
+    }
+    if matches!(*shared, Shared::Unavailable) {
+        return Err("GPU 不可用（本次运行已检测过）。".into());
+    }
+    match Context::new(ContextOptions::default()) {
+        Ok(context) => {
+            let adapter = context.adapter();
+            log::info!(
+                "event=gpu.ready module=gpu adapter={:?} backend={} software={}",
+                adapter.name,
+                adapter.backend,
+                adapter.software
+            );
+            *shared = Shared::Ready(Arc::clone(&context));
+            Ok(context)
+        }
+        Err(error) => {
+            *shared = Shared::Unavailable;
+            Err(error.to_string())
+        }
+    }
+}
+
+/// 按键提示带：画布全宽、角落所在的一条横带；只栅格化这一条，4K 下也只有一两兆字节。
+struct KeyBand {
+    y: u32,
+    black: BgraImage,
+    white: BgraImage,
+    /// 最近一次上传的预乘内容；相同则不再上传。
+    uploaded: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+/// 一次导出的 GPU 合成状态。
+pub struct GpuFrames {
+    compositor: snap_gpu::Compositor,
+    canvas: (u32, u32),
+    views: Vec<(f64, f64, f64, f64)>,
+    marks: Vec<snap_gpu::Mark>,
+    band: Option<KeyBand>,
+}
+
+impl GpuFrames {
+    /// 按 CPU 合成器的底图与画面位置准备 GPU 资源；`context` 通常来自 [`context`]。
+    pub fn new(context: Arc<Context>, composer: &Composer, source: (u32, u32)) -> Result<Self, String> {
+        let layout = composer.layout;
+        let scene = snap_gpu::Scene {
+            canvas: layout.canvas,
+            source,
+            base_bgra: composer.base(),
+            inner: layout.inner,
+            radius: layout.radius,
+        };
+        let compositor = snap_gpu::Compositor::new(context, &scene).map_err(|e| e.to_string())?;
+        COPIES.gpu_upload(composer.base().len());
+        Ok(Self { compositor, canvas: layout.canvas, views: Vec::with_capacity(8), marks: Vec::with_capacity(64), band: None })
+    }
+
+    pub fn supports_nv12(&self) -> bool {
+        self.compositor.supports_nv12()
+    }
+
+    pub fn adapter(&self) -> &snap_gpu::AdapterSummary {
+        self.compositor.context().adapter()
+    }
+
+    /// 合成一帧并回读到 `out`（BGRA 或 NV12，紧密排列）。
+    pub fn render(
+        &mut self,
+        shapes: &[CursorShape],
+        plan: &Plan,
+        image: &BgraImage,
+        output: Output,
+        out: &mut Vec<u8>,
+    ) -> Result<snap_gpu::FrameStats, String> {
+        let source = (f64::from(image.width), f64::from(image.height));
+        self.views.clear();
+        self.views.extend(plan.views.iter().map(|view| view.rect(source)));
+        self.marks.clear();
+        for mark in &plan.marks {
+            match *mark {
+                PlanMark::Segment { from, to, width, color, alpha } => {
+                    self.marks.push(snap_gpu::Mark::Segment { from, to, width, color, alpha });
+                }
+                // 与 Composer::draw_ripple 相同的半径、环宽与淡出。
+                PlanMark::Ripple { center, progress, size, color } => {
+                    if (0.0..1.0).contains(&progress) {
+                        self.marks.push(snap_gpu::Mark::Ripple {
+                            center,
+                            radius: size * (0.25 + 0.75 * progress),
+                            thickness: (size * 0.12).max(1.5),
+                            color,
+                            alpha: 0.7 * (1.0 - progress),
+                        });
+                    }
+                }
+            }
+        }
+        let cursor = match plan.cursor {
+            Some(cursor) => match shapes.get(cursor.shape) {
+                Some(shape) => {
+                    if !self.compositor.has_cursor(cursor.shape) {
+                        self.compositor
+                            .upload_cursor(cursor.shape, (shape.width, shape.height), shape.hotspot, &shape.rgba)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Some(snap_gpu::CursorDraw { shape: cursor.shape, at: cursor.at, scale: cursor.scale, tilt: cursor.tilt })
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let overlay = match &plan.keys {
+            Some(keys) => self.key_overlay(keys)?,
+            None => false,
+        };
+        let frame = snap_gpu::FrameDesc {
+            source_bgra: &image.data,
+            views: &self.views,
+            spotlight: plan.spotlight.map(|(center, radius, strength)| snap_gpu::Spotlight { center, radius, strength }),
+            marks: &self.marks,
+            cursor,
+            overlay,
+        };
+        let stats = self.compositor.render(&frame, output, out).map_err(|e| e.to_string())?;
+        COPIES.gpu_upload(image.data.len());
+        COPIES.gpu_readback(stats.readback_bytes as usize);
+        Ok(stats)
+    }
+
+    /// 在角落横带上画按键提示：分别画在黑底与白底上，二者之差即每个像素的不透明度
+    /// （提示是一连串“颜色 × a + 原色 × (1 − a)”混合，黑底结果正好是预乘颜色）。
+    /// 返回是否有可见内容；内容与上次相同则不重新上传。
+    fn key_overlay(&mut self, keys: &KeyHints) -> Result<bool, String> {
+        let (width, height) = self.canvas;
+        // 与 compositor::draw_label 的尺寸一致：最多三行，每行高 7 × 倍数 + 12，行距 4，离边 8。
+        let scale = (keys.style.size / 14).clamp(1, 4);
+        let band = (8 + 3 * (7 * scale + 12 + 4) + 4).min(height);
+        let top = matches!(keys.style.position, crate::recording::config::KeyPosition::TopLeft);
+        let y = if top { 0 } else { height - band };
+        let band = match self.band.take() {
+            Some(existing) if existing.y == y && existing.black.dimensions() == (width, band) => existing,
+            _ => KeyBand {
+                y,
+                black: BgraImage::new(width, band),
+                white: BgraImage::new(width, band),
+                uploaded: Vec::new(),
+                scratch: Vec::new(),
+            },
+        };
+        let mut band = band;
+        for pixel in band.black.data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        for pixel in band.white.data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        keys.draw(&mut band.black);
+        keys.draw(&mut band.white);
+        band.scratch.clear();
+        let mut visible = false;
+        for (black, white) in band.black.data.chunks_exact(4).zip(band.white.data.chunks_exact(4)) {
+            let alpha = 255 - white[0].saturating_sub(black[0]);
+            visible |= alpha > 0;
+            if alpha == 0 {
+                band.scratch.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                band.scratch.extend_from_slice(&[black[0].min(alpha), black[1].min(alpha), black[2].min(alpha), alpha]);
+            }
+        }
+        if visible && band.scratch != band.uploaded {
+            self.compositor
+                .set_overlay(&snap_gpu::Overlay { x: 0, y, width, height: band.black.height, premultiplied_bgra: &band.scratch })
+                .map_err(|e| e.to_string())?;
+            COPIES.gpu_upload(band.scratch.len());
+            std::mem::swap(&mut band.uploaded, &mut band.scratch);
+        }
+        self.band = Some(band);
+        Ok(visible)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::{
+        config::KeyPosition,
+        input_track::InputTrack,
+        polish::{camera::View, compose::Composer, draw, Background, Params, PlanCursor},
+    };
+    use std::mem::MaybeUninit;
+
+    /// 没有硬件适配器（无 GPU 的 CI）时跳过：Windows CI 的 WARP 在 DX12 下会访问冲突使整个测试进程崩溃。
+    fn test_context() -> Option<Arc<Context>> {
+        match Context::new(ContextOptions { allow_software: false }) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                eprintln!("跳过 GPU 测试：{error}");
+                None
+            }
+        }
+    }
+
+    fn pattern(width: u32, height: u32) -> BgraImage {
+        let mut image = BgraImage::new(width, height);
+        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i as u32 % width) as u8, (i as u32 / width) as u8);
+            pixel.copy_from_slice(&[x.wrapping_mul(3), y.wrapping_mul(5), x ^ y, 255]);
+        }
+        image
+    }
+
+    /// 覆盖全部绘制项：渐变背景、阴影、圆角、两个视野（运动模糊）、聚光、线段、波纹、倾斜光标与按键提示。
+    fn scene() -> (Composer, Vec<CursorShape>, Plan, BgraImage) {
+        let params = Params { background: Background::Gradient(1), padding: 0.08, radius: 0.05, shadow: true, ..Params::default() };
+        let composer = Composer::fit((320, 200), (300, 180), &params);
+        let mut arrow = Vec::new();
+        for i in 0..12 * 16 {
+            let (x, y) = (i % 12, i / 12);
+            let alpha = if x <= y { 255 } else if x == y + 1 { 128 } else { 0 };
+            arrow.extend_from_slice(&[255, (x * 20) as u8, 30, alpha]);
+        }
+        let shapes = vec![CursorShape { width: 12, height: 16, hotspot: (1, 1), rgba: arrow }];
+        let plan = Plan {
+            views: vec![View { center: (150.0, 90.0), scale: 1.6 }, View { center: (158.0, 94.0), scale: 1.7 }],
+            spotlight: Some(((160.0, 100.0), 40.0, 0.8)),
+            marks: vec![
+                PlanMark::Segment { from: (60.0, 60.0), to: (200.0, 120.0), width: 4.0, color: [0x40, 0xa0, 0xff], alpha: 0.7 },
+                PlanMark::Ripple { center: (150.0, 80.0), progress: 0.3, size: 30.0, color: [0xff, 0x70, 0x50] },
+            ],
+            cursor: Some(PlanCursor { shape: 0, at: (170.0, 110.0), scale: 1.5, tilt: 10.0 }),
+            keys: Some(KeyHints {
+                keys: vec![(0, "CTRL+S".into())],
+                pts: 2_000_000,
+                style: InputTrack::key_style(24, 800, KeyPosition::BottomRight),
+            }),
+        };
+        (composer, shapes, plan, pattern(300, 180))
+    }
+
+    #[test]
+    fn gpu_composition_matches_the_cpu_reference() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let cpu = draw(&composer, &shapes, &plan, &source);
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        let mut gpu = Vec::new();
+        frames.render(&shapes, &plan, &source, Output::Bgra, &mut gpu).unwrap();
+        assert_eq!(gpu.len(), cpu.data.len());
+        let diffs: Vec<u8> =
+            cpu.data.chunks_exact(4).zip(gpu.chunks_exact(4)).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap()).collect();
+        let max = *diffs.iter().max().unwrap();
+        let mean = diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / diffs.len() as f64;
+        let off = diffs.iter().filter(|d| **d > 3).count();
+        println!("GPU vs CPU: max {max}, mean {mean:.3}, >3: {off}/{}", diffs.len());
+        // 两边只差浮点与 8 位定点的舍入：平均差远小于 1 级，少数抗锯齿边缘差几级。
+        assert!(mean < 0.5, "平均差 {mean}");
+        assert!(off * 200 < diffs.len(), "差异超过 3 级的像素过多：{off}");
+        assert!(max <= 16, "最大差 {max}");
+        // 第二帧没有按键提示：叠加层不再绘制，结果仍与 CPU 一致。
+        let plain = Plan { keys: None, ..plan };
+        let cpu = draw(&composer, &shapes, &plain, &source);
+        frames.render(&shapes, &plain, &source, Output::Bgra, &mut gpu).unwrap();
+        let corner = |data: &[u8]| data[(190 * 320 + 300) * 4..][..3].to_vec();
+        assert!(corner(&cpu.data).iter().zip(corner(&gpu)).all(|(a, b)| a.abs_diff(b) <= 3));
+    }
+
+    #[test]
+    fn gpu_nv12_is_bit_exact_with_the_cpu_conversion() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        assert!(frames.supports_nv12());
+        let mut bgra = Vec::new();
+        frames.render(&shapes, &plan, &source, Output::Bgra, &mut bgra).unwrap();
+        let mut nv12 = Vec::new();
+        frames.render(&shapes, &plan, &source, Output::Nv12, &mut nv12).unwrap();
+        let image = BgraImage { width: 320, height: 200, data: bgra };
+        let mut expected = vec![0u8; 320 * 300];
+        // 已初始化的 u8 可以安全视为 MaybeUninit<u8>。
+        let target = unsafe { std::slice::from_raw_parts_mut(expected.as_mut_ptr().cast::<MaybeUninit<u8>>(), expected.len()) };
+        crate::recording::encoder::pixels_for_tests::nv12_into(&image, target).unwrap();
+        assert_eq!(nv12.len(), expected.len());
+        let mismatched = nv12.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(mismatched, 0, "NV12 与 CPU 转换不一致的字节数");
+    }
+
+    #[test]
+    fn mismatched_input_is_an_error_not_a_panic() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, _) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        let mut out = Vec::new();
+        assert!(frames.render(&shapes, &plan, &pattern(10, 10), Output::Bgra, &mut out).is_err());
+        // 出错后仍可继续使用（导出会改用 CPU，这里只确认不会留下坏状态）。
+        assert!(frames.render(&shapes, &plan, &pattern(300, 180), Output::Bgra, &mut out).is_ok());
+    }
+}

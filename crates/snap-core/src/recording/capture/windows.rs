@@ -397,6 +397,8 @@ impl Capture {
                 target.copy_from_slice(row);
             }
             self.context.Unmap(&self.staging, 0);
+            // 每帧一次 GPU 内部裁剪复制（CopySubresourceRegion）加一次暂存纹理 Map 回读到 CPU。
+            crate::recording::stats::COPIES.gpu_readback(image.data.len());
             Ok(VideoFrame { source_time, image })
         }
     }

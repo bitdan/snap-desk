@@ -40,6 +40,9 @@ pub fn collect(
     pool: std::sync::Arc<frame::FramePool>,
 ) {
     let state = host.state();
+    // 本次录制的帧搬运计数从这里起算（见 stats::COPIES）。
+    let copies_before = stats::COPIES.snapshot();
+    let config_fps = config.fps;
     let (sender, receiver) = mpsc::sync_channel::<QueuedFrame>(QUEUE_CAPACITY);
     let abort = std::sync::Arc::new(AtomicBool::new(false));
     let writer_abort = abort.clone();
@@ -476,6 +479,12 @@ pub fn collect(
             // 查询可能很久没发生；收尾日志前补一次最终水位，避免峰值统计停留在旧值。
             s.view.stats.queue_depth = queue.depth();
             s.view.stats.queue_peak = queue.peak();
+            let copies = stats::COPIES.snapshot().since(&copies_before);
+            s.view.stats.gpu_readbacks = copies.gpu_readbacks;
+            s.view.stats.gpu_readback_bytes = copies.gpu_readback_bytes;
+            s.view.stats.cpu_frame_copies = copies.cpu_copies;
+            s.view.stats.cpu_frame_copy_bytes = copies.cpu_copy_bytes;
+            s.view.stats.peak_memory_bytes = stats::peak_memory_bytes().unwrap_or(0);
             let (phase, text, path) = match result {
                 Ok(path) => (Phase::Completed, format!("录屏已保存：{path}"), Some(path)),
                 Err(_) if s.cancel => (
@@ -507,6 +516,17 @@ pub fn collect(
                 (s.view.seconds * 1000.0) as u64, s.view.stats.captured_frames, s.view.frames, s.view.dropped_frames, s.view.encoding_millis,
                 s.view.stats.queued_frames, s.view.stats.queue_dropped_frames, s.view.stats.queue_peak, s.view.stats.queue_backpressure_skips, s.view.stats.throttled_samples,
                 s.view.stats.rejected_capture_frames, s.view.stats.stale_queued_frames);
+            // 分阶段的每帧耗时与搬运次数：采集（含 GPU 回读）、特效合成、颜色转换、编码（不含转换）。
+            let per = |total: f64, count: usize| if count == 0 { 0.0 } else { total / count as f64 };
+            let st = &s.view.stats;
+            let frames = s.view.frames as u64;
+            log::log!(level, "event=recording.metrics module=recording op=rec-{id} fps={} captured={} encoded={} dropped={} capture_ms_per_frame={:.2} compose_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0}",
+                config_fps, st.captured_frames, s.view.frames, s.view.dropped_frames,
+                per(st.capture_millis, st.captured_frames), per(st.composition_millis, st.composed_frames),
+                per(st.conversion_millis, s.view.frames as usize), per(s.view.encoding_millis - st.conversion_millis, s.view.frames as usize),
+                stats::CopySnapshot::per_frame(st.gpu_readbacks, frames), stats::CopySnapshot::per_frame(st.cpu_frame_copies, frames),
+                st.gpu_readback_bytes as f64 / 1_048_576.0, st.cpu_frame_copy_bytes as f64 / 1_048_576.0,
+                st.peak_memory_bytes as f64 / 1_048_576.0);
             message = text.clone();
             if let (Phase::Completed, Some(path)) = (phase, path.as_ref()) {
                 published = Some((path.clone(), s.timeline.clone()));
@@ -777,6 +797,7 @@ fn write_video(
                     s.view.frames += 1;
                     s.view.encoding_millis += encoding_millis;
                     s.view.stats.nv12_output_bytes = encoder.converted_bytes();
+                    s.view.stats.conversion_millis = encoder.convert_millis();
                     // push 期间仍可暂停；旧代次已提交帧计入累计值，但不污染恢复后的窗口。
                     if frame.generation == s.timeline.generation {
                         s.fps_window.submitted(frame.pts);

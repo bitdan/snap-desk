@@ -110,6 +110,11 @@ impl Composer {
         Self { layout, base, threads }
     }
 
+    /// 背景与阴影（BGRA，画布尺寸）；GPU 合成把它上传为常驻纹理。
+    pub fn base(&self) -> &[u8] {
+        &self.base
+    }
+
     /// 合成一帧：底图 + 按视野采样的录制画面（圆角外透出底图）。
     pub fn render(&self, source: &BgraImage, view: &View, out: &mut BgraImage) {
         self.render_views(source, std::slice::from_ref(view), out);
@@ -122,6 +127,7 @@ impl Composer {
             *out = BgraImage::new(w, h);
         }
         out.data.copy_from_slice(&self.base);
+        crate::recording::stats::COPIES.cpu_copy(self.base.len());
         if views.is_empty() {
             return;
         }

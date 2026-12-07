@@ -230,6 +230,8 @@ fn copy_pixels(
     (dx, dy): (u32, u32),
 ) {
     let (width, height) = (width as usize, height as usize);
+    // X11 共享内存里的画面逐像素复制成 BGRA。
+    crate::recording::stats::COPIES.cpu_copy(width * height * 4);
     let stride = target.width as usize * 4;
     for row in 0..height {
         let from = &source[row * width * 4..(row + 1) * width * 4];

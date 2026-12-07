@@ -4,6 +4,7 @@ use super::{
     pixels::{nv12_into, nv12_len},
     BgraImage, EncoderKind, EncodingPreference,
 };
+use crate::recording::stats::COPIES;
 use std::{marker::PhantomData, mem::MaybeUninit, path::Path, rc::Rc};
 use windows::{
     core::{Interface, Result as WinResult, GUID, HSTRING},
@@ -46,6 +47,8 @@ pub struct MediaFoundation {
     preference: EncodingPreference,
     input_size: u32,
     converted_bytes: u64,
+    /// BGRA → NV12 转换累计耗时（毫秒），不含系统编码器本身。
+    convert_millis: f64,
     original: (u32, u32),
     /// 100 ns；静止桌面复用像素，但仍按目标帧率提交短样本。
     frame_duration: i64,
@@ -78,10 +81,10 @@ impl Drop for BufferLock<'_> {
     }
 }
 
-/// 分配后直接转换到 MF 独占内存；提交以后绝不再次写入或归还到 CPU 缓冲池。
-/// Sink Writer 可以异步持有 sample/buffer 的 COM 引用，WriteSample 返回不表示已消费完。
-fn converted_buffer(image: &BgraImage) -> Result<IMFMediaBuffer, String> {
-    let len = nv12_len(image.width, image.height)?;
+/// 分配一块 NV12 大小的 MF 内存并锁定，交给 `fill` 写满全部字节后解锁。
+/// 提交以后绝不再次写入或归还到 CPU 缓冲池：Sink Writer 可以异步持有 sample/buffer 的 COM 引用，
+/// WriteSample 返回不表示已消费完。
+fn filled_buffer(len: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), String>) -> Result<IMFMediaBuffer, String> {
     if len > isize::MAX as usize {
         return Err("NV12 缓冲超过当前进程寻址范围。".into());
     }
@@ -102,14 +105,37 @@ fn converted_buffer(image: &BgraImage) -> Result<IMFMediaBuffer, String> {
         }
         {
             // MF 内存可能尚未初始化；使用 MaybeUninit 而不是先构造 &[u8]，
-            // 转换函数只写不读，并覆盖全部 Y/UV（包括奇数尺寸补边），免去预清零。
+            // 写入方只写不读，并覆盖全部 Y/UV（包括奇数尺寸补边），免去预清零。
             let data = std::slice::from_raw_parts_mut(pointer.cast::<MaybeUninit<u8>>(), len);
-            nv12_into(image, data)?;
+            fill(data)?;
         }
         lock.unlock().map_err(native_error)?;
         buffer.SetCurrentLength(length).map_err(native_error)?;
         Ok(buffer)
     }
+}
+
+/// BGRA 直接转换到 MF 独占内存，省去 Vec → MF 的整帧复制。
+fn converted_buffer(image: &BgraImage) -> Result<IMFMediaBuffer, String> {
+    let len = nv12_len(image.width, image.height)?;
+    let buffer = filled_buffer(len, |data| nv12_into(image, data))?;
+    COPIES.cpu_copy(len);
+    Ok(buffer)
+}
+
+/// 已转换好的 NV12（GPU 合成回读）复制到 MF 独占内存：一次 memcpy，代替整帧颜色转换。
+fn copied_buffer(nv12: &[u8], width: u32, height: u32) -> Result<IMFMediaBuffer, String> {
+    let len = nv12_len(width, height)?;
+    if nv12.len() != len {
+        return Err("NV12 数据长度与编码尺寸不一致。".into());
+    }
+    let buffer = filled_buffer(len, |data| {
+        // SAFETY: 两段内存长度都是 len 且互不重叠；目标是刚锁定的 MF 独占内存。
+        unsafe { std::ptr::copy_nonoverlapping(nv12.as_ptr(), data.as_mut_ptr().cast::<u8>(), len) };
+        Ok(())
+    })?;
+    COPIES.cpu_copy(len);
+    Ok(buffer)
 }
 
 /// 视频时间戳必须递增；重复或回退的帧只丢弃该帧，不终止整段录制。
@@ -183,6 +209,7 @@ impl MediaFoundation {
                 preference,
                 input_size: width * height * 3 / 2,
                 converted_bytes: 0,
+                convert_millis: 0.0,
                 original,
                 frame_duration: (10_000_000 / i64::from(fps.max(1))).max(1),
                 source_time: None,
@@ -370,7 +397,38 @@ impl super::Encoder for MediaFoundation {
         if !accept_video_pts(self.source_time, pts) {
             return Ok(false);
         }
+        let started = std::time::Instant::now();
         let converted = converted_buffer(image)?;
+        self.convert_millis += started.elapsed().as_secs_f64() * 1000.0;
+        self.queue_video(converted, pts)
+    }
+
+    fn accepts_nv12(&self) -> bool {
+        true
+    }
+
+    fn push_nv12(&mut self, nv12: &[u8], pts: i64) -> Result<bool, String> {
+        if !accept_video_pts(self.source_time, pts) {
+            return Ok(false);
+        }
+        let started = std::time::Instant::now();
+        let copied = copied_buffer(nv12, self.original.0, self.original.1)?;
+        self.convert_millis += started.elapsed().as_secs_f64() * 1000.0;
+        self.queue_video(copied, pts)
+    }
+
+    fn convert_millis(&self) -> f64 {
+        self.convert_millis
+    }
+
+    fn finish(&mut self, end: i64) -> Result<(), String> {
+        self.finish_video(end)
+    }
+}
+
+impl MediaFoundation {
+    /// 新帧的缓冲先挂起，下一帧到达后才知道它的持续时间并写入。
+    fn queue_video(&mut self, converted: IMFMediaBuffer, pts: i64) -> Result<bool, String> {
         if let Some((time, buffer)) = self.pending.take() {
             if pts <= time {
                 // 有声/无声录屏都可能先推进静止画面；有效新帧从尚未提交处生效。
@@ -389,7 +447,7 @@ impl super::Encoder for MediaFoundation {
         Ok(true)
     }
 
-    fn finish(&mut self, end: i64) -> Result<(), String> {
+    fn finish_video(&mut self, end: i64) -> Result<(), String> {
         let (time, data) = self
             .pending
             .take()

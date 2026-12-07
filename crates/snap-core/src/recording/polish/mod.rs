@@ -6,6 +6,7 @@
 pub mod camera;
 pub mod compose;
 pub mod cursor;
+mod gpu;
 pub mod playback;
 pub mod scrub;
 pub mod zoom;
@@ -14,18 +15,20 @@ use super::{
     audio::{sample_time, AudioPacket, CHANNELS},
     compositor,
     config::{EncodingPreference, KeyPosition, OutputFormat, RecorderConfig, RecordingQuality},
-    cursor_track::{sidecar_path, Track},
+    cursor_track::{sidecar_path, CursorShape, Track},
     input_track::{self, InputTrack},
     decoder::{Decoder, Packet},
     encoder,
     frame::BgraImage,
     sidecar,
+    stats,
 };
 use crate::capture::Rect;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Instant,
 };
 
 /// 输出画面比例；非原始比例时录制画面居中，两侧或上下露出背景。
@@ -447,29 +450,39 @@ impl<'a> Renderer<'a> {
         self.last_view = Some(self.advance(t_ms).view);
     }
 
-    /// 绘制 `t_ms` 时刻的一帧，`image` 为该时刻的录制画面。
+    /// 绘制 `t_ms` 时刻的一帧，`image` 为该时刻的录制画面（CPU 合成）。
     pub fn render(&mut self, t_ms: f64, image: &BgraImage) -> BgraImage {
+        let plan = self.plan(t_ms);
+        draw(&self.composer, &self.track.shapes, &plan, image)
+    }
+
+    /// 背景、阴影与画面位置（GPU 合成以同一底图为常驻纹理）。
+    pub(crate) fn composer(&self) -> &compose::Composer {
+        &self.composer
+    }
+
+    /// 推进到 `t_ms` 并列出这一帧要画的全部内容（输出像素）；CPU 与 GPU 合成执行同一份计划。
+    pub(crate) fn plan(&mut self, t_ms: f64) -> Plan {
         let Moment { state, smoothed, tilt, view, spotlight } = self.advance(t_ms);
         let previous = self.last_view.replace(view);
-        let (source, composer, params) = (self.source, &self.composer, &self.params);
-        let (width, height) = composer.layout.canvas;
-        let mut frame = BgraImage::new(width, height);
-        match previous.filter(|_| params.motion_blur) {
-            Some(previous) => composer.render_views(image, &shutter_views(previous, view, source, composer.layout.inner.2), &mut frame),
-            None => composer.render(image, &view, &mut frame),
-        }
-        let zoom = composer.layout.inner.2 / view.rect(source).2;
-        if let Some((center, radius, strength)) = spotlight {
-            let at = composer.layout.to_output(&view, source, center);
-            composer.draw_spotlight(&mut frame, at, radius * composer.layout.inner.2 / source.0, strength);
-        }
+        let (source, layout, params) = (self.source, self.composer.layout, &self.params);
+        let width = layout.canvas.0;
+        let views = match previous.filter(|_| params.motion_blur) {
+            Some(previous) => shutter_views(previous, view, source, layout.inner.2),
+            None => vec![view],
+        };
+        let zoom = layout.inner.2 / view.rect(source).2;
+        let spotlight = spotlight.map(|(center, radius, strength)| {
+            (layout.to_output(&view, source, center), radius * layout.inner.2 / source.0, strength)
+        });
         // 光标移出录制画面（去点控制条、其他屏幕）时不画，不压在外框背景上。
         let inside = |s: &cursor::Sample| (0.0..source.0).contains(&s.position.0) && (0.0..source.1).contains(&s.position.1);
         // 键鼠特效画在录制画面坐标上，随镜头一起缩放平移；尺寸单位为录制画面像素。
         let span = f64::from(params.effect_duration_ms.max(1));
         let size = f64::from(params.effect_size);
         let [left_color, right_color, double_color] = params.click_colors;
-        let output = |point: (f64, f64)| composer.layout.to_output(&view, source, point);
+        let output = |point: (f64, f64)| layout.to_output(&view, source, point);
+        let mut marks = Vec::new();
         if params.trail || params.drag_path {
             // 最近一段停留时长内的光标路径，越旧越淡；按住左键的部分画成拖动轨迹。
             let steps = (span / TRAIL_STEP_MS).ceil().max(1.0) as usize;
@@ -483,7 +496,7 @@ impl<'a> Renderer<'a> {
                     if if dragging { params.drag_path } else { params.trail } {
                         let alpha = 0.85 * (at - (t_ms - span)) / span;
                         let (width, color) = if dragging { ((size / 6.0).max(3.0), right_color) } else { ((size / 12.0).max(1.5), left_color) };
-                        composer.draw_segment(&mut frame, output(from), output(to), width * zoom, color, alpha);
+                        marks.push(PlanMark::Segment { from: output(from), to: output(to), width: width * zoom, color, alpha });
                     }
                 }
                 previous = point;
@@ -498,9 +511,9 @@ impl<'a> Renderer<'a> {
                 let direction = if wheel.delta > 0 { -1.0 } else { 1.0 };
                 let tip = (x, y + direction * step);
                 let width = (size / 10.0).max(2.0) * zoom;
-                composer.draw_segment(&mut frame, (x, y - direction * step), tip, width, left_color, alpha);
-                composer.draw_segment(&mut frame, tip, (x - step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
-                composer.draw_segment(&mut frame, tip, (x + step / 2.0, tip.1 - direction * step / 2.0), width, left_color, alpha);
+                marks.push(PlanMark::Segment { from: (x, y - direction * step), to: tip, width, color: left_color, alpha });
+                marks.push(PlanMark::Segment { from: tip, to: (x - step / 2.0, tip.1 - direction * step / 2.0), width, color: left_color, alpha });
+                marks.push(PlanMark::Segment { from: tip, to: (x + step / 2.0, tip.1 - direction * step / 2.0), width, color: left_color, alpha });
             }
         }
         if params.ripple {
@@ -512,35 +525,102 @@ impl<'a> Renderer<'a> {
                     cursor::Click::Right => right_color,
                     cursor::Click::Double => double_color,
                 };
-                composer.draw_ripple(&mut frame, center, progress, size * zoom, color);
+                marks.push(PlanMark::Ripple { center, progress, size: size * zoom, color });
                 if click == cursor::Click::Double {
-                    composer.draw_ripple(&mut frame, center, progress, size * 0.65 * zoom, color);
+                    marks.push(PlanMark::Ripple { center, progress, size: size * 0.65 * zoom, color });
                 }
             }
         }
-        if let Some(state) = state.filter(|s| params.cursor && !s.hidden && inside(s)) {
-            if let Some(shape) = self.track.shapes.get(usize::from(state.shape)) {
-                let press = self.sampler.last_press(t_ms).map(|(since, _)| since);
-                let bounce = if params.bounce { press.map_or(1.0, cursor::bounce) } else { 1.0 };
-                let at = composer.layout.to_output(&view, source, smoothed);
-                composer.draw_cursor(&mut frame, shape, at, params.cursor_scale * zoom * bounce, tilt);
-            }
-        }
+        let cursor = state.filter(|s| params.cursor && !s.hidden && inside(s)).and_then(|state| {
+            let shape = usize::from(state.shape);
+            self.track.shapes.get(shape)?;
+            let press = self.sampler.last_press(t_ms).map(|(since, _)| since);
+            let bounce = if params.bounce { press.map_or(1.0, cursor::bounce) } else { 1.0 };
+            Some(PlanCursor { shape, at: output(smoothed), scale: params.cursor_scale * zoom * bounce, tilt })
+        });
         // 按键提示画在整幅成品的角落，不随镜头缩放；尺寸按成品与录制画面的宽度比例换算。
-        if let Some(input) = self.track.input.as_ref().filter(|_| params.keys) {
+        let keys = self.track.input.as_ref().filter(|_| params.keys).and_then(|input| {
             let scaled = ((size * f64::from(width) / source.0).round() as u32).max(1);
             let style = InputTrack::key_style(scaled, params.effect_duration_ms, params.key_position.unwrap_or(input.position));
             let pts = (t_ms * 10_000.0) as i64;
             let window = i64::from(style.duration_ms) * 10_000;
-            let visible = input
+            let visible: Vec<(i64, String)> = input
                 .keys
                 .iter()
                 .map(|k| (i64::from(k.t_ms) * 10_000, k.label.as_str()))
-                .filter(|(at, _)| *at <= pts && pts - at < window);
-            compositor::draw_keys(&mut frame, visible, pts, style);
-        }
-        frame
+                .filter(|(at, _)| *at <= pts && pts - at < window)
+                .map(|(at, label)| (at, label.to_string()))
+                .collect();
+            (!visible.is_empty()).then_some(KeyHints { keys: visible, pts, style })
+        });
+        Plan { views, spotlight, marks, cursor, keys }
     }
+}
+
+/// 一帧要画的内容，坐标与尺寸均为输出像素。
+pub(crate) struct Plan {
+    /// 快门期间的视野（1–8 个，多于一个即运动模糊）。
+    pub views: Vec<camera::View>,
+    /// 聚光：（圆心，半径，强度）。
+    pub spotlight: Option<((f64, f64), f64, f64)>,
+    /// 尾迹、滚轮箭头与点击波纹，按绘制顺序排列。
+    pub marks: Vec<PlanMark>,
+    pub cursor: Option<PlanCursor>,
+    pub keys: Option<KeyHints>,
+}
+
+/// 键鼠特效（参数与 [`compose::Composer`] 的绘制函数一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlanMark {
+    Segment { from: (f64, f64), to: (f64, f64), width: f64, color: [u8; 3], alpha: f64 },
+    Ripple { center: (f64, f64), progress: f64, size: f64, color: [u8; 3] },
+}
+
+/// 光标：`shape` 为光标轨道中的形状下标，`at` 为热点的输出位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlanCursor {
+    pub shape: usize,
+    pub at: (f64, f64),
+    pub scale: f64,
+    pub tilt: f64,
+}
+
+/// 这一帧可见的按键提示：（按下时刻，键名），时间单位 100 ns。
+pub(crate) struct KeyHints {
+    pub keys: Vec<(i64, String)>,
+    pub pts: i64,
+    pub style: super::config::InputEffects,
+}
+
+impl KeyHints {
+    pub fn draw(&self, image: &mut BgraImage) {
+        compositor::draw_keys(image, self.keys.iter().map(|(at, label)| (*at, label.as_str())), self.pts, self.style);
+    }
+}
+
+/// CPU 合成：按计划依次画视野、聚光、特效、光标与按键提示。
+pub(crate) fn draw(composer: &compose::Composer, shapes: &[CursorShape], plan: &Plan, image: &BgraImage) -> BgraImage {
+    let (width, height) = composer.layout.canvas;
+    let mut frame = BgraImage::new(width, height);
+    composer.render_views(image, &plan.views, &mut frame);
+    if let Some((at, radius, strength)) = plan.spotlight {
+        composer.draw_spotlight(&mut frame, at, radius, strength);
+    }
+    for mark in &plan.marks {
+        match *mark {
+            PlanMark::Segment { from, to, width, color, alpha } => composer.draw_segment(&mut frame, from, to, width, color, alpha),
+            PlanMark::Ripple { center, progress, size, color } => composer.draw_ripple(&mut frame, center, progress, size, color),
+        }
+    }
+    if let Some(cursor) = plan.cursor {
+        if let Some(shape) = shapes.get(cursor.shape) {
+            composer.draw_cursor(&mut frame, shape, cursor.at, cursor.scale, cursor.tilt);
+        }
+    }
+    if let Some(keys) = &plan.keys {
+        keys.draw(&mut frame);
+    }
+    frame
 }
 
 /// 美化窗口需要的概要：时长（毫秒）、录制画面尺寸与按当前参数实际使用的缩放片段。
@@ -729,20 +809,117 @@ impl Drop for Partial {
 /// 编码线程收到的工作，按解码顺序排列。
 enum Job {
     Video { pts: i64, image: BgraImage },
+    /// GPU 合成后直接回读的 NV12（只发给接收 NV12 的编码器）。
+    Nv12 { pts: i64, data: Vec<u8> },
     Audio(AudioPacket),
+}
+
+/// 导出使用的合成方式：自动（GPU 可用时用 GPU，否则 CPU）或强制 CPU（基准对比）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Auto,
+    Cpu,
+}
+
+/// 一次导出的分阶段统计；耗时为累计毫秒，按帧数平均后写进 `event=polish.export_finished` 日志。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExportReport {
+    pub fps: u32,
+    pub canvas: (u32, u32),
+    /// 交给编码器的视频帧数与编码器拒绝的帧数（时间戳重复）。
+    pub frames: u64,
+    pub dropped: u64,
+    pub decoded_frames: u64,
+    pub decode_millis: f64,
+    /// 计划 + 绘制（GPU 时含上传、等待与回读）。
+    pub compose_millis: f64,
+    /// GPU 帧中提交到回读完成的等待时间。
+    pub gpu_wait_millis: f64,
+    pub gpu_frames: u64,
+    /// 编码线程 push 的总耗时（含颜色转换）与其中的颜色转换 / NV12 复制耗时。
+    pub encode_millis: f64,
+    pub convert_millis: f64,
+    pub elapsed_millis: f64,
+    /// GPU 适配器（名称与后端）；没有使用 GPU 时为 None。
+    pub adapter: Option<String>,
+    /// GPU 不可用或中途失败而改用 CPU 的原因。
+    pub fallback: Option<String>,
+    pub copies: stats::CopySnapshot,
+    pub peak_memory_bytes: u64,
+}
+
+impl ExportReport {
+    fn per_frame(&self, millis: f64) -> f64 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            millis / self.frames as f64
+        }
+    }
+
+    fn log(&self) {
+        let frames = self.frames;
+        let copies = &self.copies;
+        let per = stats::CopySnapshot::per_frame;
+        let speed = if self.elapsed_millis > 0.0 && self.fps > 0 {
+            frames as f64 / f64::from(self.fps) * 1000.0 / self.elapsed_millis
+        } else {
+            0.0
+        };
+        log::info!(
+            "event=polish.export_finished module=recording backend={} adapter={:?} canvas={}x{} fps={} frames={} dropped={} elapsed_ms={:.0} speed={:.2}x decode_ms_per_frame={:.2} compose_ms_per_frame={:.2} gpu_wait_ms_per_frame={:.2} convert_ms_per_frame={:.2} encode_ms_per_frame={:.2} gpu_uploads_per_frame={:.2} gpu_readbacks_per_frame={:.2} cpu_copies_per_frame={:.2} upload_mb={:.1} readback_mb={:.1} cpu_copy_mb={:.1} peak_memory_mb={:.0} fallback={:?}",
+            if self.gpu_frames > 0 { "gpu" } else { "cpu" },
+            self.adapter.as_deref().unwrap_or(""),
+            self.canvas.0,
+            self.canvas.1,
+            self.fps,
+            frames,
+            self.dropped,
+            self.elapsed_millis,
+            speed,
+            if self.decoded_frames == 0 { 0.0 } else { self.decode_millis / self.decoded_frames as f64 },
+            self.per_frame(self.compose_millis),
+            if self.gpu_frames == 0 { 0.0 } else { self.gpu_wait_millis / self.gpu_frames as f64 },
+            self.per_frame(self.convert_millis),
+            self.per_frame(self.encode_millis - self.convert_millis),
+            per(copies.gpu_uploads, frames),
+            per(copies.gpu_readbacks, frames),
+            per(copies.cpu_copies, frames),
+            copies.gpu_upload_bytes as f64 / 1_048_576.0,
+            copies.gpu_readback_bytes as f64 / 1_048_576.0,
+            copies.cpu_copy_bytes as f64 / 1_048_576.0,
+            self.peak_memory_bytes as f64 / 1_048_576.0,
+            self.fallback.as_deref().unwrap_or(""),
+        );
+    }
 }
 
 /// 美化导出 `video`，返回成品路径。`progress` 收到 0–1 的进度；`cancel` 置位后尽快停止并清理。
 ///
 /// 解码、合成、编码分三个线程流水线进行，彼此之间各有两三帧的有界队列：最慢的一段决定整体速度，
 /// 内存占用恒定。解码器与编码器的 COM 对象各自只在创建它们的线程上使用。
+/// 合成优先用 GPU（见 [`gpu`]），不可用或任何一帧失败时改用 CPU 合成，导出照常完成。
 pub fn export(
     video: &Path,
     params: &Params,
     preference: EncodingPreference,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(f64),
+    progress: impl FnMut(f64),
 ) -> Result<PathBuf, String> {
+    export_with(video, params, preference, cancel, progress, Backend::Auto).map(|(path, _)| path)
+}
+
+/// 同 [`export`]，可指定合成方式，并返回分阶段统计（基准测试用）。
+pub(crate) fn export_with(
+    video: &Path,
+    params: &Params,
+    preference: EncodingPreference,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(f64),
+    backend: Backend,
+) -> Result<(PathBuf, ExportReport), String> {
+    let started = Instant::now();
+    let copies_before = stats::COPIES.snapshot();
     let track = read_track(video)?;
     let size = (track.width, track.height);
     let canvas = params.canvas(size);
@@ -759,8 +936,15 @@ pub fn export(
     let (packet_tx, packet_rx) = std::sync::mpsc::sync_channel::<Result<Packet, String>>(3);
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(2);
     let (encoder_meta_tx, encoder_meta_rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
+    // 编码完的帧缓冲送回合成线程，GPU 回读直接写进去，避免逐帧分配大块内存。
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let decode_nanos = AtomicU64::new(0);
+    let decoded_frames = AtomicU64::new(0);
+    let mut report = ExportReport { canvas, ..ExportReport::default() };
+    let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
     let result = std::thread::scope(|scope| -> Result<(), String> {
         // 解码线程：先报告帧率、时长与是否有音轨，再逐段送出数据；接收端放弃时结束。
+        let (decode_nanos, decoded_frames) = (&decode_nanos, &decoded_frames);
         scope.spawn(move || {
             let mut decoder = match Decoder::open(video, size) {
                 Ok(decoder) => decoder,
@@ -772,25 +956,30 @@ pub fn export(
             if meta_tx.send(Ok((decoder.fps().unwrap_or(60), decoder.duration(), decoder.has_audio()))).is_err() {
                 return;
             }
-            while let Some(next) = decoder.next().transpose() {
+            loop {
+                let started = Instant::now();
+                let Some(next) = decoder.next().transpose() else { break };
+                if matches!(next, Ok(Packet::Video { .. })) {
+                    decode_nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    decoded_frames.fetch_add(1, Ordering::Relaxed);
+                }
                 let failed = next.is_err();
                 if packet_tx.send(next).is_err() || failed {
                     return;
                 }
             }
         });
-        // 编码线程：收到帧率与音轨信息后创建编码器，按顺序写入；返回封装结果。
+        // 编码线程：收到帧率与音轨信息后创建编码器，按顺序写入；返回封装结果与编码耗时。
         let target = partial_path.as_path();
-        let encoding = scope.spawn(move || -> Result<(), String> {
+        let encoding = scope.spawn(move || -> Result<(f64, f64, u64, u64), String> {
             let Ok((fps, audio)) = encoder_meta_rx.recv() else {
-                return Ok(());
+                return Ok((0.0, 0.0, 0, 0));
             };
             let fps = if gif { params.gif_fps } else { fps };
             let mut config = RecorderConfig::for_region(Rect { x: 0, y: 0, width: canvas.0, height: canvas.1 });
             config.fps = fps;
             // 重新编码会再损失一次画质，按“高清”档输出。
             config.quality = RecordingQuality::High;
-            let format = if gif { OutputFormat::Gif } else { OutputFormat::Mp4 };
             config.format = format;
             let create = |preference| {
                 encoder::create(target, canvas.0, canvas.1, fps, config.target_bitrate(), config.target_quality(), preference, format, audio && !gif)
@@ -801,23 +990,37 @@ pub fn export(
             };
             let frame_duration = 10_000_000 / i64::from(fps.max(1));
             let mut end = 0i64;
+            let (mut encode_millis, mut frames, mut dropped) = (0.0, 0u64, 0u64);
             for job in job_rx {
-                match job {
-                    Job::Video { pts, image } => {
-                        encoder.push(&image, pts)?;
-                        end = end.max(pts + frame_duration);
+                let started = Instant::now();
+                let (pts, written, buffer) = match job {
+                    Job::Video { pts, image } => (pts, encoder.push(&image, pts)?, image.data),
+                    Job::Nv12 { pts, data } => (pts, encoder.push_nv12(&data, pts)?, data),
+                    Job::Audio(packet) => {
+                        encoder.push_audio(&packet)?;
+                        continue;
                     }
-                    Job::Audio(packet) => encoder.push_audio(&packet)?,
+                };
+                encode_millis += started.elapsed().as_secs_f64() * 1000.0;
+                if written {
+                    frames += 1;
+                } else {
+                    dropped += 1;
                 }
+                end = end.max(pts + frame_duration);
+                // 编码器已复制到自有缓冲，帧内存可以交回合成线程复用；队列满时直接释放。
+                let _ = recycle_tx.try_send(buffer);
             }
             if end == 0 {
                 return Err("录屏文件没有可用的视频帧。".into());
             }
-            encoder.finish(end)
+            encoder.finish(end)?;
+            Ok((encode_millis, encoder.convert_millis(), frames, dropped))
         });
 
         let composed = (|| -> Result<(), String> {
             let (fps, total, audio) = meta_rx.recv().map_err(|_| "无法读取录屏文件。".to_string())??;
+            report.fps = if gif { params.gif_fps } else { fps };
             let total = total.or_else(|| track.records.last().map(|r| i64::from(r.t_ms) * 10_000)).filter(|d| *d > 0);
             // 裁剪：开头之前的帧只推进镜头与光标；到结尾即停止读取。音视频统一减去开头时间。
             let (trim_start, trim_end) = params.trim(total.map_or(f64::MAX / 4.0, |d| d as f64 / 10_000.0));
@@ -830,6 +1033,28 @@ pub fn export(
             let mut decoded_frames = 0i64;
             let _ = encoder_meta_tx.send((fps, audio));
             let mut renderer = Renderer::new(&track, params);
+            // GPU 合成：设备与本次导出的纹理、管线一次准备好；失败时整段用 CPU。
+            let mut gpu_frames: Option<gpu::GpuFrames> = None;
+            if backend == Backend::Auto && gpu::enabled() {
+                match gpu::context().and_then(|context| gpu::GpuFrames::new(context, renderer.composer(), size)) {
+                    Ok(ready) => {
+                        let adapter = ready.adapter();
+                        report.adapter = Some(format!("{} ({})", adapter.name, adapter.backend));
+                        gpu_frames = Some(ready);
+                    }
+                    Err(error) => {
+                        log::info!("event=polish.gpu_unavailable module=recording reason={error:?}");
+                        report.fallback = Some(error);
+                    }
+                }
+            }
+            // Windows 编码器直接收 NV12：颜色转换也在 GPU 上完成，回读量只有 BGRA 的 3/8。
+            let output = if encoder::accepts_nv12(format) && gpu_frames.as_ref().is_some_and(|f| f.supports_nv12()) {
+                snap_gpu::Output::Nv12
+            } else {
+                snap_gpu::Output::Bgra
+            };
+            let canvas_size = renderer.composer().layout.canvas;
             let mut audio_frames = 0i64;
             // GIF 按目标帧率分时段取帧；跳过的帧只推进镜头与光标状态。
             let mut last_slot: Option<i64> = None;
@@ -876,11 +1101,37 @@ pub fn export(
                             }
                             last_slot = Some(slot);
                         }
-                        let frame = renderer.render(source_pts as f64 / 10_000.0, &image);
+                        let composing = Instant::now();
+                        let plan = renderer.plan(source_pts as f64 / 10_000.0);
+                        let mut gpu_frame = None;
+                        if let Some(ready) = gpu_frames.as_mut() {
+                            let mut data = recycle_rx.try_recv().unwrap_or_default();
+                            match ready.render(&track.shapes, &plan, &image, output, &mut data) {
+                                Ok(stats) => {
+                                    report.gpu_frames += 1;
+                                    report.gpu_wait_millis += stats.gpu_millis;
+                                    gpu_frame = Some(data);
+                                }
+                                Err(error) => {
+                                    // 这一帧及之后都用 CPU；镜头与光标状态在计划里已推进，两种合成衔接无跳变。
+                                    log::warn!("event=polish.gpu_failed module=recording frame={} reason={error:?}", report.gpu_frames);
+                                    report.fallback = Some(error);
+                                }
+                            }
+                        }
+                        if gpu_frame.is_none() {
+                            gpu_frames = None;
+                        }
+                        let job = match gpu_frame {
+                            Some(data) if output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
+                            Some(data) => Job::Video { pts, image: BgraImage { width: canvas_size.0, height: canvas_size.1, data } },
+                            None => Job::Video { pts, image: draw(renderer.composer(), &track.shapes, &plan, &image) },
+                        };
+                        report.compose_millis += composing.elapsed().as_secs_f64() * 1000.0;
                         if let Some(total) = total {
                             progress((pts as f64 / total as f64).clamp(0.0, 1.0));
                         }
-                        Job::Video { pts, image: frame }
+                        job
                     }
                 };
                 // 编码线程提前失败时发送会失败，下面取它的错误。
@@ -896,13 +1147,24 @@ pub fn export(
         drop(packet_rx);
         let encoded = encoding.join().map_err(|_| "美化导出编码线程异常退出。".to_string())?;
         composed?;
-        encoded
+        let (encode_millis, convert_millis, frames, dropped) = encoded?;
+        report.encode_millis = encode_millis;
+        report.convert_millis = convert_millis;
+        report.frames = frames;
+        report.dropped = dropped;
+        Ok(())
     });
     result?;
     std::fs::rename(&partial_path, &output).map_err(|_| "无法保存美化后的视频。".to_string())?;
     partial.0 = None;
     progress(1.0);
-    Ok(output)
+    report.decode_millis = decode_nanos.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+    report.decoded_frames = decoded_frames.load(Ordering::Relaxed);
+    report.elapsed_millis = started.elapsed().as_secs_f64() * 1000.0;
+    report.copies = stats::COPIES.snapshot().since(&copies_before);
+    report.peak_memory_bytes = stats::peak_memory_bytes().unwrap_or(0);
+    report.log();
+    Ok((output, report))
 }
 
 /// `录屏.mp4` → `录屏-polished.mp4`；已存在时依次尝试 `录屏-polished (2).mp4`……
@@ -1151,6 +1413,49 @@ mod tests {
             composer.render(frame, &view, &mut out);
         }
         println!("compose: {:.1} ms/frame", started.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64);
+    }
+
+    /// 性能矩阵：1080p / 2K / 4K × 30 / 60 / 120 帧，CPU 与 GPU 合成各导出一次 3 秒录像，打印分阶段每帧耗时
+    /// （`cargo test --release -p snap-core polish_matrix -- --ignored --nocapture --test-threads=1`）。
+    /// 4K120 是压力项，不设通过线；生成样片或编码器不支持该规格时打印原因后继续。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn polish_matrix_benchmark() {
+        for (name, size) in [("1080p", (1920, 1080)), ("2K", (2560, 1440)), ("4K", (3840, 2160))] {
+            for fps in [30, 60, 120] {
+                let dir = tempfile::tempdir().unwrap();
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample_recording(dir.path(), size, fps, 3)));
+                let Ok(video) = made else {
+                    println!("{name}@{fps}: 无法生成样片（编码器不支持该规格）");
+                    continue;
+                };
+                for backend in [Backend::Cpu, Backend::Auto] {
+                    match export_with(&video, &Params::default(), EncodingPreference::Auto, &AtomicBool::new(false), |_| {}, backend) {
+                        Ok((output, r)) => {
+                            let speed = r.frames as f64 / f64::from(r.fps.max(1)) * 1000.0 / r.elapsed_millis.max(1.0);
+                            println!(
+                                "{name}@{fps} {:<4} {speed:>5.2}x realtime | decode {:>5.2} compose {:>6.2} (gpu wait {:>5.2}) convert {:>5.2} encode {:>5.2} ms/frame | uploads {:.1} readbacks {:.1} cpu copies {:.1} /frame | peak {:.0} MB | {} {}",
+                                if r.gpu_frames > 0 { "gpu" } else { "cpu" },
+                                if r.decoded_frames == 0 { 0.0 } else { r.decode_millis / r.decoded_frames as f64 },
+                                r.per_frame(r.compose_millis),
+                                if r.gpu_frames == 0 { 0.0 } else { r.gpu_wait_millis / r.gpu_frames as f64 },
+                                r.per_frame(r.convert_millis),
+                                r.per_frame(r.encode_millis - r.convert_millis),
+                                stats::CopySnapshot::per_frame(r.copies.gpu_uploads, r.frames),
+                                stats::CopySnapshot::per_frame(r.copies.gpu_readbacks, r.frames),
+                                stats::CopySnapshot::per_frame(r.copies.cpu_copies, r.frames),
+                                r.peak_memory_bytes as f64 / 1_048_576.0,
+                                r.adapter.as_deref().unwrap_or(""),
+                                r.fallback.as_deref().unwrap_or(""),
+                            );
+                            let _ = std::fs::remove_file(output);
+                        }
+                        Err(error) => println!("{name}@{fps} {backend:?}: 导出失败：{error}"),
+                    }
+                }
+            }
+        }
     }
 
     /// 手动验证：导出 `SNAP_DESK_POLISH_VIDEO` 指定的录屏（`cargo test -- --ignored polish_file`）。

@@ -149,6 +149,8 @@ pub struct GStreamer {
     last_pts: Option<i64>,
     audio_end: Option<i64>,
     converted: u64,
+    /// BGRA → 补边 BGRx 复制的累计耗时（毫秒）。
+    convert_millis: f64,
 }
 
 impl GStreamer {
@@ -275,6 +277,7 @@ impl GStreamer {
             last_pts: None,
             audio_end: None,
             converted: 0,
+            convert_millis: 0.0,
         };
         encoder.check()?;
         Ok(encoder)
@@ -331,6 +334,9 @@ impl Encoder for GStreamer {
     fn converted_bytes(&self) -> u64 {
         self.converted
     }
+    fn convert_millis(&self) -> f64 {
+        self.convert_millis
+    }
     fn push(&mut self, image: &BgraImage, pts: i64) -> Result<bool, String> {
         if image.width != self.width
             || image.height != self.height
@@ -341,7 +347,10 @@ impl Encoder for GStreamer {
         if self.last_pts.is_some_and(|last| pts <= last) {
             return Ok(false);
         }
+        let started = std::time::Instant::now();
         let data = padded_pixels(image, self.padded.0, self.padded.1);
+        self.convert_millis += started.elapsed().as_secs_f64() * 1000.0;
+        crate::recording::stats::COPIES.cpu_copy(data.len());
         let bytes = data.len() as u64;
         if let Some((held, held_pts)) = self.held.take() {
             self.push_video(held, held_pts, pts)?;
