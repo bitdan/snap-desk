@@ -3,9 +3,10 @@ use super::{
     audio::AudioPacket,
     config::{EncodingPreference, OutputFormat},
     frame::BgraImage,
+    surface::{Surface, SurfacePool},
 };
 use serde::Serialize;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 #[cfg(target_os = "windows")]
 mod media_foundation;
 #[cfg(target_os = "macos")]
@@ -46,6 +47,24 @@ pub trait Encoder {
     fn push_nv12(&mut self, _nv12: &[u8], _pts: i64) -> Result<bool, String> {
         Err("当前编码器不接收 NV12 画面。".into())
     }
+    /// 提交 GPU 合成器直接写进编码纹理池的一帧（Windows 零拷贝编码）。不论是否写入都会交还那张纹理；
+    /// 编码器没有用纹理池的设备时回读成 NV12 再提交。返回值含义同 [`Encoder::push`]。
+    fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
+        #[cfg(windows)]
+        {
+            let nv12 = surface.read_nv12()?;
+            self.push_nv12(&nv12, pts)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pts;
+            match surface {}
+        }
+    }
+    /// 是否直接编码纹理池里的画面（不回读）。
+    fn encodes_surfaces(&self) -> bool {
+        false
+    }
     /// 颜色转换或补边复制的累计耗时（毫秒），包含在 push 的耗时之内；不单独统计的编码器为 0。
     fn convert_millis(&self) -> f64 {
         0.0
@@ -76,6 +95,26 @@ pub fn create(
     format: OutputFormat,
     audio: bool,
 ) -> Result<Box<dyn Encoder>, String> {
+    create_with_surfaces(path, width, height, fps, bitrate, quality, preference, format, audio, None)
+}
+
+/// 同 [`create`]；`surfaces` 为 GPU 合成器写入的编码纹理池（Windows 零拷贝编码）。只有自动编码（允许硬件）时
+/// 系统编码器才用纹理池的设备，并且实际选中硬件编码器时才直接编码纹理，否则 [`Encoder::push_surface`] 回读后提交。
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_surfaces(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    quality: Option<u32>,
+    preference: EncodingPreference,
+    format: OutputFormat,
+    audio: bool,
+    surfaces: Option<Arc<SurfacePool>>,
+) -> Result<Box<dyn Encoder>, String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = surfaces;
     // 固定画质只有 Windows 系统编码器支持；其他平台按码率。
     #[cfg(not(target_os = "windows"))]
     let _ = quality;
@@ -85,7 +124,7 @@ pub fn create(
     }
     #[cfg(target_os = "windows")]
     return Ok(Box::new(
-        media_foundation::MediaFoundation::new(path, width, height, fps, bitrate, quality, preference, audio)
+        media_foundation::MediaFoundation::with_surfaces(path, width, height, fps, bitrate, quality, preference, audio, surfaces)
             .map_err(|e| {
                 format!("无法初始化系统 H.264 / AAC 编码器：{e}。请检查媒体组件、分辨率和磁盘空间。")
             })?,

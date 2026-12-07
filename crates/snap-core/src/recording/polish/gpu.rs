@@ -5,6 +5,7 @@
 //! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
 use super::{compose::Composer, KeyHints, Plan, PlanMark, SourceFrame};
 use crate::recording::decoder::SharedHandles;
+use crate::recording::surface::SurfacePool;
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
 use std::sync::{Arc, Mutex};
@@ -120,6 +121,20 @@ impl GpuFrames {
         #[cfg(not(windows))]
         {
             match *handles {}
+        }
+    }
+
+    /// 导入编码器的纹理池（Windows 零拷贝编码）；之后可以用 [`Output::Surface`] 把合成结果直接交给编码器。
+    pub fn import_surfaces(&mut self, pool: &SurfacePool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.compositor
+                .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            match *pool {}
         }
     }
 
@@ -378,6 +393,41 @@ mod tests {
         assert_eq!(nv12.len(), expected.len());
         let mismatched = nv12.iter().zip(&expected).filter(|(a, b)| a != b).count();
         assert_eq!(mismatched, 0, "NV12 与 CPU 转换不一致的字节数");
+    }
+
+    /// 零拷贝编码：合成器复制进编码纹理的 NV12 与回读的 NV12 逐字节一致（行距 256 对齐、UV 平面偏移都要对）。
+    /// 帧数多于纹理张数，覆盖纹理、围栏与命令分配器的复用。
+    #[cfg(windows)]
+    #[test]
+    fn surface_output_matches_the_nv12_readback() {
+        let Some(context) = test_context() else { return };
+        let Some(adapter) = adapter_luid(&context) else { return };
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        let pool = match crate::recording::surface::SurfacePool::new(adapter, (320, 200)) {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!("跳过：{error}");
+                return;
+            }
+        };
+        frames.import_surfaces(&pool).unwrap();
+        for i in 0..12u8 {
+            let mut image = source.clone();
+            for pixel in image.data.chunks_exact_mut(4) {
+                pixel[1] = pixel[1].wrapping_add(i.wrapping_mul(20));
+            }
+            let mut expected = Vec::new();
+            frames.render(&shapes, &plan, &image, Output::Nv12, &mut expected).unwrap();
+            let surface = pool.acquire().unwrap();
+            let output = Output::Surface { slot: surface.slot(), wait: surface.wait(), signal: surface.value() };
+            frames.submit(&shapes, &plan, &SourceFrame::Bgra(image), output).unwrap();
+            frames.finish(&mut Vec::new()).unwrap();
+            let actual = surface.read_nv12().unwrap();
+            assert_eq!(actual.len(), expected.len());
+            let mismatched = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            assert_eq!(mismatched, 0, "第 {i} 帧编码纹理与回读 NV12 不一致的字节数");
+        }
     }
 
     #[test]
