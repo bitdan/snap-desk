@@ -842,10 +842,10 @@ impl SourceFrame {
             Self::Bgra(image) => std::borrow::Cow::Borrowed(image),
             // 构造 Nv12Frame 时已检查长度，转换不会失败；万一失败用黑帧代替，不中断导出。
             Self::Nv12(frame) => std::borrow::Cow::Owned(frame.to_bgra().unwrap_or_else(|_| BgraImage::new(frame.width, frame.height))),
-            // 显存里的帧先回读成 NV12；回读失败时同样用黑帧代替。
+            // 显存里的帧先回读；回读失败时同样用黑帧代替。
             Self::Shared(frame) => {
                 let (width, height) = frame.visible();
-                std::borrow::Cow::Owned(frame.read_nv12().and_then(|nv12| nv12.to_bgra()).unwrap_or_else(|_| BgraImage::new(width, height)))
+                std::borrow::Cow::Owned(frame.read_bgra().unwrap_or_else(|_| BgraImage::new(width, height)))
             }
         }
     }
@@ -1067,6 +1067,8 @@ pub(crate) fn export_with(
         nv12: gpu_context.is_some(),
         // 零拷贝：在合成器的显卡上解码，画面留在显存里共享给 GPU 合成。
         gpu_adapter: gpu_context.as_ref().and_then(|context| gpu::adapter_luid(context)),
+        // macOS 零拷贝：画面放在 IOSurface 上直接交给 GPU 合成（尚未实机验证，需显式开启）。
+        iosurface: cfg!(target_os = "macos") && gpu_context.is_some() && gpu::zero_copy_allowed(),
     };
     let gpu_adapter = decode_options.gpu_adapter;
     // 解码线程把共享纹理池的句柄交给合成线程导入（没有时为 None）。
@@ -1193,6 +1195,9 @@ pub(crate) fn export_with(
                                 Err(error) => log::info!("event=polish.gpu_shared_unavailable module=recording reason={error:?}"),
                             }
                         }
+                        if decode_options.iosurface && ready.supports_iosurface() {
+                            report.zero_copy = true;
+                        }
                         gpu_frames = Some(ready);
                     }
                     Err(error) => {
@@ -1218,6 +1223,14 @@ pub(crate) fn export_with(
                         Ok(pool) => surfaces = Some(pool),
                         Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
                     }
+                }
+            }
+            // macOS：编码器直接接收 IOSurface 上的像素缓冲，合成器把结果复制进去（尚未实机验证，需显式开启）。
+            #[cfg(target_os = "macos")]
+            if !gif && gpu::zero_copy_allowed() && gpu_frames.as_ref().is_some_and(|f| f.supports_iosurface()) {
+                match SurfacePool::new(canvas_size) {
+                    Ok(pool) => surfaces = Some(pool),
+                    Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
                 }
             }
             #[cfg(not(windows))]
@@ -1292,7 +1305,7 @@ pub(crate) fn export_with(
                         };
                         let frame_output = surface
                             .as_ref()
-                            .map_or(output, |surface| snap_gpu::Output::Surface { slot: surface.slot(), wait: surface.wait(), signal: surface.value() });
+                            .map_or(output, |surface| surface.output());
                         let submitted = match outbox.gpu.as_mut().map(|gpu| gpu.submit(&track.shapes, &plan, &frame, frame_output)) {
                             Some(Ok(())) => true,
                             Some(Err(error)) => {
@@ -1414,7 +1427,7 @@ mod tests {
     }
 
     /// 用录制编码器生成带声音的测试视频与光标轨道（含两次点击）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn sample_recording(dir: &Path, size: (u32, u32), fps: u32, seconds: u32) -> PathBuf {
         use crate::recording::cursor_track::{CursorShape, RawSample, BUTTON_LEFT};
         let video = dir.join("录屏.mp4");
@@ -1456,7 +1469,7 @@ mod tests {
         video
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn sample_time_frames(frame: i64, fps: u32) -> i64 {
         frame * i64::from(crate::recording::audio::RATE) / i64::from(fps)
     }
@@ -1656,7 +1669,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let video = sample_recording(dir.path(), (320, 240), 30, 1);
-        let options = DecodeOptions { hardware: true, nv12: true, gpu_adapter: gpu::adapter_luid(&context) };
+        let options = DecodeOptions { hardware: true, nv12: true, gpu_adapter: gpu::adapter_luid(&context), ..DecodeOptions::default() };
         let mut decoder = Decoder::open_with(&video, (320, 240), options).unwrap();
         let Some(handles) = decoder.shared_handles() else {
             eprintln!("跳过：这块显卡不能共享解码画面");
@@ -1690,6 +1703,48 @@ mod tests {
             compared += 1;
         }
         assert!(compared >= 25, "共享帧数 {compared}，应超过纹理池张数且接近 30");
+    }
+
+    /// macOS 零拷贝解码：IOSurface 上的解码帧与复制到内存的同一帧合成结果一致。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn iosurface_decoder_frames_compose_like_uploaded_frames() {
+        let Ok(context) = snap_gpu::Context::new(snap_gpu::ContextOptions::default()) else {
+            eprintln!("跳过：没有硬件 GPU");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let video = sample_recording(dir.path(), (320, 240), 30, 1);
+        let params = Params::default();
+        let composer = compose::Composer::fit(params.canvas((320, 240)), (320, 240), &params);
+        let mut frames = gpu::GpuFrames::new(context, &composer, (320, 240)).unwrap();
+        if !frames.supports_iosurface() {
+            eprintln!("跳过：显卡不是统一内存");
+            return;
+        }
+        let mut decoder = Decoder::open_with(&video, (320, 240), DecodeOptions { iosurface: true, ..DecodeOptions::default() }).unwrap();
+        let plan = Plan {
+            views: vec![camera::View { center: (150.0, 110.0), scale: 1.4 }],
+            spotlight: None,
+            marks: Vec::new(),
+            cursor: None,
+            keys: None,
+        };
+        let mut compared = 0;
+        while let Some(packet) = decoder.next().unwrap() {
+            let Packet::Shared { frame, .. } = packet else { continue };
+            let image = frame.read_bgra().unwrap();
+            let (mut zero_copy, mut expected) = (Vec::new(), Vec::new());
+            let source = SourceFrame::Shared(frame);
+            frames.submit(&[], &plan, &source, snap_gpu::Output::Bgra).unwrap();
+            frames.finish(&mut zero_copy).unwrap();
+            drop(source);
+            frames.submit(&[], &plan, &SourceFrame::Bgra(image), snap_gpu::Output::Bgra).unwrap();
+            frames.finish(&mut expected).unwrap();
+            assert!(zero_copy == expected, "第 {compared} 帧零拷贝合成与上传路径不一致");
+            compared += 1;
+        }
+        assert!(compared >= 25, "共享帧数 {compared}");
     }
 
     /// 零拷贝编码的导出与 CPU 导出逐帧接近（两次有损编码，允许小误差），帧数一致。

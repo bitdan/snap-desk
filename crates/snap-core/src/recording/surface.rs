@@ -1,4 +1,6 @@
-//! 零拷贝编码（Windows）：编码器 D3D11 设备上的共享 NV12 纹理池与两个共享围栏。
+//! 零拷贝编码：GPU 合成结果直接写进编码器能用的显存，不回读到内存。
+//!
+//! Windows：编码器 D3D11 设备上的共享 NV12 纹理池与两个共享围栏。
 //!
 //! GPU 合成器（DX12）取一张空闲纹理，把合成好的 NV12 复制进去并推进 `ready` 围栏；编码线程在显存里等 `ready`，
 //! 把这张复制到逐帧新建的纹理交给 Media Foundation，推进 `released` 围栏后交还。合成器下次用这张前在 GPU 上等
@@ -6,37 +8,34 @@
 //!
 //! 纹理只在编码线程交还（[`Surface::take_texture`]、[`Surface::read_nv12`] 或 [`Surface::release`]）后才回到空闲队列；
 //! 没交还就丢弃的纹理不再使用（只发生在 GPU 合成失败、改用 CPU 之后），免得合成器在 GPU 上等一个永远不来的围栏。
+//!
+//! macOS：CVPixelBufferPool 分配的 IOSurface 像素缓冲（BGRA）。合成器把结果复制进去、等 GPU 写完，
+//! 编码线程把像素缓冲直接交给 AVAssetWriter；编码器释放后缓冲回到池里。
 
-/// 其他平台没有零拷贝编码，这两个类型无法构造。
-#[cfg(not(windows))]
+/// Linux 还没有零拷贝编码，这两个类型无法构造。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub enum SurfacePool {}
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub enum Surface {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl SurfacePool {
     pub fn acquire(self: &std::sync::Arc<Self>) -> Result<Surface, String> {
         match **self {}
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Surface {
-    pub fn slot(&self) -> usize {
-        match *self {}
-    }
-
-    pub fn wait(&self) -> u64 {
-        match *self {}
-    }
-
-    pub fn value(&self) -> u64 {
+    pub fn output(&self) -> snap_gpu::Output {
         match *self {}
     }
 }
 
 #[cfg(windows)]
 pub use platform::{Surface, SurfacePool};
+#[cfg(target_os = "macos")]
+pub use mac::{Surface, SurfacePool};
 
 #[cfg(windows)]
 mod platform {
@@ -265,6 +264,11 @@ mod platform {
             self.value
         }
 
+        /// 合成器写入这张纹理的输出方式。
+        pub fn output(&self) -> snap_gpu::Output {
+            snap_gpu::Output::Surface { slot: self.slot, wait: self.wait, signal: self.value }
+        }
+
         /// 编码线程：在显存里等合成器写完，复制到一张新纹理（交给编码器独占），交还这一张。
         pub fn take_texture(self) -> Result<ID3D11Texture2D, String> {
             let pool = &self.pool;
@@ -330,6 +334,152 @@ mod platform {
             }
             let _ = pool.free_tx.lock().unwrap_or_else(|e| e.into_inner()).send(self.slot);
             Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use crate::{
+        macos::Id,
+        recording::frame::BgraImage,
+    };
+    use objc2::{class, msg_send, runtime::Bool};
+    use std::{ffi::c_void, sync::Arc};
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        static kCVPixelBufferPixelFormatTypeKey: Id;
+        static kCVPixelBufferWidthKey: Id;
+        static kCVPixelBufferHeightKey: Id;
+        static kCVPixelBufferIOSurfacePropertiesKey: Id;
+        static kCVPixelBufferMetalCompatibilityKey: Id;
+        fn CVPixelBufferPoolCreate(allocator: *const c_void, pool_attributes: *const c_void, buffer_attributes: *const c_void, out: *mut *mut c_void) -> i32;
+        fn CVPixelBufferPoolCreatePixelBuffer(allocator: *const c_void, pool: *mut c_void, out: *mut *mut c_void) -> i32;
+        fn CVPixelBufferPoolRelease(pool: *mut c_void);
+        fn CVPixelBufferGetIOSurface(buffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferRelease(buffer: *mut c_void);
+        fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferGetBytesPerRow(buffer: *mut c_void) -> usize;
+    }
+
+    /// kCVPixelFormatType_32BGRA
+    const BGRA: i64 = 0x4247_5241;
+
+    /// 画布尺寸的 BGRA 像素缓冲池；缓冲放在 Metal 可用的 IOSurface 上。
+    pub struct SurfacePool {
+        pool: *mut c_void,
+        size: (u32, u32),
+    }
+
+    // SAFETY: CVPixelBufferPool 可以在任何线程取缓冲，只在 Drop 时释放。
+    unsafe impl Send for SurfacePool {}
+    unsafe impl Sync for SurfacePool {}
+
+    impl Drop for SurfacePool {
+        fn drop(&mut self) {
+            unsafe { CVPixelBufferPoolRelease(self.pool) };
+        }
+    }
+
+    impl SurfacePool {
+        pub fn new(size: (u32, u32)) -> Result<Arc<Self>, String> {
+            if size.0 < 2 || size.1 < 2 {
+                return Err("零拷贝编码的画布尺寸无效。".into());
+            }
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let number = |value: i64| -> Id { msg_send![class!(NSNumber), numberWithLongLong: value] };
+                let empty: Id = msg_send![class!(NSDictionary), dictionary];
+                let yes: Id = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+                let keys = [
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferWidthKey,
+                    kCVPixelBufferHeightKey,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    kCVPixelBufferMetalCompatibilityKey,
+                ];
+                let values = [number(BGRA), number(i64::from(size.0)), number(i64::from(size.1)), empty, yes];
+                let attributes: Id = msg_send![
+                    class!(NSDictionary),
+                    dictionaryWithObjects: crate::macos::ns_array(&values),
+                    forKeys: crate::macos::ns_array(&keys)
+                ];
+                let mut pool = std::ptr::null_mut();
+                // NSDictionary 与 CFDictionaryRef 免费桥接。
+                let status = CVPixelBufferPoolCreate(std::ptr::null(), std::ptr::null(), attributes as *const c_void, &mut pool);
+                if status != 0 || pool.is_null() {
+                    return Err(format!("无法创建编码像素缓冲池（{status}）。"));
+                }
+                Ok(Arc::new(Self { pool, size }))
+            })
+        }
+
+        /// 取一个像素缓冲；池会复用编码器已释放的缓冲。
+        pub fn acquire(self: &Arc<Self>) -> Result<Surface, String> {
+            let mut buffer = std::ptr::null_mut();
+            let status = unsafe { CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), self.pool, &mut buffer) };
+            if status != 0 || buffer.is_null() {
+                return Err(format!("无法取得编码像素缓冲（{status}）。"));
+            }
+            Ok(Surface { buffer, size: self.size })
+        }
+    }
+
+    /// 池里取出的一个像素缓冲，持有一个引用。
+    pub struct Surface {
+        buffer: *mut c_void,
+        size: (u32, u32),
+    }
+
+    // SAFETY: 像素缓冲的引用计数线程安全；合成线程写完（GPU 完成）后才交给编码线程。
+    unsafe impl Send for Surface {}
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            if !self.buffer.is_null() {
+                unsafe { CVPixelBufferRelease(self.buffer) };
+            }
+        }
+    }
+
+    impl Surface {
+        /// 合成器写入这个像素缓冲的输出方式。
+        pub fn output(&self) -> snap_gpu::Output {
+            snap_gpu::Output::IoSurface { surface: unsafe { CVPixelBufferGetIOSurface(self.buffer) as usize } }
+        }
+
+        pub fn size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        /// 交出像素缓冲（CVPixelBufferRef）及其引用，由接收方释放。
+        pub fn into_raw(mut self) -> *mut c_void {
+            std::mem::replace(&mut self.buffer, std::ptr::null_mut())
+        }
+
+        /// 复制成内存里的 BGRA（编码器不直接接收像素缓冲时）。
+        pub fn read_bgra(self) -> Result<BgraImage, String> {
+            let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+            let mut image = BgraImage::new(self.size.0, self.size.1);
+            unsafe {
+                CVPixelBufferLockBaseAddress(self.buffer, 1);
+                let base = CVPixelBufferGetBaseAddress(self.buffer) as *const u8;
+                let stride = CVPixelBufferGetBytesPerRow(self.buffer);
+                let ok = !base.is_null() && stride >= width * 4;
+                if ok {
+                    for (y, row) in image.data.chunks_exact_mut(width * 4).enumerate().take(height) {
+                        row.copy_from_slice(std::slice::from_raw_parts(base.add(y * stride), width * 4));
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(self.buffer, 1);
+                if !ok {
+                    return Err("无法读取编码像素缓冲。".into());
+                }
+            }
+            crate::recording::stats::COPIES.gpu_readback(image.data.len());
+            Ok(image)
         }
     }
 }

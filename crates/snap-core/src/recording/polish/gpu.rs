@@ -4,7 +4,7 @@
 //! 视野、聚光、特效与光标在着色器里按同一公式绘制，按键提示在 CPU 上栅格化成叠加层、内容变化时才上传。
 //! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
 use super::{compose::Composer, KeyHints, Plan, PlanMark, SourceFrame};
-use crate::recording::decoder::SharedHandles;
+use crate::recording::decoder::{SharedFrame, SharedHandles};
 use crate::recording::surface::SurfacePool;
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
@@ -23,6 +23,12 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared::Untried);
 /// 环境变量 `SNAP_DESK_GPU=0` 关闭 GPU 合成（排查画面问题、对比性能）。
 pub fn enabled() -> bool {
     std::env::var_os("SNAP_DESK_GPU").is_none_or(|value| value != "0")
+}
+
+/// 显存零拷贝（解码帧与编码帧不经过内存）是否允许。Windows 已在实机验证，默认开启；
+/// macOS 与 Linux 的实现尚未在实机验证，设置 `SNAP_DESK_ZERO_COPY=1` 才启用。
+pub fn zero_copy_allowed() -> bool {
+    cfg!(windows) || std::env::var_os("SNAP_DESK_ZERO_COPY").is_some_and(|value| value == "1")
 }
 
 /// GPU 合成所在显卡的 LUID（Windows），解码器据此在同一块显卡上解码并共享画面。
@@ -108,6 +114,11 @@ impl GpuFrames {
         self.compositor.supports_nv12()
     }
 
+    /// 能否直接合成与输出 IOSurface（macOS 零拷贝，Apple 芯片）。
+    pub fn supports_iosurface(&self) -> bool {
+        self.compositor.supports_iosurface()
+    }
+
     pub fn adapter(&self) -> &snap_gpu::AdapterSummary {
         self.compositor.context().adapter()
     }
@@ -132,7 +143,13 @@ impl GpuFrames {
                 .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
                 .map_err(|e| e.to_string())
         }
-        #[cfg(not(windows))]
+        // macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`），不需要预先导入。
+        #[cfg(target_os = "macos")]
+        {
+            let _ = pool;
+            Err("macOS 不需要导入编码纹理池。".into())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             match *pool {}
         }
@@ -166,13 +183,16 @@ impl GpuFrames {
 
     /// 提交一帧的合成，不等待 GPU。
     pub fn submit(&mut self, shapes: &[CursorShape], plan: &Plan, frame: &SourceFrame, output: Output) -> Result<(), String> {
-        // 没有导入共享纹理池时，显存里的帧先回读成 NV12 再按上传路径处理。
+        // 合成器不能直接读的显存画面（没有导入共享纹理池、显卡不支持 IOSurface）先回读，再按上传路径处理。
         let readback;
         let frame = match frame {
-            SourceFrame::Shared(shared) if !self.compositor.has_shared() => {
-                readback = SourceFrame::Nv12(shared.read_nv12()?);
-                &readback
-            }
+            SourceFrame::Shared(shared) => match self.readable(shared)? {
+                Some(frame) => {
+                    readback = frame;
+                    &readback
+                }
+                None => frame,
+            },
             other => other,
         };
         let (width, height) = frame.size();
@@ -225,7 +245,7 @@ impl GpuFrames {
                     stride: u32::try_from(nv12.stride).map_err(|_| "NV12 行宽超出范围。".to_string())?,
                     rows: u32::try_from(nv12.rows).map_err(|_| "NV12 行数超出范围。".to_string())?,
                 },
-                SourceFrame::Shared(shared) => snap_gpu::Source::Shared { slot: shared.slot(), fence_value: shared.fence_value() },
+                SourceFrame::Shared(shared) => shared_source(shared),
             },
             views: &self.views,
             spotlight: plan.spotlight.map(|(center, radius, strength)| snap_gpu::Spotlight { center, radius, strength }),
@@ -236,6 +256,28 @@ impl GpuFrames {
         let stats = self.compositor.submit(&frame, output).map_err(|e| e.to_string())?;
         COPIES.gpu_upload(stats.upload_bytes as usize);
         Ok(())
+    }
+
+    /// 合成器不能直接读这一帧显存画面时回读成可上传的画面；能直接读时返回 None。
+    fn readable(&self, shared: &SharedFrame) -> Result<Option<SourceFrame>, String> {
+        #[cfg(windows)]
+        {
+            if self.compositor.has_shared() {
+                return Ok(None);
+            }
+            shared.read_nv12().map(|nv12| Some(SourceFrame::Nv12(nv12)))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.compositor.supports_iosurface() {
+                return Ok(None);
+            }
+            shared.read_bgra().map(|image| Some(SourceFrame::Bgra(image)))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            match *shared {}
+        }
     }
 
     /// 在角落横带上画按键提示：分别画在黑底与白底上，二者之差即每个像素的不透明度
@@ -287,6 +329,22 @@ impl GpuFrames {
         }
         self.band = Some(band);
         Ok(visible)
+    }
+}
+
+/// 留在显存里的画面交给合成器的方式。
+fn shared_source(shared: &SharedFrame) -> snap_gpu::Source<'static> {
+    #[cfg(windows)]
+    {
+        snap_gpu::Source::Shared { slot: shared.slot(), fence_value: shared.fence_value() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        snap_gpu::Source::IoSurface { surface: shared.iosurface() }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        match *shared {}
     }
 }
 
@@ -420,13 +478,40 @@ mod tests {
             let mut expected = Vec::new();
             frames.render(&shapes, &plan, &image, Output::Nv12, &mut expected).unwrap();
             let surface = pool.acquire().unwrap();
-            let output = Output::Surface { slot: surface.slot(), wait: surface.wait(), signal: surface.value() };
+            let output = surface.output();
             frames.submit(&shapes, &plan, &SourceFrame::Bgra(image), output).unwrap();
             frames.finish(&mut Vec::new()).unwrap();
             let actual = surface.read_nv12().unwrap();
             assert_eq!(actual.len(), expected.len());
             let mismatched = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
             assert_eq!(mismatched, 0, "第 {i} 帧编码纹理与回读 NV12 不一致的字节数");
+        }
+    }
+
+    /// macOS 零拷贝编码：复制进 IOSurface 像素缓冲的画面与回读的 BGRA 一致；帧数多于在途上限，覆盖缓冲复用。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn iosurface_output_matches_the_bgra_readback() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        if !frames.supports_iosurface() {
+            eprintln!("跳过：显卡不是统一内存");
+            return;
+        }
+        let pool = crate::recording::surface::SurfacePool::new((320, 200)).unwrap();
+        for i in 0..6u8 {
+            let mut image = source.clone();
+            for pixel in image.data.chunks_exact_mut(4) {
+                pixel[1] = pixel[1].wrapping_add(i.wrapping_mul(20));
+            }
+            let mut expected = Vec::new();
+            frames.render(&shapes, &plan, &image, Output::Bgra, &mut expected).unwrap();
+            let surface = pool.acquire().unwrap();
+            frames.submit(&shapes, &plan, &SourceFrame::Bgra(image), surface.output()).unwrap();
+            frames.finish(&mut Vec::new()).unwrap();
+            let actual = surface.read_bgra().unwrap();
+            assert!(actual.data == expected, "第 {i} 帧 IOSurface 与回读不一致");
         }
     }
 
