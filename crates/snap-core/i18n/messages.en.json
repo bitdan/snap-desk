@@ -1210,8 +1210,6 @@
   "退出并安装": "Exit and install",
   "重启并更新": "Restart to update",
   "更新已就绪": "Update ready",
-  "自动下载更新": "Download updates automatically",
-  "发现新版本后在后台下载并校验，完成后一键重启即可更新。": "New versions are downloaded and verified in the background; restart with one click to update.",
   "已下载并通过签名校验。安装会重启应用，请先保存工作并结束录屏。": "Downloaded and signature-verified. Installing restarts the app; save your work and finish recording first.",
   "下载进度": "Download progress",
   "安装会退出应用，请先保存工作并结束录屏。": "Installation exits the app. Save your work and finish recording first.",

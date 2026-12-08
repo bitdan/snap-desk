@@ -1,6 +1,6 @@
 //! 设置窗口“关于与帮助”页。
 //!
-//! 应用更新：测试版开关、自动下载更新、检查更新间隔、下载镜像、更新代理、当前版本与“检查更新 / 有更新 /
+//! 应用更新：测试版开关、检查更新间隔、下载镜像、更新代理、当前版本与“检查更新 / 有更新 /
 //! 重启并更新”；发现新版本后在下方展开更新面板（下载进度、重启并更新、下载失败时在浏览器中下载）。检查、下载、校验与安装在
 //! `crate::updater`，状态是全局的，离开页面后下载继续。
 use super::{SettingsView, card, col, heading, row};
@@ -269,12 +269,6 @@ impl SettingsView {
                     t("测试版更新"),
                     None,
                     preview_toggle,
-                ),
-                row(
-                    t("自动下载更新"),
-                    Some(t("发现新版本后在后台下载并校验，完成后一键重启即可更新。")),
-                    self.toggle("update-auto-download", s.auto_download_updates, cx, |s, v| s.auto_download_updates = v)
-                        .into_any_element(),
                 ),
                 row(t("检查更新间隔"), None, interval),
                 row(
