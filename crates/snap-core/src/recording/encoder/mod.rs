@@ -47,6 +47,11 @@ pub trait Encoder {
     fn push_nv12(&mut self, _nv12: &[u8], _pts: i64) -> Result<bool, String> {
         Err("当前编码器不接收 NV12 画面。".into())
     }
+    /// 提交 GPU 调色好的一帧（GIF）：前 768 字节为 256 个 RGB，之后每像素一个序号、按行紧密排列。
+    /// 只有 [`accepts_palette`] 为 true 的格式实现。返回值含义同 [`Encoder::push`]。
+    fn push_palette(&mut self, _indexed: &[u8], _pts: i64) -> Result<bool, String> {
+        Err("当前编码器不接收调色板画面。".into())
+    }
     /// 提交 GPU 合成器直接写进编码纹理池的一帧（Windows 零拷贝编码）。不论是否写入都会交还那张纹理；
     /// 编码器没有用纹理池的设备时回读成 NV12 再提交。返回值含义同 [`Encoder::push`]。
     fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
@@ -87,6 +92,11 @@ pub trait Encoder {
 /// 只有 Windows Media Foundation 以 NV12 为输入；macOS 与 Linux 编码器、GIF 都接收 BGRA。
 pub fn accepts_nv12(format: OutputFormat) -> bool {
     cfg!(target_os = "windows") && !matches!(format, OutputFormat::Gif)
+}
+
+/// 该格式的编码器是否接收 GPU 调色好的画面（[`Encoder::push_palette`]）：只有 GIF。
+pub fn accepts_palette(format: OutputFormat) -> bool {
+    matches!(format, OutputFormat::Gif)
 }
 
 /// Linux 能否把合成设备导出的 DMA-BUF 直接交给硬件编码器（GStreamer 1.24 起与 vah264enc）。

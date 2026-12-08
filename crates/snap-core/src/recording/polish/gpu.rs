@@ -116,6 +116,11 @@ impl GpuFrames {
         self.compositor.supports_nv12()
     }
 
+    /// 能否在 GPU 上调色、直接输出 GIF 的调色板与序号。
+    pub fn supports_palette(&self) -> bool {
+        self.compositor.supports_palette()
+    }
+
     /// 能否直接合成与输出 IOSurface（macOS 零拷贝，Apple 芯片）。
     pub fn supports_iosurface(&self) -> bool {
         self.compositor.supports_iosurface()
@@ -184,7 +189,7 @@ impl GpuFrames {
         self.compositor.in_flight()
     }
 
-    /// 取回最早提交的一帧（BGRA 或 NV12，紧密排列）。失败时全部在途帧作废，调用方改用 CPU 重画。
+    /// 取回最早提交的一帧（BGRA、NV12 或调色结果，紧密排列）。失败时全部在途帧作废，调用方改用 CPU 重画。
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<snap_gpu::FrameStats, String> {
         let stats = self.compositor.finish(out).map_err(|e| e.to_string())?;
         COPIES.gpu_readback(stats.readback_bytes as usize);
@@ -452,6 +457,38 @@ mod tests {
         frames.render(&shapes, &plain, &source, Output::Bgra, &mut gpu).unwrap();
         let corner = |data: &[u8]| data[(190 * 320 + 300) * 4..][..3].to_vec();
         assert!(corner(&cpu.data).iter().zip(corner(&gpu)).all(|(a, b)| a.abs_diff(b) <= 3));
+    }
+
+    /// GPU 调色（GIF）：还原出的画面误差不比 CPU 的 NeuQuant 明显更大；第二帧沿用上一帧的调色板，结果不变差。
+    #[test]
+    fn gpu_palette_is_as_close_as_neuquant() {
+        let Some(context) = test_context() else { return };
+        let (composer, shapes, plan, source) = scene();
+        let mut frames = GpuFrames::new(context, &composer, (300, 180)).unwrap();
+        assert!(frames.supports_palette());
+        let mut bgra = Vec::new();
+        frames.render(&shapes, &plan, &source, Output::Bgra, &mut bgra).unwrap();
+        let rgb: Vec<[u8; 3]> = bgra.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect();
+        let error = |palette: &[u8], indices: &[u8]| {
+            let sum: f64 = rgb
+                .iter()
+                .zip(indices)
+                .map(|(want, &i)| (0..3).map(|c| f64::from(want[c].abs_diff(palette[usize::from(i) * 3 + c])).powi(2)).sum::<f64>())
+                .sum();
+            sum / rgb.len() as f64
+        };
+        let mut rgba: Vec<u8> = rgb.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let reference = gif::Frame::from_rgba_speed(320, 200, &mut rgba, 10);
+        let neuquant = error(reference.palette.as_deref().unwrap(), &reference.buffer);
+        let mut out = Vec::new();
+        for frame in 0..2 {
+            frames.render(&shapes, &plan, &source, Output::Palette, &mut out).unwrap();
+            assert_eq!(out.len(), 768 + 320 * 200);
+            let (palette, indices) = out.split_at(768);
+            let gpu = error(palette, indices);
+            println!("第 {frame} 帧调色均方误差：GPU {gpu:.2}，NeuQuant {neuquant:.2}");
+            assert!(gpu <= neuquant, "GPU 调色误差 {gpu:.2} 明显大于 NeuQuant {neuquant:.2}");
+        }
     }
 
     #[test]

@@ -109,10 +109,13 @@ pub struct FrameDesc<'a> {
 /// 回读格式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
-    /// 紧密排列的 BGRA（GIF、macOS / Linux 编码器）。
+    /// 紧密排列的 BGRA（macOS / Linux 编码器；GPU 不能调色时的 GIF）。
     Bgra,
     /// 紧密排列的 NV12（BT.601 有限范围；Windows Media Foundation 直接接收）。
     Nv12,
+    /// 256 色调色板与每像素一个序号（GIF）：先是 256 个 RGB（768 字节），再是按行紧密排列的序号。
+    /// 调色板在 GPU 上量化得到，并作为下一帧的初值延续（见 [`Compositor::supports_palette`]）。
+    Palette,
     /// NV12 直接复制进导入的编码器纹理 `slot`（Windows 零拷贝编码，见 [`Compositor::import_encode_surfaces`]），不回读。
     /// GPU 先等 `released` 围栏到 `wait`（编码端已复制走这张纹理上一次的内容），复制完把 `ready` 围栏推进到 `signal`。
     Surface { slot: usize, wait: u64, signal: u64 },
@@ -212,6 +215,8 @@ pub struct Compositor {
     overlay: Option<OverlaySlot>,
     /// NV12 计算通道；宽高为奇数或超出存储缓冲上限时为 None，只能回读 BGRA。
     nv12: Option<Nv12Stage>,
+    /// 调色计算通道：第一次输出 [`Output::Palette`] 时创建（MP4 导出用不到）。
+    palette: Option<PaletteStage>,
     /// 环形回读缓冲（[`FRAMES_IN_FLIGHT`] 个）：容量取 BGRA（行按 256 字节对齐）与 NV12 中较大者。
     staging: Vec<wgpu::Buffer>,
     /// 已提交、尚未取回的帧，按提交顺序。
@@ -283,6 +288,43 @@ struct Nv12Stage {
     buffer: wgpu::Buffer,
     /// 回读排列的字节数（含行宽对齐）。
     padded_len: u64,
+}
+
+/// GIF 调色（shaders/palette.wgsl）：k-means 量化成 256 色并映射序号；调色板缓冲跨帧保留作为下一帧的初值。
+struct PaletteStage {
+    seed: wgpu::ComputePipeline,
+    accumulate: wgpu::ComputePipeline,
+    update: wgpu::ComputePipeline,
+    map: wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    _uniform: wgpu::Buffer,
+    _sums: wgpu::Buffer,
+    palette: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// 序号缓冲的字数（每字 4 个像素）。
+    words: u32,
+    /// 逐像素通道的二维工作组数（一维超过调度上限时折成多行）。
+    groups: (u32, u32),
+    /// 统计通道（取样）的二维工作组数。
+    sample_groups: (u32, u32),
+    /// 调色板是否已有初值（首帧从画面取样，之后沿用上一帧）。
+    seeded: bool,
+}
+
+/// 调色板缓冲字节数（256 个 u32）。
+const PALETTE_BYTES: u64 = 256 * 4;
+/// 首帧与之后每帧的 k-means 轮数：首帧从取样开始要多迭代几轮，之后从上一帧的调色板开始，几轮即可。
+const SEED_ROUNDS: u32 = 8;
+const PALETTE_ROUNDS: u32 = 3;
+/// 统计时每几个字（每字 4 个像素）取一个，与 palette.wgsl 的 SAMPLE 相同。
+const PALETTE_SAMPLE: u32 = 8;
+/// 累加缓冲：256 色 × (r, g, b, 像素数)、256 个“最差像素”、1 个迭代计数。
+const PALETTE_SUMS: u64 = 256 * 4 + 256 + 1;
+
+/// 调色输出的回读字节数（调色板 + 序号，序号按 4 字节补齐）；画布太大（颜色累加可能溢出）时为 None。
+fn palette_len(width: u32, height: u32) -> Option<u64> {
+    let pixels = u64::from(width) * u64::from(height);
+    (pixels > 0 && pixels <= u64::from(u32::MAX / 255)).then(|| PALETTE_BYTES + pixels.div_ceil(4) * 4)
 }
 
 /// NV12 计算通道写入存储缓冲的一种排列：行距与对应的参数、绑定组。
@@ -559,7 +601,7 @@ impl Compositor {
             _ => None,
         };
         let bgra_len = u64::from(padded_row(cw)) * u64::from(ch);
-        let staging_len = nv12.as_ref().map_or(bgra_len, |stage| stage.padded_len.max(bgra_len));
+        let staging_len = nv12.as_ref().map_or(bgra_len, |stage| stage.padded_len.max(bgra_len)).max(palette_len(cw, ch).unwrap_or(0));
         let staging = (0..FRAMES_IN_FLIGHT)
             .map(|_| buffer("snap-gpu readback", staging_len, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST))
             .collect();
@@ -597,6 +639,7 @@ impl Compositor {
             overlay_uniform,
             overlay: None,
             nv12,
+            palette: None,
             staging,
             pending: VecDeque::with_capacity(FRAMES_IN_FLIGHT),
             next_slot: 0,
@@ -610,6 +653,26 @@ impl Compositor {
     /// 能否直接输出 NV12（画布宽高为偶数）。
     pub fn supports_nv12(&self) -> bool {
         self.nv12.is_some()
+    }
+
+    /// 能否输出 [`Output::Palette`]（GIF）：画布像素数在颜色累加不溢出、序号缓冲不超过存储缓冲上限的范围内。
+    pub fn supports_palette(&self) -> bool {
+        let limits = &self.ctx.limits;
+        palette_len(self.canvas.0, self.canvas.1)
+            .is_some_and(|len| len - PALETTE_BYTES <= limits.max_storage_buffer_binding_size && len <= limits.max_buffer_size)
+    }
+
+    /// 第一次输出调色结果时创建调色通道。
+    fn palette_stage(&mut self) -> Result<&mut PaletteStage, GpuError> {
+        if self.palette.is_none() {
+            if !self.supports_palette() {
+                return Err("当前画布尺寸不能在 GPU 上调色。".into());
+            }
+            let stage = build_palette_stage(&self.ctx, &self.target, self.canvas);
+            self.ctx.errors.take()?;
+            self.palette = Some(stage);
+        }
+        Ok(self.palette.as_mut().expect("刚创建"))
     }
 
     pub fn context(&self) -> &Arc<Context> {
@@ -696,7 +759,7 @@ impl Compositor {
         self.ctx.errors.take()
     }
 
-    /// 合成一帧并立即回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）；须没有在途帧。
+    /// 合成一帧并立即回读到 `out`（清空后写入紧密排列的 BGRA、NV12 或调色结果）；须没有在途帧。
     pub fn render(&mut self, frame: &FrameDesc<'_>, output: Output, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
         if !self.pending.is_empty() {
             return Err("还有在途帧，先用 finish 取回。".into());
@@ -742,6 +805,7 @@ impl Compositor {
         }
         match output {
             Output::Nv12 if self.nv12.is_none() => return Err("当前画布尺寸不能直接输出 NV12。".into()),
+            Output::Palette if !self.supports_palette() => return Err("当前画布尺寸不能在 GPU 上调色。".into()),
             Output::Surface { slot, .. } if !self.has_surface_slot(slot) => return Err("编码器纹理没有导入或序号越界。".into()),
             Output::IoSurface { .. } if !self.supports_iosurface() => return Err("当前设备不能直接使用 IOSurface。".into()),
             Output::DmaBuf { slot } if self.dmabuf_target(slot).is_none() => return Err("编码器 DMA-BUF 没有导出或序号越界。".into()),
@@ -883,9 +947,19 @@ impl Compositor {
                 }
             }
         }
+        if output == Output::Palette {
+            dispatch_palette(&mut encoder, self.palette_stage()?);
+        }
         let slot = self.next_slot;
         let staging = &self.staging[slot];
         let read_len = match (output, self.nv12.as_ref()) {
+            (Output::Palette, _) => {
+                let stage = self.palette.as_ref().ok_or("调色通道没有创建。")?;
+                let indices = u64::from(stage.words) * 4;
+                encoder.copy_buffer_to_buffer(&stage.palette, 0, staging, 0, PALETTE_BYTES);
+                encoder.copy_buffer_to_buffer(&stage.indices, 0, staging, PALETTE_BYTES, indices);
+                PALETTE_BYTES + indices
+            }
             (Output::Nv12, Some(stage)) => {
                 dispatch_nv12(&mut encoder, stage, &stage.tight, ch);
                 encoder.copy_buffer_to_buffer(&stage.buffer, 0, staging, 0, stage.padded_len);
@@ -945,7 +1019,7 @@ impl Compositor {
         Ok(stats)
     }
 
-    /// 等最早提交的一帧完成并回读到 `out`（清空后写入紧密排列的 BGRA 或 NV12）；返回回读字节数与等待时间。
+    /// 等最早提交的一帧完成并回读到 `out`（清空后写入紧密排列的 BGRA、NV12 或调色结果）；返回回读字节数与等待时间。
     /// 失败时丢弃全部在途帧（调用方改用 CPU 重画它们）。
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<FrameStats, GpuError> {
         let result = self.read_oldest(out);
@@ -1007,6 +1081,15 @@ impl Compositor {
             let view = slice.get_mapped_range().map_err(|e| GpuError(format!("GPU 回读映射失败：{e}")))?;
             out.clear();
             match (output, self.nv12.as_ref()) {
+                (Output::Palette, _) => {
+                    // 调色板每色一个 u32（R、G、B、0 字节序），之后是序号。
+                    let pixels = cw as usize * ch as usize;
+                    out.reserve(768 + pixels);
+                    for color in view[..PALETTE_BYTES as usize].as_chunks::<4>().0 {
+                        out.extend_from_slice(&color[..3]);
+                    }
+                    out.extend_from_slice(&view[PALETTE_BYTES as usize..PALETTE_BYTES as usize + pixels]);
+                }
                 (Output::Nv12, Some(stage)) => {
                     // 行宽对齐时去掉每行末尾的补齐字节；宽度是 4 的倍数时一次复制。
                     let (stride, width) = (stage.tight.stride as usize, cw as usize);
@@ -1535,6 +1618,116 @@ fn dispatch_nv12(encoder: &mut wgpu::CommandEncoder, stage: &Nv12Stage, layout: 
     pass.set_pipeline(&stage.pipeline);
     pass.set_bind_group(0, &layout.bind, &[]);
     pass.dispatch_workgroups((layout.stride / 4).div_ceil(WORKGROUP), (height / 2).div_ceil(WORKGROUP), 1);
+}
+
+/// 创建调色通道：四个计算管线共用一个绑定组（画布纹理、调色板、累加与序号缓冲）。
+fn build_palette_stage(ctx: &Context, target: &wgpu::Texture, (cw, ch): (u32, u32)) -> PaletteStage {
+    let device = &ctx.device;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("snap-gpu palette"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/palette.wgsl").into()),
+    });
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let storage = wgpu::BufferBindingType::Storage { read_only: false };
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("snap-gpu palette"),
+        entries: &[
+            buffer_entry(0, compute, UNIFORM),
+            texture_entry(1, compute),
+            buffer_entry(2, compute, storage),
+            buffer_entry(3, compute, storage),
+            buffer_entry(4, compute, storage),
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("snap-gpu palette"),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
+    let pipeline = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("snap-gpu palette"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+    };
+    let pixels = cw * ch;
+    let words = pixels.div_ceil(4);
+    // 每个调用处理一个字（4 个像素），工作组 64 个调用；一维放不下时折成多行。
+    let grid = |calls: u32| {
+        let groups = calls.div_ceil(64);
+        let wide = groups.min(ctx.limits.max_compute_workgroups_per_dimension);
+        (wide, groups.div_ceil(wide))
+    };
+    let groups = grid(words);
+    // 统计通道只取每 PALETTE_SAMPLE 个字中的一个（与 palette.wgsl 的 SAMPLE 相同）。
+    let samples = words.div_ceil(PALETTE_SAMPLE);
+    let sample_groups = grid(samples);
+    let uniform = buffer("snap-gpu palette uniform", 32, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+    let mut size = Vec::with_capacity(32);
+    for value in [cw, ch, words, groups.0 * 64, samples, sample_groups.0 * 64, 0, 0] {
+        size.extend_from_slice(&value.to_ne_bytes());
+    }
+    ctx.queue.write_buffer(&uniform, 0, &size);
+    let read_out = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let palette = buffer("snap-gpu palette", PALETTE_BYTES, read_out);
+    // wgpu 创建的缓冲内容为零，累加从零开始；每轮更新后着色器自己清零。
+    let sums = buffer("snap-gpu palette sums", PALETTE_SUMS * 4, wgpu::BufferUsages::STORAGE);
+    let indices = buffer("snap-gpu palette indices", u64::from(words) * 4, read_out);
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("snap-gpu palette"),
+        layout: &group,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: palette.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: sums.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: indices.as_entire_binding() },
+        ],
+    });
+    PaletteStage {
+        seed: pipeline("cs_seed"),
+        accumulate: pipeline("cs_accumulate"),
+        update: pipeline("cs_update"),
+        map: pipeline("cs_map"),
+        bind,
+        _uniform: uniform,
+        _sums: sums,
+        palette,
+        indices,
+        words,
+        groups,
+        sample_groups,
+        seeded: false,
+    }
+}
+
+/// 记录调色：首帧先取样作初值，然后若干轮 k-means（统计 → 更新），最后按调色板写序号。
+/// 每步一个计算通道，前一步的写入对后一步可见。
+fn dispatch_palette(encoder: &mut wgpu::CommandEncoder, stage: &mut PaletteStage) {
+    let step = |encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, groups: (u32, u32)| {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("snap-gpu palette"), timestamp_writes: None });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &stage.bind, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, 1);
+    };
+    let rounds = if stage.seeded { PALETTE_ROUNDS } else { SEED_ROUNDS };
+    if !stage.seeded {
+        step(encoder, &stage.seed, (1, 1));
+        stage.seeded = true;
+    }
+    for _ in 0..rounds {
+        step(encoder, &stage.accumulate, stage.sample_groups);
+        step(encoder, &stage.update, (1, 1));
+    }
+    step(encoder, &stage.map, stage.groups);
 }
 
 /// 从 `data` 的 `offset` 处按 `stride` 行距上传一个平面的 `size` 区域（Y 为 R8，UV 为 RG8）。

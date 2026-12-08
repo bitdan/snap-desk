@@ -814,6 +814,8 @@ enum Job {
     Video { pts: i64, image: BgraImage },
     /// GPU 合成后直接回读的 NV12（只发给接收 NV12 的编码器）。
     Nv12 { pts: i64, data: Vec<u8> },
+    /// GPU 合成并调色后回读的调色板与序号（GIF）。
+    Palette { pts: i64, data: Vec<u8> },
     /// GPU 合成后直接写进编码纹理池的一帧（Windows 零拷贝编码），不经过内存。
     Surface { pts: i64, surface: Surface },
     Audio(AudioPacket),
@@ -907,6 +909,7 @@ impl Outbox {
                     let job = match (fetched, surface) {
                         (true, Some(surface)) => Job::Surface { pts, surface },
                         (true, None) if self.output == snap_gpu::Output::Nv12 => Job::Nv12 { pts, data },
+                        (true, None) if self.output == snap_gpu::Output::Palette => Job::Palette { pts, data },
                         (true, None) => Job::Video { pts, image: BgraImage { width: self.canvas.0, height: self.canvas.1, data } },
                         (false, _) => Job::Video { pts, image: draw(composer, shapes, &plan, &frame.bgra()) },
                     };
@@ -1144,6 +1147,7 @@ pub(crate) fn export_with(
                 let (pts, written, buffer) = match job {
                     Job::Video { pts, image } => (pts, encoder.push(&image, pts)?, image.data),
                     Job::Nv12 { pts, data } => (pts, encoder.push_nv12(&data, pts)?, data),
+                    Job::Palette { pts, data } => (pts, encoder.push_palette(&data, pts)?, data),
                     Job::Surface { pts, surface } => (pts, encoder.push_surface(surface, pts)?, Vec::new()),
                     Job::Audio(packet) => {
                         encoder.push_audio(&packet)?;
@@ -1209,7 +1213,10 @@ pub(crate) fn export_with(
                 }
             }
             // Windows 编码器直接收 NV12：颜色转换也在 GPU 上完成，回读量只有 BGRA 的 3/8。
-            let output = if encoder::accepts_nv12(format) && gpu_frames.as_ref().is_some_and(|f| f.supports_nv12()) {
+            // GIF：调色也在 GPU 上完成，回读只有每像素一个序号，编码线程省去 NeuQuant 量化。
+            let output = if encoder::accepts_palette(format) && gpu_frames.as_ref().is_some_and(|f| f.supports_palette()) {
+                snap_gpu::Output::Palette
+            } else if encoder::accepts_nv12(format) && gpu_frames.as_ref().is_some_and(|f| f.supports_nv12()) {
                 snap_gpu::Output::Nv12
             } else {
                 snap_gpu::Output::Bgra
