@@ -52,7 +52,6 @@
     <aside class="guide-side">
       <nav aria-label="手册目录">
         {%- for group in site.data.guide %}
-        <p class="guide-group">{{ group.group }}</p>
         <ul>
           {%- for item in group.pages %}
           <li><a href="{{ item.url | relative_url }}"{% if item.url == page.url %} aria-current="page"{% endif %}>{{ item.title }}</a>
