@@ -39,7 +39,7 @@
 - 发布版本以 `package.json` 为唯一来源，修改后运行 `npm run version:sync`，同步提交 `package-lock.json`、`apps/desktop-gpui/Cargo.toml` 和 `Cargo.lock`。发版准备提交只改版本号，提交信息使用 `chore(release): prepare <version>`；`master` 只接受 PR，发版提交从 `release/<version>` 分支提 PR，PR 标题与提交信息相同，并以合并提交方式合并（保持提交哈希不变），合并后再在该提交上打标签。CI 按此前缀跳过发版 PR 及其合并提交的测试，由标签触发的发布流水线统一验证，因此不要在这类提交或 PR 里夹带代码改动。发布标签必须为 `v<version>`，与应用版本完全一致。
 - 发布必须使用附注标签（`git tag -a`），在标签注释中填写面向用户的中文更新内容，概括相对上一已发布版本的功能变化、问题修复及必要的升级注意事项；不能只写版本号、提交哈希或固定资源说明。
 - 标签注释是更新内容的统一来源，由 `scripts/release-notes.mjs` 生成 Releases 正文，再同步进入 `updater.json` 的应用内更新说明。发布时核对三处内容一致，不能只在聊天回复中说明变动。
-- Releases 正文先展示“更新内容”，再展示下载与资源说明；自动生成的提交比较链接作为补充，不能替代人工整理的变动内容。缺少更新内容时应在构建前停止发布。
+- Releases 正文只展示“更新内容”，不附固定的下载与资源说明；自动生成的提交比较链接作为补充，不能替代人工整理的变动内容。缺少更新内容时应在构建前停止发布。
 - Windows 统一采用 NSIS 安装包与独立 EXE 双分发；macOS Apple 芯片提供 DMG 与应用更新包，Linux x64 提供 AppImage 与 deb。附件清单以 `scripts/release-assets.mjs` 为唯一来源，保持各更新目标、签名及附件完整，并与 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式和后缀一致。全部平台构建成功后才创建草稿，先上传全部产物与更新清单，再公开 Release。
 - 已推送的发布标签不移动、不覆盖；需要代码修复时递增版本并创建新标签。仅补充已发布版本的说明时编辑对应 Release 正文，不重新构建或改动标签，并核对应用内说明是否需要同步。
 

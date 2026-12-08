@@ -25,12 +25,6 @@ pub fn enabled() -> bool {
     std::env::var_os("SNAP_DESK_GPU").is_none_or(|value| value != "0")
 }
 
-/// 显存零拷贝（解码帧与编码帧不经过内存）是否允许。Windows 已在实机验证，默认开启；
-/// macOS 与 Linux 的实现尚未在实机验证，设置 `SNAP_DESK_ZERO_COPY=1` 才启用。
-pub fn zero_copy_allowed() -> bool {
-    cfg!(windows) || std::env::var_os("SNAP_DESK_ZERO_COPY").is_some_and(|value| value == "1")
-}
-
 /// GPU 合成所在显卡的 LUID（Windows），解码器据此在同一块显卡上解码并共享画面。
 pub fn adapter_luid(context: &Context) -> Option<i64> {
     #[cfg(windows)]
@@ -57,7 +51,7 @@ pub fn context() -> Result<Arc<Context>, String> {
         return Err("GPU 不可用（本次运行已检测过）。".into());
     }
     // Linux 零拷贝解码要在创建设备时开启 DMA-BUF 扩展。
-    let options = ContextOptions { dmabuf: cfg!(target_os = "linux") && zero_copy_allowed(), ..ContextOptions::default() };
+    let options = ContextOptions { dmabuf: cfg!(target_os = "linux"), ..ContextOptions::default() };
     match Context::new(options) {
         Ok(context) => {
             let adapter = context.adapter();
