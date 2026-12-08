@@ -391,8 +391,9 @@ mod mac {
 
     impl SurfacePool {
         pub fn new(size: (u32, u32)) -> Result<Arc<Self>, String> {
-            if size.0 < 2 || size.1 < 2 {
-                return Err("零拷贝编码的画布尺寸无效。".into());
+            // H.264 只接受偶数宽高：奇数画布改走内存帧，由编码器补边（与 Windows、Linux 一致）。
+            if size.0 < 2 || size.1 < 2 || size.0 % 2 != 0 || size.1 % 2 != 0 {
+                return Err("零拷贝编码需要偶数宽高。".into());
             }
             objc2::rc::autoreleasepool(|_| unsafe {
                 let number = |value: i64| -> Id { msg_send![class!(NSNumber), numberWithLongLong: value] };

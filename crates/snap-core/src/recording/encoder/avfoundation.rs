@@ -119,6 +119,11 @@ extern "C" {
     static AVEncoderBitRateKey: Id;
 }
 
+/// 补到偶数（H.264 要求偶数宽高）。
+fn even(value: u32) -> u32 {
+    value.saturating_add(1) & !1
+}
+
 /// kCVPixelFormatType_32BGRA（'BGRA'），与流水线的帧格式一致，无需转换 NV12。
 const BGRA: u32 = 0x4247_5241;
 /// AVAssetWriterStatus：1 写入中，2 已完成。
@@ -131,8 +136,12 @@ pub struct AvFoundation {
     adaptor: Retained<AnyObject>,
     /// AAC 轨道与其 PCM16 输入格式描述（CF 对象，Drop 时释放）。
     audio: Option<(Retained<AnyObject>, *mut c_void)>,
+    /// 输入画面尺寸（录制尺寸，可为奇数）。
     width: u32,
     height: u32,
+    /// 写入视频轨的尺寸：补到偶数。H.264 只接受偶数宽高，奇数边交给编码器时会被裁掉一行 / 一列，
+    /// 视频比光标轨道记录的尺寸小，录屏编辑解码时就对不上；这里与 Windows、Linux 一样在右侧、底部补黑边。
+    padded: (u32, u32),
     /// 最近写入的视频帧（已保留引用）；静态画面时重复提交它推进视频轨，避免音轨等待视频而停滞。
     last_buffer: *mut c_void,
     /// 下一个音频包应有的起点，用于检查混音器输出连续。
@@ -247,6 +256,7 @@ impl AvFoundation {
                 error: &mut error as *mut Id
             ];
             let writer = writer.ok_or("无法创建 MP4 写入器，请检查保存目录。")?;
+            let padded = (even(width), even(height));
             let fps = i64::from(fps.max(1));
             let compression = dictionary(&[
                 (AVVideoAverageBitRateKey, number(i64::from(bitrate))),
@@ -256,8 +266,8 @@ impl AvFoundation {
             ]);
             let settings = dictionary(&[
                 (AVVideoCodecKey, AVVideoCodecTypeH264),
-                (AVVideoWidthKey, number(i64::from(width))),
-                (AVVideoHeightKey, number(i64::from(height))),
+                (AVVideoWidthKey, number(i64::from(padded.0))),
+                (AVVideoHeightKey, number(i64::from(padded.1))),
                 (AVVideoCompressionPropertiesKey, compression),
             ]);
             let input: Option<Retained<AnyObject>> = msg_send![
@@ -292,6 +302,7 @@ impl AvFoundation {
                 audio,
                 width,
                 height,
+                padded,
                 last_buffer: std::ptr::null_mut(),
                 audio_end: None,
                 started: false,
@@ -303,13 +314,13 @@ impl AvFoundation {
         })
     }
 
-    /// 新建 CVPixelBuffer 并逐行复制：系统缓冲的行宽可能带对齐填充。
+    /// 新建 CVPixelBuffer（偶数尺寸）并逐行复制：系统缓冲的行宽可能带对齐填充；奇数边补出的一列 / 一行填黑。
     unsafe fn pixel_buffer(&self, image: &BgraImage) -> Result<*mut c_void, String> {
         let mut buffer: *mut c_void = std::ptr::null_mut();
         let status = CVPixelBufferCreate(
             std::ptr::null(),
-            self.width as usize,
-            self.height as usize,
+            self.padded.0 as usize,
+            self.padded.1 as usize,
             BGRA,
             std::ptr::null(),
             &mut buffer,
@@ -321,17 +332,24 @@ impl AvFoundation {
         let base = CVPixelBufferGetBaseAddress(buffer) as *mut u8;
         let stride = CVPixelBufferGetBytesPerRow(buffer);
         let row = self.width as usize * 4;
-        if !base.is_null() && stride >= row {
-            for y in 0..self.height as usize {
-                std::ptr::copy_nonoverlapping(
-                    image.data.as_ptr().add(y * row),
-                    base.add(y * stride),
-                    row,
-                );
+        let padded_row = self.padded.0 as usize * 4;
+        if !base.is_null() && stride >= padded_row {
+            let target = std::slice::from_raw_parts_mut(base, stride * self.padded.1 as usize);
+            for y in 0..self.padded.1 as usize {
+                let line = &mut target[y * stride..y * stride + padded_row];
+                let filled = if y < self.height as usize {
+                    line[..row].copy_from_slice(&image.data[y * row..(y + 1) * row]);
+                    row
+                } else {
+                    0
+                };
+                for pixel in line[filled..].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[0, 0, 0, 255]);
+                }
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, 0);
-        if base.is_null() || stride < row {
+        if base.is_null() || stride < padded_row {
             CVPixelBufferRelease(buffer);
             return Err("视频帧缓冲不可写。".into());
         }
@@ -418,7 +436,8 @@ impl Encoder for AvFoundation {
         })
     }
     fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
-        if surface.size() != (self.width, self.height) {
+        // GPU 写好的像素缓冲直接交给编码器，必须正好是视频轨尺寸（零拷贝画布本身为偶数尺寸）。
+        if surface.size() != self.padded {
             return Err("视频帧尺寸与编码器不一致。".into());
         }
         if self.last_pts.is_some_and(|last| pts <= last) {
