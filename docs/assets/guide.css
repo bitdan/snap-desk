@@ -12,15 +12,17 @@
 
 /* 目录：吸在顶栏下方，高度等于视口剩余部分，内容超出时自己滚动，不带动正文 */
 .guide-side { position: sticky; top: var(--bar-h); height: calc(100vh - var(--bar-h)); height: calc(100dvh - var(--bar-h)); overflow-y: auto; overscroll-behavior: contain; padding: 40px 12px 48px 0; scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
-.guide-group { margin: 26px 0 6px; padding-left: 8px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
-.guide-group:first-child { margin-top: 0; }
+/* 层级：页面为深色常规字重，当前页加粗；本页小节缩进、灰色小字，读到的小节用浅灰底标出。分组之间只留间距，不放不可点击的标题。 */
 .guide-side ul { list-style: none; margin: 0; padding: 0; }
-.guide-side li a { display: block; padding: 5px 8px; border-radius: 6px; color: color-mix(in srgb, var(--ink) 82%, var(--bg)); font-size: 14px; line-height: 1.45; text-decoration: none; }
-.guide-side li a:hover { color: var(--ink); background: color-mix(in srgb, var(--ink) 5%, transparent); }
-.guide-side li a[aria-current="page"] { color: var(--ink); font-weight: 600; }
-.guide-side .toc { margin: 2px 0 8px; }
-.guide-side .toc a { padding: 4px 8px 4px 20px; color: var(--muted); font-size: 13px; }
-.guide-side .toc a.is-active { color: var(--ink); font-weight: 500; }
+.guide-side nav > ul + ul { margin-top: 18px; }
+.guide-side li a { display: block; padding: 5px 10px; border-radius: 7px; color: var(--ink); font-size: 14.5px; font-weight: 500; line-height: 1.45; text-decoration: none; }
+.guide-side li a:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.guide-side li a[aria-current="page"] { font-weight: 700; }
+.guide-side .toc { margin: 2px 0 6px; }
+.guide-side .toc li + li { margin-top: 1px; }
+.guide-side .toc a { padding: 4px 10px 4px 22px; color: var(--muted); font-size: 13.5px; font-weight: 400; }
+.guide-side .toc a:hover { color: var(--ink); }
+.guide-side .toc a.is-active { color: var(--ink); font-weight: 500; background: color-mix(in srgb, var(--ink) 6%, transparent); }
 
 /* 正文 */
 .guide-body { min-width: 0; max-width: 780px; padding: 40px 0 0; }
@@ -89,9 +91,9 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border: 1px sol
   .guide-side { z-index: 5; height: auto; overflow-x: auto; overflow-y: hidden; padding: 8px 16px; border-bottom: 1px solid var(--rule); background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); scrollbar-width: none; }
   .guide-side nav { display: flex; gap: 4px; width: max-content; }
   .guide-side ul { display: flex; gap: 4px; }
+  .guide-side nav > ul + ul { margin-top: 0; }
   .guide-side li + li { margin-top: 0; }
-  .guide-group { display: none; }
-  .guide-side li a { padding: 6px 12px; border-radius: 980px; white-space: nowrap; font-size: 13.5px; }
+  .guide-side li a { padding: 6px 12px; border-radius: 980px; white-space: nowrap; font-size: 13.5px; font-weight: 400; }
   .guide-side li a[aria-current="page"] { background: var(--ink); color: var(--bg); }
   .guide-side .toc { display: none; }
   html { scroll-padding-top: calc(var(--bar-h) + 64px); }
