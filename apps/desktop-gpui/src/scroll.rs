@@ -136,7 +136,9 @@ pub fn start(cx: &mut App, request: Request) -> Result<(), String> {
     let (state, operation) = (scroller.state.clone(), scroller.operation.clone());
     let shared = Arc::new(Mutex::new(Shared::default()));
     scroller.shared = shared.clone();
-    let session = core::new_session(id, seed, local, screen, None, ExportBackground::White)?;
+    // 排查拼接失败时设置 `SNAP_DESK_SCROLL_ARCHIVE=<目录>`，原始帧写到其下的 scroll-frames/session-*。
+    let archive = std::env::var_os("SNAP_DESK_SCROLL_ARCHIVE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let session = core::new_session(id, seed, local, screen, archive.as_deref(), ExportBackground::White)?;
     let first = core::install(&state, session)?;
     shared.lock().map_err(|e| e.to_string())?.view = Some(first);
     let host = Arc::new(GpuiHost {

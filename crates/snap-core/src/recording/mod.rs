@@ -71,6 +71,10 @@ impl Phase {
     }
 }
 
+/// 倒计时最后这段时间（100 ns）不再显示数字：界面每 200 ms 轮询一次状态，
+/// 再加上关闭窗口与系统合成的延迟，留 0.5 秒确保提示在开始录制前已离开屏幕。
+const COUNTDOWN_CLEAR: i64 = 5_000_000;
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingView {
@@ -195,10 +199,16 @@ impl Session {
             // 使用实际推进时刻而非计划到期时刻，线程调度延迟不计入视频。
             self.begin(now, 0);
         } else {
-            let remaining = ((deadline - now + 9_999_999) / 10_000_000) as u8;
+            // 最后一小段先把剩余秒数归零，界面据此提前关闭倒计时提示，避免数字“1”录进第一帧
+            // （提示窗口由界面轮询后异步关闭，且系统合成还要一两帧才把它从屏幕上撤下）。
+            let remaining = if deadline - now <= COUNTDOWN_CLEAR {
+                0
+            } else {
+                ((deadline - now + 9_999_999) / 10_000_000) as u8
+            };
             if remaining != self.view.countdown_remaining {
                 self.view.countdown_remaining = remaining;
-                self.view.message = format!("将在 {remaining} 秒后开始录屏，可取消。");
+                self.view.message = format!("将在 {} 秒后开始录屏，可取消。", remaining.max(1));
                 self.view.revision += 1;
             }
         }

@@ -24,7 +24,6 @@ use std::{
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
     fn CMSampleBufferGetImageBuffer(buffer: *mut c_void) -> *mut c_void;
-    fn CMSampleBufferGetPresentationTimeStamp(buffer: *mut c_void) -> CMTime;
     fn CMSampleBufferGetSampleAttachmentsArray(buffer: *mut c_void, create: bool) -> Id;
 }
 
@@ -92,7 +91,7 @@ pub(super) fn geometry(id: u32, pid: u32) -> Result<Geometry, String> {
 
 /// 回调队列与录制线程共享的状态。
 struct Shared {
-    latest: Mutex<Option<(i64, BgraImage)>>,
+    latest: Mutex<Option<BgraImage>>,
     arrived: Condvar,
     failure: Mutex<Option<String>>,
     size: (u32, u32),
@@ -124,9 +123,6 @@ impl Shared {
         if buffer.is_null() {
             return;
         }
-        let Some(time) = CMSampleBufferGetPresentationTimeStamp(sample).ticks() else {
-            return;
-        };
         let (width, height) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
         if (width, height) != (self.size.0 as usize, self.size.1 as usize) {
             self.fail("录制窗口尺寸已改变，录制已结束；请重新选择来源。".into());
@@ -161,7 +157,7 @@ impl Shared {
         });
         CVPixelBufferUnlockBaseAddress(buffer, READ_ONLY);
         if let (Some(image), Ok(mut latest)) = (image, self.latest.lock()) {
-            *latest = Some((time, image));
+            *latest = Some(image);
             self.arrived.notify_all();
         }
     }
@@ -367,8 +363,10 @@ impl CaptureBackend for WindowCapture {
         if let Some(error) = self.shared.failure.lock().map_err(|e| e.to_string())?.clone() {
             return Err(error);
         }
+        // 与显示器录制一致按取帧时刻计时。ScreenCaptureKit 的窗口帧呈现时间可能早于编码端
+        // 补帧（每 100 ms 以当前时间重复上一帧）的时间戳，按它计时会让之后的新帧全部被视为过期而丢弃。
         let latest = self.shared.latest.lock().map_err(|e| e.to_string())?.take();
-        Ok(latest.map(|(source_time, image)| VideoFrame { source_time, image }))
+        Ok(latest.map(|image| VideoFrame { source_time: super::now(), image }))
     }
     fn wait_for_frame(&self, timeout: Duration) {
         let Ok(latest) = self.shared.latest.lock() else {

@@ -898,7 +898,8 @@ impl Controls {
         };
         match view.phase {
             Phase::Ready => self.t("录屏选区已准备"),
-            Phase::Countdown => format!("{} {}", view.countdown_remaining, self.t("秒后开始录制")),
+            // 最后半秒核心把剩余秒数归零以关闭提示，文字仍显示 1。
+            Phase::Countdown => format!("{} {}", view.countdown_remaining.max(1), self.t("秒后开始录制")),
             Phase::Recording => self.t("录制中"),
             Phase::Paused => self.t("已暂停"),
             Phase::Encoding if view.message.contains("取消") => self.t("正在取消录屏…"),
