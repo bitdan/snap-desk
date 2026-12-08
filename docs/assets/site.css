@@ -1,8 +1,8 @@
 /* 视觉方向：macOS 风格。系统字体（苹方 / SF），白底与浅灰分区，细边框、圆角卡片，
-   强调色用系统蓝；手绘插画保留为视觉重心。浅色 / 深色跟随系统。不加载网络字体。 */
+   强调色用系统蓝；首屏用真实界面截图，功能用圆角图标。浅色 / 深色跟随系统。不加载网络字体。 */
 :root {
   color-scheme: light dark;
-  --bg: #ffffff; --bg-alt: #f5f5f7; --surface: #ffffff; --paper: var(--bg);
+  --bg: #ffffff; --bg-alt: #f5f5f7; --surface: #ffffff;
   --ink: #1d1d1f; --muted: #6e6e73; --rule: #e3e3e8; --rule-strong: #d2d2d7;
   --accent: #0066cc; --accent-ink: #ffffff; --accent-soft: rgba(0, 113, 227, .1);
   --red: #ff3b30; --blue: #007aff; --yellow: #ffcc00; --green: #34c759;
@@ -56,28 +56,19 @@ h1 { margin: 0; font-size: clamp(44px, 5.6vw, 72px); font-weight: 700; line-heig
 .lead { margin: 24px 0 32px; max-width: 30em; color: var(--muted); font-size: 19px; line-height: 1.6; }
 .meta { margin: 28px 0 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
 
-/* 插画 */
-.sketch { display: block; width: 100%; height: auto; overflow: visible; fill: none; stroke: var(--ink); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-.sketch .soft { opacity: .45; }
-.sketch .crayon { stroke: var(--red); stroke-width: 5; }
-.sketch .marquee { stroke: var(--blue); stroke-width: 2.8; stroke-dasharray: 9 8; fill: var(--paper); fill-opacity: .4; }
-.sketch .handle { fill: var(--paper); stroke: var(--blue); }
-.sketch .tag { fill: var(--blue); stroke: none; }
-.sketch .fold { stroke-dasharray: 4 6; opacity: .6; }
-.sketch text { stroke: none; font-family: var(--sans); }
-.sketch .tag-text { fill: #fff; font-size: 13px; font-weight: 600; }
-.sketch .step-text { fill: var(--ink); font-size: 15px; font-weight: 600; }
-.sketch .note-text { fill: var(--ink); font-size: 22px; font-weight: 600; }
-/* 没有脚本时插画直接完整显示；脚本就绪后先隐藏，进入视口再逐笔画出 */
-.js .sketch .ln { stroke-dasharray: 1 1.5; stroke-dashoffset: 1.25; }
-.js .sketch .f { fill-opacity: 0; }
-.js .sketch .pop { opacity: 0; }
-.js .sketch.in .ln { animation: draw .9s cubic-bezier(.6, 0, .2, 1) forwards; animation-delay: calc(var(--i) * 55ms); }
-.js .sketch.in .f { animation: draw .9s cubic-bezier(.6, 0, .2, 1) forwards, tint .7s ease forwards; animation-delay: calc(var(--i) * 55ms), calc(var(--i) * 55ms + 300ms); }
-.js .sketch.in .pop { animation: pop .5s ease forwards; animation-delay: calc(var(--i) * 55ms); }
-@keyframes draw { to { stroke-dashoffset: 0; } }
-@keyframes tint { to { fill-opacity: 1; } }
-@keyframes pop { to { opacity: 1; } }
+/* 首屏截图：真实主界面，浅色 / 深色各一张，跟随系统 */
+.hero-shot { margin: 0; }
+.hero-shot img { display: block; width: 100%; height: auto; border-radius: 12px; box-shadow: 0 0 0 1px var(--rule), 0 24px 60px rgba(0, 0, 0, .14), 0 6px 18px rgba(0, 0, 0, .08); }
+@media (prefers-color-scheme: dark) { .hero-shot img { box-shadow: 0 0 0 1px var(--rule-strong), 0 24px 60px rgba(0, 0, 0, .5); } }
+
+/* 功能图标：macOS 风格圆角方块，渐变底色配白色线条图形 */
+.app-icon { display: grid; place-items: center; width: 56px; height: 56px; margin-bottom: 20px; border-radius: 14px; color: #fff; background: linear-gradient(180deg, var(--c1), var(--c2)); box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .12), 0 2px 6px color-mix(in srgb, var(--c2) 35%, transparent); }
+.app-icon.blue { --c1: #4da3ff; --c2: #0a6cff; }
+.app-icon.green { --c1: #5fd47a; --c2: #28a745; }
+.app-icon.orange { --c1: #ffb340; --c2: #ff8a00; }
+.app-icon.red { --c1: #ff6b61; --c2: #e5352b; }
+.app-icon.indigo { --c1: #8c86ff; --c2: #5b4fe0; }
+.app-icon.teal { --c1: #4fd1d9; --c2: #1aa3b8; }
 
 /* 小节标题 */
 main > section + section { margin-top: 128px; }
@@ -88,7 +79,6 @@ main > section + section { margin-top: 128px; }
 /* 功能：圆角卡片 */
 .exhibits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
 .exhibit { padding: 28px 28px 32px; border-radius: var(--radius); background: var(--bg-alt); }
-.exhibit .sketch { width: 132px; margin-bottom: 18px; }
 .exhibit h3 { margin: 0 0 8px; font-size: 22px; line-height: 1.25; }
 .exhibit p { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.65; }
 .exhibit .links { margin-top: 20px; }
@@ -147,6 +137,7 @@ main > section + section { margin-top: 128px; }
 /* 结尾 */
 .closing { padding: 72px 24px; border-radius: 28px; background: var(--bg-alt); text-align: center; }
 .closing h2 { margin: 0; font-size: clamp(34px, 4.6vw, 56px); line-height: 1.08; letter-spacing: -.035em; }
+.closing p { max-width: 34em; margin: 18px auto 0; color: var(--muted); font-size: 19px; line-height: 1.6; }
 .closing .links { justify-content: center; margin-top: 32px; }
 
 footer { margin-top: 112px; background: var(--bg-alt); border-top: 1px solid var(--rule); }
@@ -166,7 +157,7 @@ footer { margin-top: 112px; background: var(--bg-alt); border-top: 1px solid var
   .container { width: min(100% - 32px, 1120px); }
   .bar nav { gap: 16px; }
   .bar nav .wide { display: none; }
-  .lead, .plaque p { font-size: 17px; }
+  .lead, .plaque p, .closing p { font-size: 17px; }
   .exhibits { grid-template-columns: 1fr; gap: 14px; }
   .exhibit, .platform, .install-channels { padding: 22px; }
   .plaque { margin-bottom: 36px; }
@@ -178,7 +169,6 @@ footer { margin-top: 112px; background: var(--bg-alt); border-top: 1px solid var
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .js .sketch .ln, .js .sketch.in .ln { stroke-dasharray: none; stroke-dashoffset: 0; animation: none; }
-  .js .sketch .f, .js .sketch .pop, .js .sketch.in .f, .js .sketch.in .pop { fill-opacity: 1; opacity: 1; animation: none; }
   .mlink .arrow { transition: none; }
 }
+.nowrap { white-space: nowrap; }
