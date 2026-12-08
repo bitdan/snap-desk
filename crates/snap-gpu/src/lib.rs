@@ -15,6 +15,8 @@ mod dmabuf;
 pub use compositor::{Compositor, CursorDraw, DmaBufNv12, FrameDesc, FrameStats, Mark, Output, Overlay, Scene, Source, Spotlight, FRAMES_IN_FLIGHT};
 #[cfg(target_os = "linux")]
 pub use compositor::DmaBufTarget;
+#[cfg(target_os = "linux")]
+pub use dmabuf::wait_fences as wait_dmabuf_fences;
 pub use context::{AdapterSummary, Context, ContextOptions};
 
 /// GPU 步骤失败的原因（适配器、设备、校验或回读），只用于日志与回退判断。

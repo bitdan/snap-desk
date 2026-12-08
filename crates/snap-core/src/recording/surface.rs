@@ -497,6 +497,7 @@ mod linux {
     use gstreamer_video as gst_video;
     use std::{
         ffi::c_void,
+        os::fd::AsFd,
         sync::{mpsc, Arc, Mutex},
         time::Duration,
     };
@@ -529,7 +530,8 @@ mod linux {
             Ok(Arc::new(Self { targets, size, free_tx: Mutex::new(free_tx), free_rx: Mutex::new(free_rx) }))
         }
 
-        /// 取一块空闲缓冲；全部被编码管线占用时等它释放。
+        /// 取一块空闲缓冲；全部被编码管线占用时等它释放。GStreamer 释放缓冲时编码器可能还在 GPU 上读它，
+        /// 所以再等缓冲上的读写栅栏，之后合成器才能覆盖它。
         pub fn acquire(self: &Arc<Self>) -> Result<Surface, String> {
             let slot = self
                 .free_rx
@@ -537,7 +539,10 @@ mod linux {
                 .unwrap_or_else(|e| e.into_inner())
                 .recv_timeout(WAIT_LIMIT)
                 .map_err(|_| "编码管线长时间没有释放 DMA-BUF。".to_string())?;
-            Ok(Surface { pool: Arc::clone(self), slot: Some(slot) })
+            // 先交给 Surface：等待失败时 drop 把它放回空闲队列。
+            let surface = Surface { pool: Arc::clone(self), slot: Some(slot) };
+            snap_gpu::wait_dmabuf_fences(self.targets[slot].fd.as_fd(), true, WAIT_LIMIT).map_err(|e| e.to_string())?;
+            Ok(surface)
         }
 
         fn release(&self, slot: usize) {

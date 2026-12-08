@@ -4,13 +4,68 @@
 //! 编码：在设备上分配可导出为 DMA-BUF 的缓冲，合成器把 NV12 写进去，编码器（VA-API）直接读取。
 //!
 //! 只处理两个平面在同一个 fd 里的情况；格式修饰符由调用方给出（解码端只协商线性 NV12）。
-//! 尚未在实机验证：外部内存的队列族所有权转移与隐式同步依赖驱动行为（Mesa 下通常不需要）。
+//!
+//! 同步：Vulkan 不会自动等 DMA-BUF 上的隐式栅栏，也不会给它挂栅栏，所以两端都显式等待：
+//! 采样解码器的缓冲之前等它的写栅栏（[`wait_fences`]，解码器写完）；编码端在合成器写完（`finish` 等 GPU）
+//! 之后才交出缓冲，复用一块缓冲之前等全部读写栅栏（编码器读完）。两端只用线性排列的缓冲与图像，
+//! 外部队列族的所有权转移对它们没有实际作用，没有做。尚未在实机验证。
 use crate::{context::Context, DmaBufNv12, GpuError};
 use ash::vk;
 use std::{
     ffi::CStr,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    time::{Duration, Instant},
 };
+
+/// 一块 DMA-BUF 的标识：内核里的 dma-buf 对象（设备号、inode）加上平面排列。同一块缓冲的不同 fd 标识相同；
+/// 只要还有引用（例如合成器缓存的导入），inode 就不会分给别的缓冲。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BufferKey {
+    device: u64,
+    inode: u64,
+    modifier: u64,
+    planes: [(u64, u64); 2],
+}
+
+impl BufferKey {
+    pub(crate) fn of(fd: BorrowedFd<'_>, buffer: &DmaBufNv12) -> Result<Self, GpuError> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fd 有效，stat 由内核写满后才读取。
+        if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(GpuError(format!("无法识别 DMA-BUF：{}", std::io::Error::last_os_error())));
+        }
+        let stat = unsafe { stat.assume_init() };
+        // 设备号与 inode 的类型随架构不同。
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Self { device: stat.st_dev as u64, inode: stat.st_ino as u64, modifier: buffer.modifier, planes: buffer.planes })
+    }
+}
+
+/// 等 DMA-BUF 上的隐式栅栏：`write` 为 false 时只等写入者（读之前），为 true 时等全部读写者（写之前）。
+/// 内核的 dma-buf fd 支持 poll：可读表示没有未完成的写，可写表示没有未完成的读写。超时返回错误。
+pub fn wait_fences(fd: BorrowedFd<'_>, write: bool, timeout: Duration) -> Result<(), GpuError> {
+    let events = if write { libc::POLLOUT } else { libc::POLLIN };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: 只读一个有效 fd 的就绪状态。
+        let ready = unsafe { libc::poll(&mut poll, 1, left) };
+        if ready > 0 {
+            if poll.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err("DMA-BUF 的 fd 无效。".into());
+            }
+            return Ok(());
+        }
+        if ready == 0 {
+            return Err("等待 DMA-BUF 栅栏超时。".into());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(GpuError(format!("无法等待 DMA-BUF 栅栏：{error}")));
+        }
+    }
+}
 use wgpu::hal::api::Vulkan;
 
 /// 导入 DMA-BUF 必需的设备扩展。
@@ -238,4 +293,45 @@ pub(crate) fn export_buffer(ctx: &Context, len: u64) -> Result<(wgpu::Buffer, Ow
         ctx.device.create_buffer_from_hal::<Vulkan>(hal, &descriptor)
     };
     Ok((wrapped, fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    fn nv12(fd: i32) -> DmaBufNv12 {
+        DmaBufNv12 { fd, modifier: 0, planes: [(0, 64), (64 * 32, 64)] }
+    }
+
+    /// 同一个对象的不同 fd 标识相同，不同对象或不同排列标识不同（用普通文件代替 dma-buf，fstat 规则相同）。
+    #[test]
+    fn buffer_key_follows_the_object_not_the_fd() {
+        let path = std::env::temp_dir().join(format!("snap-gpu-key-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let other_path = path.with_extension("other");
+        let other = std::fs::File::create(&other_path).unwrap();
+        let dup = file.try_clone().unwrap();
+        let key = |f: &std::fs::File, buffer: &DmaBufNv12| BufferKey::of(f.as_fd(), buffer).unwrap();
+        let buffer = nv12(file.as_raw_fd());
+        assert_eq!(key(&file, &buffer), key(&dup, &nv12(dup.as_raw_fd())));
+        assert_ne!(key(&file, &buffer), key(&other, &nv12(other.as_raw_fd())));
+        let moved = DmaBufNv12 { planes: [(0, 128), (128 * 32, 128)], ..buffer };
+        assert_ne!(key(&file, &buffer), key(&file, &moved));
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(other_path);
+    }
+
+    /// 没有挂栅栏的 fd 立即就绪；管道的读端没有数据时等到超时。
+    #[test]
+    fn wait_fences_returns_when_ready_and_times_out_otherwise() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        wait_fences(file.as_fd(), false, Duration::from_millis(100)).unwrap();
+        wait_fences(file.as_fd(), true, Duration::from_millis(100)).unwrap();
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        assert!(wait_fences(read.as_fd(), false, Duration::from_millis(20)).is_err());
+        drop(write);
+    }
 }

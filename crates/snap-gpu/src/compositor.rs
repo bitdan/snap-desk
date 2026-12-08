@@ -18,6 +18,10 @@ use std::{
 pub const FRAMES_IN_FLIGHT: usize = 3;
 /// 单帧等待 GPU 的上限；超过视为设备卡死，调用方回退到 CPU。
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
+/// 缓存的导入画面（Linux DMA-BUF、macOS IOSurface）上限。解码器与编码器的缓冲池通常只有十几块，
+/// 超过说明缓冲池换了一批，清空重来。
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const MAX_IMPORTS: usize = 32;
 
 /// 一段输出的固定几何：画布、录制画面尺寸、底图与画面内框。
 pub struct Scene<'a> {
@@ -194,6 +198,15 @@ pub struct Compositor {
     /// 导出给编码器的 DMA-BUF 缓冲（Linux 零拷贝编码）。
     #[cfg(target_os = "linux")]
     exports: Vec<wgpu::Buffer>,
+    /// 已导入的解码器 DMA-BUF（按 [`crate::dmabuf::BufferKey`]）：解码器的缓冲池反复使用同一批缓冲，
+    /// 导入一次后复用纹理与绑定组，不再逐帧新建 Vulkan 图像。缓存持有导入的内存，缓冲因此不会被释放、
+    /// 标识也不会被别的缓冲重用。
+    #[cfg(target_os = "linux")]
+    imports: HashMap<crate::dmabuf::BufferKey, (wgpu::Texture, wgpu::BindGroup)>,
+    /// 已包装的 IOSurface（按地址与用途）：解码器与编码器的像素缓冲池反复使用同一批 IOSurface。
+    /// Metal 纹理保留 IOSurface，缓存期间地址不会被别的 IOSurface 重用。
+    #[cfg(target_os = "macos")]
+    wrapped: HashMap<(usize, u32), wgpu::Texture>,
     _base_texture: wgpu::Texture,
     target: wgpu::Texture,
     compose_pipeline: wgpu::RenderPipeline,
@@ -619,6 +632,10 @@ impl Compositor {
             surfaces: None,
             #[cfg(target_os = "linux")]
             exports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            imports: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            wrapped: HashMap::new(),
             _base_texture: base_texture,
             target,
             compose_pipeline,
@@ -877,13 +894,13 @@ impl Compositor {
             let texture = self.wrap_iosurface(surface, self.source, wgpu::TextureUsages::COPY_SRC)?;
             encoder.copy_texture_to_texture(texture.as_image_copy(), self.source_texture.as_image_copy(), extent(self.source));
         }
-        // DMA-BUF：每帧导入一张 NV12 纹理并按平面建绑定组；wgpu 持有它们直到这次提交执行完。
+        // DMA-BUF：第一次见到的缓冲导入成 NV12 纹理并按平面建绑定组，之后复用。
         let imported = match frame.source {
             Source::DmaBuf(buffer) => Some(self.import_dmabuf(buffer)?),
             _ => None,
         };
         let yuv_bind = match frame.source {
-            Source::DmaBuf(_) => imported.as_ref().map(|(_, bind)| bind),
+            Source::DmaBuf(_) => imported.as_ref(),
             Source::Bgra(_) | Source::IoSurface { .. } => None,
             Source::Nv12 { .. } => Some(&self.yuv.bind),
             Source::Shared { slot, .. } => self.shared_bind(slot),
@@ -950,6 +967,10 @@ impl Compositor {
         if output == Output::Palette {
             dispatch_palette(&mut encoder, self.palette_stage()?);
         }
+        let output_surface = match output {
+            Output::IoSurface { surface } => Some(self.wrap_iosurface(surface, self.canvas, wgpu::TextureUsages::COPY_DST)?),
+            _ => None,
+        };
         let slot = self.next_slot;
         let staging = &self.staging[slot];
         let read_len = match (output, self.nv12.as_ref()) {
@@ -965,8 +986,8 @@ impl Compositor {
                 encoder.copy_buffer_to_buffer(&stage.buffer, 0, staging, 0, stage.padded_len);
                 stage.padded_len
             }
-            (Output::IoSurface { surface }, _) => {
-                let texture = self.wrap_iosurface(surface, self.canvas, wgpu::TextureUsages::COPY_DST)?;
+            (Output::IoSurface { .. }, _) => {
+                let texture = output_surface.as_ref().ok_or("IOSurface 没有包装。")?;
                 encoder.copy_texture_to_texture(self.target.as_image_copy(), texture.as_image_copy(), extent(self.canvas));
                 0
             }
@@ -1392,17 +1413,29 @@ impl Compositor {
         None
     }
 
-    /// 导入一帧 DMA-BUF NV12，返回纹理与 Y / UV 平面的绑定组。
+    /// 取一帧 DMA-BUF NV12 的 Y / UV 平面绑定组：先等解码器写完（缓冲上的隐式写栅栏），
+    /// 再按缓冲标识查缓存，没有时导入。
     #[cfg(target_os = "linux")]
-    fn import_dmabuf(&self, buffer: DmaBufNv12) -> Result<(wgpu::Texture, wgpu::BindGroup), GpuError> {
+    fn import_dmabuf(&mut self, buffer: DmaBufNv12) -> Result<wgpu::BindGroup, GpuError> {
+        // SAFETY: 调用方保证 fd 在 finish 取回这一帧之前有效（见 Source::DmaBuf）。
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(buffer.fd) };
+        crate::dmabuf::wait_fences(fd, false, WAIT_LIMIT)?;
+        let key = crate::dmabuf::BufferKey::of(fd, &buffer)?;
+        if let Some((_, bind)) = self.imports.get(&key) {
+            return Ok(bind.clone());
+        }
+        if self.imports.len() >= MAX_IMPORTS {
+            self.imports.clear();
+        }
         let size = (self.source.0.next_multiple_of(2), self.source.1.next_multiple_of(2));
         let texture = crate::dmabuf::import_nv12(&self.ctx, buffer, size)?;
         let bind = self.plane_bind(&texture);
-        Ok((texture, bind))
+        self.imports.insert(key, (texture, bind.clone()));
+        Ok(bind)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn import_dmabuf(&self, _: DmaBufNv12) -> Result<(wgpu::Texture, wgpu::BindGroup), GpuError> {
+    fn import_dmabuf(&mut self, _: DmaBufNv12) -> Result<wgpu::BindGroup, GpuError> {
         Err("当前平台不支持 DMA-BUF。".into())
     }
 
@@ -1438,8 +1471,9 @@ impl Compositor {
     }
 
     /// 把 BGRA IOSurface（`IOSurfaceRef` 的地址）包装成 `size` 的 wgpu 纹理，与 IOSurface 共用内存。
+    /// 同一个 IOSurface 以同一用途包装过时直接复用。
     #[cfg(target_os = "macos")]
-    fn wrap_iosurface(&self, surface: usize, size: (u32, u32), usage: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
+    fn wrap_iosurface(&mut self, surface: usize, size: (u32, u32), usage: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
         use objc2_io_surface::IOSurfaceRef;
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
         if surface == 0 {
@@ -1450,6 +1484,10 @@ impl Compositor {
         // 'BGRA'
         if iosurface.width() != size.0 as usize || iosurface.height() != size.1 as usize || iosurface.pixel_format() != 0x4247_5241 {
             return Err("IOSurface 的尺寸或像素格式与合成器不一致。".into());
+        }
+        let key = (surface, usage.bits());
+        if let Some(texture) = self.wrapped.get(&key) {
+            return Ok(texture.clone());
         }
         let raw = {
             // SAFETY: 只用原生设备新建一个引用 IOSurface 的纹理，不改变 wgpu 管理的对象。
@@ -1466,6 +1504,9 @@ impl Compositor {
             descriptor.setStorageMode(MTLStorageMode::Shared);
             device.raw_device().newTextureWithDescriptor_iosurface_plane(&descriptor, iosurface, 0).ok_or("无法把 IOSurface 包装成 Metal 纹理。")?
         };
+        if self.wrapped.len() >= MAX_IMPORTS {
+            self.wrapped.clear();
+        }
         let descriptor = wgpu::TextureDescriptor {
             label: Some("snap-gpu iosurface"),
             size: extent(size),
@@ -1489,11 +1530,12 @@ impl Compositor {
             );
             self.ctx.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &descriptor, wgpu::TextureUses::UNINITIALIZED)
         };
+        self.wrapped.insert(key, texture.clone());
         Ok(texture)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn wrap_iosurface(&self, _: usize, _: (u32, u32), _: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
+    fn wrap_iosurface(&mut self, _: usize, _: (u32, u32), _: wgpu::TextureUsages) -> Result<wgpu::Texture, GpuError> {
         Err("当前平台不支持 IOSurface。".into())
     }
 
