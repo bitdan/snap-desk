@@ -1070,10 +1070,10 @@ pub(crate) fn export_with(
         nv12: gpu_context.is_some(),
         // 零拷贝：在合成器的显卡上解码，画面留在显存里共享给 GPU 合成。
         gpu_adapter: gpu_context.as_ref().and_then(|context| gpu::adapter_luid(context)),
-        // macOS 零拷贝：画面放在 IOSurface 上直接交给 GPU 合成（尚未实机验证，需显式开启）。
-        iosurface: cfg!(target_os = "macos") && gpu_context.is_some() && gpu::zero_copy_allowed(),
-        // Linux 零拷贝：硬件解码器导出 DMA-BUF，GPU 合成直接导入（尚未实机验证，需显式开启）。
-        dmabuf: cfg!(target_os = "linux") && gpu_context.as_ref().is_some_and(|context| context.supports_dmabuf()) && gpu::zero_copy_allowed(),
+        // macOS 零拷贝：画面放在 IOSurface 上直接交给 GPU 合成。
+        iosurface: cfg!(target_os = "macos") && gpu_context.is_some(),
+        // Linux 零拷贝：硬件解码器导出 DMA-BUF，GPU 合成直接导入。
+        dmabuf: cfg!(target_os = "linux") && gpu_context.as_ref().is_some_and(|context| context.supports_dmabuf()),
     };
     let gpu_adapter = decode_options.gpu_adapter;
     // 解码线程把共享纹理池的句柄交给合成线程导入（没有时为 None）。
@@ -1234,17 +1234,17 @@ pub(crate) fn export_with(
                     }
                 }
             }
-            // macOS：编码器直接接收 IOSurface 上的像素缓冲，合成器把结果复制进去（尚未实机验证，需显式开启）。
+            // macOS：编码器直接接收 IOSurface 上的像素缓冲，合成器把结果复制进去。
             #[cfg(target_os = "macos")]
-            if !gif && gpu::zero_copy_allowed() && gpu_frames.as_ref().is_some_and(|f| f.supports_iosurface()) {
+            if !gif && gpu_frames.as_ref().is_some_and(|f| f.supports_iosurface()) {
                 match SurfacePool::new(canvas_size) {
                     Ok(pool) => surfaces = Some(pool),
                     Err(error) => log::info!("event=polish.gpu_surfaces_unavailable module=recording reason={error:?}"),
                 }
             }
-            // Linux：合成器把 NV12 写进导出的 DMA-BUF，VA-API 编码器直接读取（尚未实机验证，需显式开启）。
+            // Linux：合成器把 NV12 写进导出的 DMA-BUF，VA-API 编码器直接读取。
             #[cfg(target_os = "linux")]
-            if !gif && preference == EncodingPreference::Auto && gpu::zero_copy_allowed() && encoder::encodes_dmabuf() {
+            if !gif && preference == EncodingPreference::Auto && encoder::encodes_dmabuf() {
                 if let Some(gpu) = gpu_frames.as_mut() {
                     match gpu.export_dmabufs(canvas_size) {
                         Ok(pool) => surfaces = Some(pool),

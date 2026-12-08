@@ -6,10 +6,10 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { createReleaseNotes, notesFromTag } from './release-notes.mjs'
 
-test('标签变动位于资源说明之前，保留 Markdown 并去掉重复版本标题', () => {
+test('只含标签变动，不附资源说明，保留 Markdown 并去掉重复版本标题', () => {
   const notes = createReleaseNotes('v0.2.0-beta.4', 'Snap Desk v0.2.0-beta.4\r\n\r\n- 修复签名配置。\r\n- 保留独立 EXE。')
   assert.ok(notes.startsWith('## 更新内容\n\n- 修复签名配置。\n- 保留独立 EXE。'))
-  assert.ok(!notes.includes('翻译引擎'))
+  assert.ok(!notes.includes('下载与资源'))
   assert.ok(!notes.includes('Snap Desk v0.2.0-beta.4'))
 })
 
