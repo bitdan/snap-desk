@@ -43,7 +43,7 @@ use snap_core::{
 use std::{sync::Arc, time::Duration};
 
 /// 右键菜单尺寸（逻辑像素）；打开时窗口临时扩大以容纳菜单，关闭后恢复。
-const MENU_WIDTH: f32 = 224.0;
+const MENU_WIDTH: f32 = 272.0;
 const ITEM_HEIGHT: f32 = 28.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const OPACITIES: [f32; 4] = [1.0, 0.8, 0.6, 0.4];
@@ -939,12 +939,60 @@ enum Item {
     Mirror,
     Close,
     Separator,
+    /// 一行里的一组相似操作（分段按钮），见 [`Row`]。
+    Row(Row),
 }
 
-const MENU: [Item; 31] = [
-    Item::Recognize(crate::recognition::Mode::Ocr),
-    Item::Recognize(crate::recognition::Mode::Qr),
-    Item::Recognize(crate::recognition::Mode::Translate),
+/// 菜单里合并成一行的相似操作：左侧是组名，右侧每个操作一个分段按钮，菜单因此短得多。
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Recognize,
+    Pins,
+    Transform,
+    Adjust,
+    Opacity,
+}
+
+impl Row {
+    fn title(self) -> &'static str {
+        match self {
+            Row::Recognize => "识别",
+            Row::Pins => "贴图",
+            Row::Transform => "旋转/翻转",
+            Row::Adjust => "调整",
+            Row::Opacity => "不透明度",
+        }
+    }
+
+    fn items(self) -> &'static [Item] {
+        match self {
+            Row::Recognize => &[
+                Item::Recognize(crate::recognition::Mode::Ocr),
+                Item::Recognize(crate::recognition::Mode::Qr),
+                Item::Recognize(crate::recognition::Mode::Translate),
+            ],
+            Row::Pins => &[Item::Solo, Item::HideAll],
+            Row::Transform => &[
+                Item::Transform(Transform::RotateLeft),
+                Item::Transform(Transform::RotateRight),
+                Item::Transform(Transform::FlipHorizontal),
+                Item::Transform(Transform::FlipVertical),
+            ],
+            Row::Adjust => &[Item::Transform(Transform::Grayscale), Item::Transform(Transform::Invert), Item::Transform(Transform::Reset)],
+            Row::Opacity => &[Item::Opacity(0), Item::Opacity(1), Item::Opacity(2), Item::Opacity(3)],
+        }
+    }
+}
+
+/// 一行分段按钮里的一个按钮。
+struct Segment {
+    item: Item,
+    label: String,
+    checked: bool,
+}
+
+const MENU: [Item; 18] = [
+    Item::Row(Row::Recognize),
     Item::SelectText,
     Item::Separator,
     Item::Copy,
@@ -954,22 +1002,11 @@ const MENU: [Item; 31] = [
     Item::Lock,
     Item::Toolbar,
     Item::ClickThrough,
+    Item::Row(Row::Pins),
     Item::Separator,
-    Item::Solo,
-    Item::HideAll,
-    Item::Separator,
-    Item::Transform(Transform::RotateLeft),
-    Item::Transform(Transform::RotateRight),
-    Item::Transform(Transform::FlipHorizontal),
-    Item::Transform(Transform::FlipVertical),
-    Item::Transform(Transform::Grayscale),
-    Item::Transform(Transform::Invert),
-    Item::Transform(Transform::Reset),
-    Item::Separator,
-    Item::Opacity(0),
-    Item::Opacity(1),
-    Item::Opacity(2),
-    Item::Opacity(3),
+    Item::Row(Row::Transform),
+    Item::Row(Row::Adjust),
+    Item::Row(Row::Opacity),
     Item::Separator,
     Item::ClearAnnotations,
     Item::Close,
@@ -1005,6 +1042,8 @@ struct Entry {
     label: String,
     checked: bool,
     shortcut: &'static str,
+    /// 合并行的分段按钮；普通菜单项为空。
+    segments: Vec<Segment>,
 }
 
 /// 贴图右键菜单窗口：失去焦点、Esc 或选中一项后关闭，选中项交回所属贴图执行。
@@ -1057,6 +1096,53 @@ impl Render for PinMenu {
             }
             let (hover_bg, hover_text) = (menu.hover_bg, menu.hover_text);
             let (item, pin) = (entry.item, self.pin);
+            if !entry.segments.is_empty() {
+                let mut segments = div().flex_1().flex().gap(px(2.0)).h(px(ITEM_HEIGHT - 6.0));
+                for (position, segment) in entry.segments.iter().enumerate() {
+                    let item = segment.item;
+                    let mut button = div()
+                        .id(("pin-menu-segment", index * 8 + position))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(menu.separator))
+                        .text_size(px(11.0))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(hover_bg)).text_color(rgb(hover_text)))
+                        .child(segment.label.clone())
+                        .on_click(move |_, window, cx| {
+                            window.remove_window();
+                            let _ = pin.update(cx, |pin, window, cx| {
+                                pin.menu = None;
+                                pin.select(item, window, cx);
+                            });
+                        });
+                    if segment.checked {
+                        button = button.border_color(rgb(0x2563eb)).text_color(rgb(0x2563eb));
+                    }
+                    segments = segments.child(button);
+                }
+                list = list.child(
+                    div()
+                        .h(px(ITEM_HEIGHT))
+                        .flex_none()
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(12.0)))
+                        .child(div().w(px(64.0)).flex_none().whitespace_nowrap().child(entry.label.clone()))
+                        .child(segments),
+                );
+                continue;
+            }
             list = list.child(
                 div()
                     .id(("pin-menu-item", index))
@@ -1628,7 +1714,18 @@ impl Pin {
                     Item::Solo if others_hidden => (self.text("显示所有贴图"), false),
                     _ => self.label(item),
                 };
-                Entry { item, label, checked, shortcut: Self::shortcut(item) }
+                let segments = match item {
+                    Item::Row(row) => row
+                        .items()
+                        .iter()
+                        .map(|&item| {
+                            let (label, checked) = self.segment_label(item, others_hidden);
+                            Segment { item, label, checked }
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Entry { item, label, checked, shortcut: Self::shortcut(item), segments }
             })
             .collect();
         let size = size(px(MENU_WIDTH + 2.0), px(height + 2.0));
@@ -1717,7 +1814,7 @@ impl Pin {
             Item::Animation => self.toggle_animation(cx),
             Item::Mirror => self.toggle_mirror(cx),
             Item::Close => window.remove_window(),
-            Item::Separator => {}
+            Item::Separator | Item::Row(_) => {}
         }
         cx.notify();
     }
@@ -2522,7 +2619,30 @@ impl Pin {
             Item::Mirror => (self.text("实时更新"), self.mirror.as_ref().is_some_and(|m| m.running)),
             Item::Close => (self.text("关闭贴图"), false),
             Item::Separator => (String::new(), false),
+            Item::Row(row) => (self.text(row.title()), false),
         }
+    }
+
+    /// 合并行里分段按钮的短文案与选中状态。
+    fn segment_label(&self, item: Item, others_hidden: bool) -> (String, bool) {
+        let key = match item {
+            Item::Recognize(crate::recognition::Mode::Ocr) => "文字",
+            Item::Recognize(crate::recognition::Mode::Qr) => "扫码",
+            Item::Recognize(crate::recognition::Mode::Translate) => "翻译",
+            Item::Solo if others_hidden => "显示全部",
+            Item::Solo => "仅显示此张",
+            Item::HideAll => "全部隐藏",
+            Item::Transform(Transform::RotateLeft) => "向左",
+            Item::Transform(Transform::RotateRight) => "向右",
+            Item::Transform(Transform::FlipHorizontal) => "水平",
+            Item::Transform(Transform::FlipVertical) => "垂直",
+            Item::Transform(Transform::Grayscale) => "灰度",
+            Item::Transform(Transform::Invert) => "反相",
+            Item::Transform(Transform::Reset) => "还原",
+            Item::Opacity(index) => return (format!("{}%", (OPACITIES[index] * 100.0) as u32), self.label(item).1),
+            _ => return self.label(item),
+        };
+        (self.text(key), false)
     }
 
     /// 进入或退出选择文字模式。进入时退出标注工具；同一张图已识别过就直接用缓存，
