@@ -523,6 +523,8 @@ pub struct Settings {
     pub receive_prerelease_updates: bool,
     /// 后台复查新版本的间隔（分钟），只允许 UPDATE_CHECK_MINUTES 中的档位；手动检查不受影响。
     pub update_check_minutes: u32,
+    /// 发现新版本后在后台下载并校验，完成后只需一键重启安装；关闭时由用户手动下载。
+    pub auto_download_updates: bool,
     pub update_network: UpdateNetwork,
     pub appearance: Appearance,
     pub recognition_services: Vec<crate::recognition::services::RecognitionService>,
@@ -560,6 +562,8 @@ struct SettingsWire {
     receive_prerelease_updates: bool,
     #[serde(default = "hourly_update_check")]
     update_check_minutes: u32,
+    #[serde(default = "enabled_by_default")]
+    auto_download_updates: bool,
     #[serde(default)]
     update_network: UpdateNetwork,
     #[serde(default)]
@@ -618,6 +622,7 @@ impl TryFrom<SettingsWire> for Settings {
         Ok(Self {
             receive_prerelease_updates: wire.receive_prerelease_updates,
             update_check_minutes: wire.update_check_minutes,
+            auto_download_updates: wire.auto_download_updates,
             update_network: wire.update_network,
             shortcuts,
             shortcuts_enabled: wire.shortcuts_enabled,
@@ -662,6 +667,7 @@ impl Default for Settings {
         Self {
             receive_prerelease_updates: false,
             update_check_minutes: hourly_update_check(),
+            auto_download_updates: true,
             update_network: UpdateNetwork::default(),
             shortcuts: Shortcuts::default(),
             shortcuts_enabled: true,

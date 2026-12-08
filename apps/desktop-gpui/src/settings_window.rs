@@ -1893,7 +1893,8 @@ impl Render for SettingsView {
         }
         let language = Self::language(cx);
         let words = language.clone();
-        let has_update = crate::updater::view(cx).has_update();
+        let update = crate::updater::view(cx);
+        let has_update = update.has_update();
         if self.page == Page::Recording && !self.recording_poll && crate::recording::phase(cx).is_some() {
             self.recording_poll = true;
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -2152,8 +2153,23 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    // 有新版本：顶部“有更新”，打开“关于与帮助”的更新面板。
-                    .children((has_update && self.page != Page::About).then(|| {
+                    // 更新包已就绪：顶部“重启并更新”一键安装（被截图、录屏等拦下时转到“关于与帮助”显示原因）。
+                    // 只发现新版本（未开启自动下载或后台下载失败）：“有更新”打开更新面板；后台下载中不打扰。
+                    .children((update.ready_to_install() && self.page != Page::About).then(|| {
+                        about_page::dot_button("update-notice", format!("{} · v{}", t("重启并更新"), update.version.clone().unwrap_or_default()), true)
+                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                crate::updater::install(cx);
+                                if crate::updater::view(cx).phase != crate::updater::Phase::Installing {
+                                    view.page = Page::About;
+                                    view.open_select = None;
+                                    cx.notify();
+                                }
+                            }))
+                    }))
+                    .children((has_update
+                        && self.page != Page::About
+                        && matches!(update.phase, crate::updater::Phase::Available | crate::updater::Phase::Error))
+                    .then(|| {
                         about_page::dot_button("update-notice", t("有更新"), true)
                             .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                                 view.page = Page::About;
