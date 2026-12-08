@@ -3051,7 +3051,7 @@ impl Pin {
             );
         }
         trailing.extend([
-            annotate::icon_button("pin-recognize", annotate::icons::SCAN_TEXT, self.text("识别"), false, self.busy)
+            annotate::icon_button("pin-recognize", annotate::icons::SCAN_CHINESE, self.text("识别"), false, self.busy)
                 .on_click(cx.listener(|pin, event: &ClickEvent, window, cx| {
                     // 识别菜单与右键菜单共用（识别项在最上方）；按屏幕位置换算回贴图窗口坐标。
                     let global = window.bounds().origin + event.position();
