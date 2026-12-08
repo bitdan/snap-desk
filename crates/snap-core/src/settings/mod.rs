@@ -523,8 +523,6 @@ pub struct Settings {
     pub receive_prerelease_updates: bool,
     /// 后台复查新版本的间隔（分钟），只允许 UPDATE_CHECK_MINUTES 中的档位；手动检查不受影响。
     pub update_check_minutes: u32,
-    /// 发现新版本后在后台下载并校验，完成后只需一键重启安装；关闭时由用户手动下载。
-    pub auto_download_updates: bool,
     pub update_network: UpdateNetwork,
     pub appearance: Appearance,
     pub recognition_services: Vec<crate::recognition::services::RecognitionService>,
@@ -562,8 +560,9 @@ struct SettingsWire {
     receive_prerelease_updates: bool,
     #[serde(default = "hourly_update_check")]
     update_check_minutes: u32,
-    #[serde(default = "enabled_by_default")]
-    auto_download_updates: bool,
+    /// 旧版（0.3.6-beta.2）的“自动下载更新”开关：现在总是后台下载，只接收、不再使用。
+    #[serde(default, rename = "autoDownloadUpdates")]
+    _auto_download_updates: Option<bool>,
     #[serde(default)]
     update_network: UpdateNetwork,
     #[serde(default)]
@@ -622,7 +621,6 @@ impl TryFrom<SettingsWire> for Settings {
         Ok(Self {
             receive_prerelease_updates: wire.receive_prerelease_updates,
             update_check_minutes: wire.update_check_minutes,
-            auto_download_updates: wire.auto_download_updates,
             update_network: wire.update_network,
             shortcuts,
             shortcuts_enabled: wire.shortcuts_enabled,
@@ -667,7 +665,6 @@ impl Default for Settings {
         Self {
             receive_prerelease_updates: false,
             update_check_minutes: hourly_update_check(),
-            auto_download_updates: true,
             update_network: UpdateNetwork::default(),
             shortcuts: Shortcuts::default(),
             shortcuts_enabled: true,
@@ -1240,6 +1237,14 @@ mod tests {
             crate::recognition::translation::AiSettings::default()
         );
         assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn removed_auto_download_switch_is_accepted_and_dropped() {
+        // 0.3.6-beta.2 写入的配置带这个开关；读取不报错，保存后不再出现。
+        let value: Settings = serde_json::from_str(r#"{"autoDownloadUpdates":false}"#).unwrap();
+        let saved = serde_json::to_string(&value).unwrap();
+        assert!(!saved.contains("autoDownloadUpdates"));
     }
 
     #[test]

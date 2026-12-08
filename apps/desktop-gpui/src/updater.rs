@@ -1,6 +1,6 @@
 //! 应用内更新：启动 10 秒后检查一次，之后按设置的间隔复查（每分钟重读间隔，
 //! 失败 10 分钟后重试）。发现新版本后读取发布自带的固定清单，下载（镜像优先、断点续传）
-//! 并用编译时注入的公钥校验 minisign 签名，通过后才允许安装。开启“自动下载更新”（默认）时，发现新版本即在
+//! 并用编译时注入的公钥校验 minisign 签名，通过后才允许安装。发现新版本后总是在
 //! 后台静默下载并校验，完成后设置窗口显示“重启并更新”，一键安装；后台下载失败不打扰，回到“发现新版本”
 //! 等下次复查重试。校验通过的包缓存在临时目录，重启应用后再次发现同一版本时直接复用（仍重新校验签名）。
 //!
@@ -319,7 +319,7 @@ pub fn check(cx: &mut App, background: bool, done: impl FnOnce(bool) + 'static) 
                             ..Default::default()
                         }
                     });
-                    if found && crate::shell::settings(cx).auto_download_updates {
+                    if found {
                         download(cx, true);
                     }
                 }

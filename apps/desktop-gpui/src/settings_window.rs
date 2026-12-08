@@ -2154,7 +2154,7 @@ impl Render for SettingsView {
                     .items_center()
                     .gap(px(8.0))
                     // 更新包已就绪：顶部“重启并更新”一键安装（被截图、录屏等拦下时转到“关于与帮助”显示原因）。
-                    // 只发现新版本（未开启自动下载或后台下载失败）：“有更新”打开更新面板；后台下载中不打扰。
+                    // 只发现新版本（后台下载失败）：“有更新”打开更新面板；后台下载中不打扰。
                     .children((update.ready_to_install() && self.page != Page::About).then(|| {
                         about_page::dot_button("update-notice", format!("{} · v{}", t("重启并更新"), update.version.clone().unwrap_or_default()), true)
                             .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
