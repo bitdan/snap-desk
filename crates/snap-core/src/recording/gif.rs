@@ -9,6 +9,9 @@ use std::{
     path::Path,
 };
 
+/// [`Encoder::push_palette`] 画面开头的调色板字节数（256 个 RGB）。
+const PALETTE_LEN: usize = 256 * 3;
+
 /// 编码线程独占文件和待写帧；finish 成功后交给管理器同步并发布文件。
 pub struct GifEncoder {
     writer: Option<gif::Encoder<BufWriter<File>>>,
@@ -92,6 +95,15 @@ impl GifEncoder {
         })
     }
 
+    /// 写出上一帧，把这一帧留到下一帧（或结束）到来时再写。
+    fn queue(&mut self, mut frame: gif::Frame<'static>, pts: i64) -> Result<(), String> {
+        self.flush_until(pts)?;
+        frame.dispose = gif::DisposalMethod::Keep;
+        self.pending = Some(frame);
+        self.last_pts = Some(pts);
+        Ok(())
+    }
+
     /// 下一帧到来才知道上一帧展示多久；长时间静止拆为多帧，避免 u16 延迟溢出。
     fn flush_until(&mut self, end: i64) -> Result<(), String> {
         let Some(frame) = self.pending.as_mut() else {
@@ -129,12 +141,23 @@ impl Encoder for GifEncoder {
             return Ok(false);
         }
         let mut rgba = image.opaque_rgba()?;
-        self.flush_until(pts)?;
-        let mut frame =
+        let frame =
             gif::Frame::from_rgba_speed(self.width as u16, self.height as u16, &mut rgba, 10);
-        frame.dispose = gif::DisposalMethod::Keep;
-        self.pending = Some(frame);
-        self.last_pts = Some(pts);
+        self.queue(frame, pts)?;
+        Ok(true)
+    }
+    /// GPU 已量化好调色板和序号，省去 CPU 上最耗时的 NeuQuant 量化与逐像素查色。
+    fn push_palette(&mut self, indexed: &[u8], pts: i64) -> Result<bool, String> {
+        let pixels = self.width as usize * self.height as usize;
+        if self.writer.is_none() || indexed.len() != PALETTE_LEN + pixels || pts < 0 {
+            return Err("GIF 调色板画面尺寸或编码状态无效。".into());
+        }
+        if self.last_pts.is_some_and(|last| pts <= last) {
+            return Ok(false);
+        }
+        let (palette, indices) = indexed.split_at(PALETTE_LEN);
+        let frame = gif::Frame::from_palette_pixels(self.width as u16, self.height as u16, indices, palette, None);
+        self.queue(frame, pts)?;
         Ok(true)
     }
     fn finish(&mut self, end: i64) -> Result<(), String> {
