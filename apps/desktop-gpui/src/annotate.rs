@@ -15,7 +15,7 @@ use snap_core::annotations::{
     prefs::{self, Prefs},
     raster,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[path = "annotate_toolbar.rs"]
 mod toolbar;
@@ -28,12 +28,28 @@ mod layers;
 pub use layers::*;
 
 /// 标注偏好（色板、笔尖、按类型记忆的颜色）：进程内共享一份，首次用到时读取，修改后立即写回。
-/// 测试不读写数据目录，只用内存中的默认值。
-static PREFS: Mutex<Option<Prefs>> = Mutex::new(None);
+#[cfg(not(test))]
+static PREFS: std::sync::Mutex<Option<Prefs>> = std::sync::Mutex::new(None);
+
+// 测试不读写数据目录，只用内存中的默认值；每个测试线程各一份，并行的测试互不影响。
+#[cfg(test)]
+thread_local! {
+    static PREFS: std::cell::RefCell<Option<Prefs>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_prefs<R>(f: impl FnOnce(&mut Option<Prefs>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&mut PREFS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    #[cfg(test)]
+    {
+        PREFS.with(|prefs| f(&mut prefs.borrow_mut()))
+    }
+}
 
 pub fn prefs() -> Prefs {
-    let mut guard = PREFS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert_with(load_prefs).clone()
+    with_prefs(|prefs| prefs.get_or_insert_with(load_prefs).clone())
 }
 
 fn load_prefs() -> Prefs {
@@ -45,19 +61,20 @@ fn load_prefs() -> Prefs {
 
 /// 修改偏好；`change` 返回 false 表示没有变化，不写文件。返回是否改动。
 pub fn update_prefs(change: impl FnOnce(&mut Prefs) -> bool) -> bool {
-    let mut guard = PREFS.lock().unwrap_or_else(|e| e.into_inner());
-    let prefs = guard.get_or_insert_with(load_prefs);
-    if !change(prefs) {
-        return false;
-    }
-    if !cfg!(test) {
-        if let Some(path) = prefs::default_path() {
-            if let Err(error) = prefs::save(&path, prefs) {
-                crate::logging::event("gpui.annotation_prefs_save_failed").message(&error).warn();
+    with_prefs(|guard| {
+        let prefs = guard.get_or_insert_with(load_prefs);
+        if !change(prefs) {
+            return false;
+        }
+        if !cfg!(test) {
+            if let Some(path) = prefs::default_path() {
+                if let Err(error) = prefs::save(&path, prefs) {
+                    crate::logging::event("gpui.annotation_prefs_save_failed").message(&error).warn();
+                }
             }
         }
-    }
-    true
+        true
+    })
 }
 
 /// 标注数量上限，与 `annotations::validate` 一致。
