@@ -33,12 +33,15 @@ struct AudioBuffer {
     size: u32,
     data: *mut c_void,
 }
-/// AudioBufferList 为变长结构；预留 8 个缓冲足以容纳所请求的双声道（非交错时每声道一个）。
+/// AudioBufferList 为变长结构：`first` 之后还有 `count - 1` 个 AudioBuffer，按系统报告的大小分配。
 #[repr(C)]
-struct AudioBufferList {
+struct AudioBufferListHeader {
     count: u32,
-    buffers: [AudioBuffer; 8],
+    first: AudioBuffer,
 }
+
+/// kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment。
+const AUDIO_BUFFER_LIST_FLAGS: u32 = 1;
 
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
@@ -51,7 +54,7 @@ extern "C" {
     fn CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
         buffer: *mut c_void,
         size_needed: *mut usize,
-        list: *mut AudioBufferList,
+        list: *mut AudioBufferListHeader,
         list_size: usize,
         structure_allocator: *const c_void,
         block_allocator: *const c_void,
@@ -174,30 +177,44 @@ unsafe fn audio_frame(source: Source, buffer: *mut c_void) -> Result<Option<Audi
     let description =
         CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(buffer));
     let format = format(description.as_ref().ok_or("音频格式不可用。")?)?;
-    let mut list = AudioBufferList {
-        count: 0,
-        buffers: [AudioBuffer {
-            channels: 0,
-            size: 0,
-            data: std::ptr::null_mut(),
-        }; 8],
-    };
+    // 先问所需的 AudioBufferList 大小再分配：ScreenCaptureKit 的系统声音包按固定大小取会返回
+    // kCMSampleBufferError_ArrayTooSmall（-12737）。以 u64 为单位分配，保证 AudioBuffer 的指针对齐。
+    let mut needed = 0usize;
+    let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        buffer,
+        &mut needed,
+        std::ptr::null_mut(),
+        0,
+        std::ptr::null(),
+        std::ptr::null(),
+        AUDIO_BUFFER_LIST_FLAGS,
+        std::ptr::null_mut(),
+    );
+    if status != 0 || needed < std::mem::size_of::<AudioBufferListHeader>() {
+        return Err(format!("无法读取音频数据（{status}，所需 {needed} 字节，{format:?}）。"));
+    }
+    let mut storage = vec![0u64; needed.div_ceil(8)];
+    let list = storage.as_mut_ptr().cast::<AudioBufferListHeader>();
     let mut block: *mut c_void = std::ptr::null_mut();
-    // kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment。
     let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
         buffer,
         std::ptr::null_mut(),
-        &mut list,
-        std::mem::size_of::<AudioBufferList>(),
+        list,
+        storage.len() * 8,
         std::ptr::null(),
         std::ptr::null(),
-        1,
+        AUDIO_BUFFER_LIST_FLAGS,
         &mut block,
     );
     if status != 0 {
-        return Err(format!("无法读取音频数据（{status}）。"));
+        return Err(format!("无法读取音频数据（{status}，所需 {needed} 字节，{format:?}）。"));
     }
-    let buffers: Vec<&[u8]> = list.buffers[..(list.count as usize).min(8)]
+    // 头部之后紧跟 count 个 AudioBuffer；只读分配范围内的部分。
+    let capacity = (storage.len() * 8 - std::mem::offset_of!(AudioBufferListHeader, first))
+        / std::mem::size_of::<AudioBuffer>();
+    let count = ((*list).count as usize).min(capacity);
+    let first = std::ptr::addr_of!((*list).first);
+    let buffers: Vec<&[u8]> = std::slice::from_raw_parts(first, count)
         .iter()
         .filter(|b| !b.data.is_null())
         .map(|b| std::slice::from_raw_parts(b.data as *const u8, b.size as usize))

@@ -41,8 +41,14 @@ fn countdown_starts_only_at_deadline_and_does_not_add_video_time() {
     assert_eq!(s.timeline.project(101), None);
     s.advance_countdown(10_000_100);
     assert_eq!(s.view.countdown_remaining, 2);
-    s.advance_countdown(30_000_099);
+    s.advance_countdown(25_000_099);
     assert_eq!(s.view.countdown_remaining, 1);
+    // 最后半秒提示先关闭，开始录制时数字已不在屏幕上。
+    s.advance_countdown(25_000_100);
+    assert_eq!(s.view.countdown_remaining, 0);
+    assert_eq!(s.view.phase, Phase::Countdown);
+    s.advance_countdown(30_000_099);
+    assert_eq!(s.view.phase, Phase::Countdown);
     assert_eq!(s.view.seconds, 0.0);
     s.advance_countdown(30_000_100);
     assert_eq!(s.view.phase, Phase::Recording);

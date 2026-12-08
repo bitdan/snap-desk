@@ -21,6 +21,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# 截屏与录屏逐帧做整屏像素转换；未优化时调试版录屏帧率远低于发布版，无法据此判断性能。
+[profile.dev.package.xcap]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

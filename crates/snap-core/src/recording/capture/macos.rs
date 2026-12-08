@@ -145,21 +145,27 @@ impl Capture {
         let sy = fh as f64 / f64::from(self.source_size.1.max(1));
         let mut image = self.pool.acquire(r.width, r.height);
         let exact = (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6;
-        for row in 0..r.height as usize {
-            let source_row = if exact {
-                r.y as usize + row
-            } else {
-                ((f64::from(r.y) + row as f64 + 0.5) * sy) as usize
+        if exact {
+            // 常见情形（像素分辨率输出）按行切片交换 R/B，免去逐像素取下标与边界检查。
+            let row_bytes = r.width as usize * 4;
+            let (x, y) = (r.x as usize, r.y as usize);
+            if x + r.width as usize > fw || y + r.height as usize > fh {
+                return Err("录屏选区超出画面。".into());
             }
-            .min(fh - 1);
+            for (row, target) in image.data.chunks_exact_mut(row_bytes).take(r.height as usize).enumerate() {
+                let start = ((y + row) * fw + x) * 4;
+                let source = &frame.raw[start..start + row_bytes];
+                for (t, s) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                    t.copy_from_slice(&[s[2], s[1], s[0], 255]);
+                }
+            }
+            return Ok(image);
+        }
+        for row in 0..r.height as usize {
+            let source_row = (((f64::from(r.y) + row as f64 + 0.5) * sy) as usize).min(fh - 1);
             let target = &mut image.data[row * r.width as usize * 4..(row + 1) * r.width as usize * 4];
             for column in 0..r.width as usize {
-                let source_column = if exact {
-                    r.x as usize + column
-                } else {
-                    ((f64::from(r.x) + column as f64 + 0.5) * sx) as usize
-                }
-                .min(fw - 1);
+                let source_column = (((f64::from(r.x) + column as f64 + 0.5) * sx) as usize).min(fw - 1);
                 let s = (source_row * fw + source_column) * 4;
                 let t = column * 4;
                 target[t] = frame.raw[s + 2];
