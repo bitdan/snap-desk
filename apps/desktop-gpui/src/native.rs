@@ -416,7 +416,17 @@ pub fn set_visible_async(window: &Window, visible: bool) -> Result<(), String> {
         unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let ns_window = ns_window(window);
+        if ns_window.is_null() {
+            return Err("窗口原生句柄不可用。".into());
+        }
+        // SAFETY: 指针来自存活窗口；投递到主队列，执行前窗口关闭也由其中持有的引用兜住。
+        unsafe { snap_core::macos::set_ns_window_visible_later(ns_window, visible) };
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         set_visible(window, visible)
     }

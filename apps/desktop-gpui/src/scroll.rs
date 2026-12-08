@@ -10,7 +10,8 @@
 //!    可裁掉两端、贴图、识别文字或另存。
 //!
 //! 结果 PNG 存在数据目录 `scroll-results`（不经导出暂存记录）；预览/控制条遮挡选区时
-//! 只在 Windows 上由捕获排除保证不进入画面（macOS/Linux 未实现采样时临时隐藏）；结果不进主界面。
+//! 只在 Windows 上由捕获排除保证不进入画面；macOS/Linux 的截屏会带上这些窗口，因此摆放时
+//! 不让它们盖住选区（放不下预览就不显示）；结果不进主界面。
 use gpui_kit::*;
 use image::RgbaImage;
 use snap_core::{
@@ -43,6 +44,9 @@ const PREVIEW_MAX_WIDTH: f32 = 360.0;
 const PREVIEW_MIN: f32 = 72.0;
 const PREVIEW_PAD: f32 = 6.0;
 const GAP: f32 = 8.0;
+/// 只有 Windows 能把辅助窗口排除在采集之外；macOS 的整屏截图（CGWindowListCreateImage）
+/// 会带上所有窗口，预览窗盖住选区时，后续帧与冻结的首帧对不上，拼接在第二帧就失败。
+const HELPERS_CAPTURED: bool = !cfg!(windows);
 
 /// 采集线程写入、界面轮询读取的共享状态。
 #[derive(Default)]
@@ -172,15 +176,25 @@ pub fn start(cx: &mut App, request: Request) -> Result<(), String> {
     Ok(())
 }
 
-/// 控制条放在选区下方；放不下时放在上方，再不行放在选区内底部。
 fn bar_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>) -> Bounds<Pixels> {
+    place_bar(screen, region, HELPERS_CAPTURED)
+}
+
+/// 控制条放在选区下方；放不下时放在上方。再不行：会进入采集（`avoid`）时先试选区两侧，
+/// 最后才放在选区内底部（此时它会出现在画面里，只能由固定栏检测排除）。
+fn place_bar(screen: Bounds<Pixels>, region: Bounds<Pixels>, avoid: bool) -> Bounds<Pixels> {
     let (width, height, gap) = (px(BAR_WIDTH), px(BAR_HEIGHT), px(GAP));
     let below = region.origin.y + region.size.height + gap;
     let bottom = screen.origin.y + screen.size.height;
+    let beside_y = (region.origin.y + region.size.height - height).max(screen.origin.y);
     let y = if below + height <= bottom {
         below
     } else if region.origin.y - gap - height >= screen.origin.y {
         region.origin.y - gap - height
+    } else if avoid && region.origin.x + region.size.width + gap + width <= screen.origin.x + screen.size.width {
+        return Bounds::new(point(region.origin.x + region.size.width + gap, beside_y), size(width, height));
+    } else if avoid && region.origin.x - gap - width >= screen.origin.x {
+        return Bounds::new(point(region.origin.x - gap - width, beside_y), size(width, height));
     } else {
         (region.origin.y + region.size.height - height - gap).max(screen.origin.y)
     };
@@ -192,34 +206,65 @@ fn bar_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>) -> Bounds<Pixels> 
 
 /// 预览窗按拼接图比例自适应：高度最多与选区等高（至少 220，不超过屏幕），宽度跟随比例；
 /// 图片过宽时以最大宽度为准、高度随之缩小。`content` 为拼接图像素尺寸，只用其比例。
-fn preview_size(screen: Bounds<Pixels>, region: Bounds<Pixels>, content: (u32, u32)) -> Size<Pixels> {
+fn preview_size(
+    screen: Bounds<Pixels>,
+    region: Bounds<Pixels>,
+    content: (u32, u32),
+    max_width: f32,
+) -> Size<Pixels> {
     let pad = PREVIEW_PAD * 2.0;
     let max_h = f32::from(region.size.height).max(220.0).min(f32::from(screen.size.height));
     let (cw, ch) = (content.0.max(1) as f32, content.1.max(1) as f32);
-    let k = ((PREVIEW_MAX_WIDTH - pad) / cw).min((max_h - pad) / ch);
+    let k = ((max_width - pad) / cw).min((max_h - pad) / ch);
     let side = |v: f32| ((v * k).max(PREVIEW_MIN - pad) + pad).round();
     size(px(side(cw)), px(side(ch).min(max_h)))
 }
 
-/// 预览窗优先放在选区右侧，其次左侧；两侧都放不下时放在屏幕右边缘（遮挡选区的部分不进入采集）。
-fn preview_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>, content: (u32, u32)) -> Bounds<Pixels> {
-    let preview = preview_size(screen, region, content);
-    let (width, height, gap) = (preview.width, preview.height, px(GAP));
+fn preview_bounds(screen: Bounds<Pixels>, region: Bounds<Pixels>, content: (u32, u32)) -> Option<Bounds<Pixels>> {
+    place_preview(screen, region, content, HELPERS_CAPTURED)
+}
+
+/// 预览窗优先放在选区右侧，其次左侧。两侧都放不下时：辅助窗口不进入采集（Windows）就放在
+/// 屏幕右边缘；会进入采集（`avoid`）时缩窄到较宽一侧的空隙，仍放不下最小尺寸就不显示预览。
+fn place_preview(
+    screen: Bounds<Pixels>,
+    region: Bounds<Pixels>,
+    content: (u32, u32),
+    avoid: bool,
+) -> Option<Bounds<Pixels>> {
+    let gap = px(GAP);
     let right = region.origin.x + region.size.width + gap;
     let screen_right = screen.origin.x + screen.size.width;
-    let x = if right + width <= screen_right {
-        right
-    } else if region.origin.x - gap - width >= screen.origin.x {
-        region.origin.x - gap - width
-    } else {
-        screen_right - width
+    let at = |x: Pixels, preview: Size<Pixels>| {
+        let y = region
+            .origin
+            .y
+            .max(screen.origin.y)
+            .min(screen.origin.y + screen.size.height - preview.height);
+        Some(Bounds::new(point(x, y), preview))
     };
-    let y = region
-        .origin
-        .y
-        .max(screen.origin.y)
-        .min(screen.origin.y + screen.size.height - height);
-    Bounds::new(point(x, y), size(width, height))
+    let preview = preview_size(screen, region, content, PREVIEW_MAX_WIDTH);
+    if right + preview.width <= screen_right {
+        return at(right, preview);
+    }
+    if region.origin.x - gap - preview.width >= screen.origin.x {
+        return at(region.origin.x - gap - preview.width, preview);
+    }
+    if !avoid {
+        return at(screen_right - preview.width, preview);
+    }
+    let right_space = f32::from(screen_right - right);
+    let left_space = f32::from(region.origin.x - gap - screen.origin.x);
+    let space = right_space.max(left_space).floor();
+    if space < PREVIEW_MIN {
+        return None;
+    }
+    let preview = preview_size(screen, region, content, space);
+    if right_space >= left_space {
+        at(right, preview)
+    } else {
+        at(region.origin.x - gap - preview.width, preview)
+    }
 }
 
 /// 选区外侧的紫色边框：鼠标穿透（滚轮交给下面的页面），不进入采集。
@@ -232,7 +277,9 @@ impl Render for Border {
 }
 
 fn open_border(cx: &mut App, region: Bounds<Pixels>) -> Option<AnyWindowHandle> {
-    let inset = px(2.0);
+    // 边框宽 2；边框会被采进画面的平台多留 1 点空隙：奇数像素选区在 2× 屏上换算成半点坐标，
+    // 窗口位置取整后边框可能压进选区 1 点。
+    let inset = px(if HELPERS_CAPTURED { 3.0 } else { 2.0 });
     let bounds = Bounds::new(
         point(region.origin.x - inset, region.origin.y - inset),
         size(
@@ -261,7 +308,11 @@ fn open_preview(
     region: Bounds<Pixels>,
     content: (u32, u32),
 ) -> Option<AnyWindowHandle> {
-    let bounds = preview_bounds(screen, region, content);
+    let Some(bounds) = preview_bounds(screen, region, content) else {
+        // 选区两侧都放不下预览，又不能盖住选区（会被采进画面）：本次不显示预览。
+        log::info!("event=gpui.scroll_preview_skipped reason=no_room");
+        return None;
+    };
     let result = cx.open_window(crate::recording::popup(bounds), |window, cx| {
         crate::recording::protect(window);
         cx.new(|cx| {
@@ -453,9 +504,11 @@ fn marker(view: &ScrollView) -> (f32, f32, f32, f32) {
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if let Some(view) = self.view.as_ref().filter(|v| v.width > 0 && v.height > 0) {
-            let bounds = preview_bounds(self.screen, self.region, (view.width, view.height));
-            if bounds != self.bounds && crate::native::set_bounds(window, bounds) {
-                self.bounds = bounds;
+            // 新比例放不下时保持原位（原位置本就不遮挡选区），只是比例暂不跟随。
+            if let Some(bounds) = preview_bounds(self.screen, self.region, (view.width, view.height)) {
+                if bounds != self.bounds && crate::native::set_bounds(window, bounds) {
+                    self.bounds = bounds;
+                }
             }
         }
         // 画布区域按当前窗口大小取（窗口调整是异步的，新尺寸到达后再按比例铺满）。
@@ -875,7 +928,7 @@ fn copy_image(_image: &RgbaImage, _png: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bar_bounds, marker, preview_bounds, BAR_HEIGHT, GAP, PREVIEW_MAX_WIDTH, PREVIEW_MIN};
+    use super::{marker, place_bar, place_preview, BAR_HEIGHT, GAP, PREVIEW_MAX_WIDTH, PREVIEW_MIN};
     use gpui_kit::{point, px, size, Bounds};
     use snap_core::scroll::{Bounds as Canvas, ScrollView};
     use std::sync::Arc;
@@ -885,28 +938,49 @@ mod tests {
         let screen = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0)));
         let region = |x: f32, w: f32| Bounds::new(point(px(x), px(100.0)), size(px(w), px(400.0)));
         let tall = (100, 400);
-        let placed = preview_bounds(screen, region(100.0, 600.0), tall);
+        let placed = place_preview(screen, region(100.0, 600.0), tall, false).unwrap();
         assert_eq!(placed.origin.x, px(708.0));
         // 纵向长图：与选区等高，宽度按比例（97 + 内边距 12）。
         assert_eq!((placed.size.width, placed.size.height), (px(109.0), px(400.0)));
         let width = placed.size.width;
         assert_eq!(
-            preview_bounds(screen, region(1500.0, 400.0), tall).origin.x,
+            place_preview(screen, region(1500.0, 400.0), tall, false).unwrap().origin.x,
             px(1500.0) - px(GAP) - width
         );
         assert_eq!(
-            preview_bounds(screen, region(0.0, 1920.0), tall).origin.x,
+            place_preview(screen, region(0.0, 1920.0), tall, false).unwrap().origin.x,
             px(1920.0) - width
         );
         // 横向长图：以最大宽度为准，高度随之缩小。
-        let wide = preview_bounds(screen, region(100.0, 600.0), (4000, 400)).size;
+        let wide = place_preview(screen, region(100.0, 600.0), (4000, 400), false).unwrap().size;
         assert_eq!(wide.width, px(PREVIEW_MAX_WIDTH));
         assert!(wide.height < px(100.0) && wide.height >= px(PREVIEW_MIN));
         // 极长的图：宽度不小于最小边长。
-        let long = preview_bounds(screen, region(100.0, 600.0), (100, 40000)).size;
+        let long = place_preview(screen, region(100.0, 600.0), (100, 40000), false).unwrap().size;
         assert_eq!(long.width, px(PREVIEW_MIN));
-        let bar = bar_bounds(screen, region(100.0, 600.0));
+        let bar = place_bar(screen, region(100.0, 600.0), false);
         assert_eq!((bar.origin.y, bar.size.height), (px(508.0), px(BAR_HEIGHT)));
+    }
+
+    /// macOS 截屏会带上辅助窗口：两侧都放不下时缩到空隙里，绝不盖住选区。
+    #[test]
+    fn captured_helpers_never_cover_the_region() {
+        // QA 环境：1470×956 点的屏幕，1012×445 点的横向选区居中，预览按选区比例需要 360 宽。
+        let screen = Bounds::new(point(px(0.0), px(0.0)), size(px(1470.0), px(956.0)));
+        let region = Bounds::new(point(px(229.0), px(200.0)), size(px(1012.0), px(445.0)));
+        let content = (2024, 891);
+        let covering = place_preview(screen, region, content, false).unwrap();
+        assert!(covering.intersects(&region));
+        let placed = place_preview(screen, region, content, true).unwrap();
+        assert!(!placed.intersects(&region));
+        assert!(placed.size.width >= px(PREVIEW_MIN) && placed.size.width <= px(229.0 - GAP));
+        // 选区几乎占满屏宽：放不下最小预览就不显示。
+        let wide = Bounds::new(point(px(10.0), px(200.0)), size(px(1450.0), px(445.0)));
+        assert_eq!(place_preview(screen, wide, content, true), None);
+        // 选区占满屏高：控制条移到选区旁边，而不是放进选区。
+        let tall = Bounds::new(point(px(400.0), px(0.0)), size(px(500.0), px(956.0)));
+        assert!(place_bar(screen, tall, false).intersects(&tall));
+        assert!(!place_bar(screen, tall, true).intersects(&tall));
     }
 
     #[test]

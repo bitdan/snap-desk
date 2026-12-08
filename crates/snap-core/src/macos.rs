@@ -668,3 +668,26 @@ pub unsafe fn set_ns_window_visible(ns_window: *mut c_void, visible: bool) {
         let _: () = msg_send![window, orderOut: nil];
     }
 }
+
+/// 同 [`set_ns_window_visible`]，但投递到主队列稍后执行：在 GPUI 回调里（App 已借用）同步
+/// orderOut / orderFront 会立刻触发窗口的激活、遮挡等回调，GPUI 再次借用 App 时报
+/// “RefCell already borrowed”（与 [`set_ns_window_frame_later`] 同理）。
+///
+/// # Safety
+/// `ns_window` 必须是存活且非空的 NSWindow 指针。
+pub unsafe fn set_ns_window_visible_later(ns_window: *mut c_void, visible: bool) {
+    struct Pending {
+        window: Retained<AnyObject>,
+        visible: bool,
+    }
+    extern "C" fn apply(context: *mut c_void) {
+        // SAFETY: context 来自下面的 Box::into_raw，只在主队列上取回一次。
+        let pending = unsafe { Box::from_raw(context as *mut Pending) };
+        unsafe { set_ns_window_visible(Retained::as_ptr(&pending.window) as *mut c_void, pending.visible) };
+    }
+    let Some(window) = Retained::retain(ns_window as *mut AnyObject) else {
+        return;
+    };
+    let pending = Box::into_raw(Box::new(Pending { window, visible }));
+    dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q) as *const c_void, pending as *mut c_void, apply);
+}
