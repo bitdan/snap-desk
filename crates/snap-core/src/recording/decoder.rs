@@ -757,16 +757,21 @@ mod platform {
 }
 
 /// 按行复制交错的 BGRx / BGRA 画面并裁到 `width × height`，alpha 统一为不透明。
+///
+/// 允许解码帧比 `height` 少一行，缺的最后一行重复上一行：旧版 macOS 录屏把奇数高度交给 H.264，
+/// 编码器裁掉了一行，视频比光标轨道记录的尺寸矮 1 像素；这样这些录像仍能在录屏编辑中打开。
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn copy_bgra(data: &[u8], stride: usize, rows: usize, width: u32, height: u32) -> Result<BgraImage, String> {
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 || stride < w * 4 || rows < h || data.len() < stride * (h - 1) + w * 4 {
+    let available = rows.min(h);
+    if w == 0 || h == 0 || stride < w * 4 || available == 0 || available + 1 < h || data.len() < stride * (available - 1) + w * 4 {
         return Err("解码画面数据不完整。".into());
     }
     let mut image = BgraImage::new(width, height);
     crate::recording::stats::COPIES.cpu_copy(w * h * 4);
     for (y, out) in image.data.chunks_exact_mut(w * 4).enumerate() {
-        out.copy_from_slice(&data[y * stride..y * stride + w * 4]);
+        let source = y.min(available - 1);
+        out.copy_from_slice(&data[source * stride..source * stride + w * 4]);
         for pixel in out.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
@@ -1489,5 +1494,9 @@ mod tests {
         let image = copy_bgra(&data, 16, 2, 2, 2).unwrap();
         assert_eq!(image.data, [0, 0, 7, 255, 1, 0, 7, 255, 0, 1, 7, 255, 1, 1, 7, 255]);
         assert!(copy_bgra(&data, 8, 2, 3, 2).is_err(), "行跨度不足");
+        // 旧版 macOS 录像比轨道矮一行：重复最后一行；少两行仍视为不完整。
+        let image = copy_bgra(&data, 16, 2, 2, 3).unwrap();
+        assert_eq!(&image.data[16..], [0, 1, 7, 255, 1, 1, 7, 255]);
+        assert!(copy_bgra(&data, 16, 2, 2, 4).is_err(), "缺两行");
     }
 }

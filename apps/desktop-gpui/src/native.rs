@@ -132,7 +132,26 @@ pub fn set_bounds(window: &Window, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -
         });
         true
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI 逻辑坐标即 Cocoa 的点（原点在主屏左上角）；乘以缩放换成 set_ns_window_frame 要的物理像素。
+        let ns_window = ns_window(window);
+        let scale = f64::from(window.scale_factor());
+        if ns_window.is_null() || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let px = |v: gpui_kit::Pixels| (f64::from(f32::from(v)) * scale).round();
+        let rect = (
+            px(bounds.origin.x) as i32,
+            px(bounds.origin.y) as i32,
+            px(bounds.size.width).max(1.0) as u32,
+            px(bounds.size.height).max(1.0) as u32,
+        );
+        // SAFETY: 指针来自存活窗口；实际修改投递到主队列，在 GPUI 回调之外执行。
+        unsafe { snap_core::macos::set_ns_window_frame_later(ns_window, rect, scale) };
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (window, bounds);
         false
