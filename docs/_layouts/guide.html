@@ -4,14 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="{{ page.description | default: 'Snap Desk 使用手册：截图、标注、贴图、录屏、剪贴板历史、文字识别与翻译的操作说明。' | escape }}">
-  <meta name="theme-color" content="#f8f7f2" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#171714" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161617" media="(prefers-color-scheme: dark)">
   <title>{{ page.title }} · Snap Desk 使用手册</title>
   <link rel="canonical" href="{{ page.url | absolute_url }}">
   <link rel="icon" type="image/png" href="https://raw.githubusercontent.com/bitdan/snap-desk/master/resources/icons/32x32.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hedvig+Letters+Serif:opsz@12..24&family=IBM+Plex+Mono:wght@400;500&family=Noto+Serif+SC:wght@500&display=swap">
   <link rel="stylesheet" href="{{ '/assets/site.css' | relative_url }}">
   <link rel="stylesheet" href="{{ '/assets/guide.css' | relative_url }}">
   <meta property="og:type" content="article">
@@ -47,9 +45,8 @@
     {%- endfor -%}
   {%- endfor -%}
 
-  <div class="container guide">
-    <details class="guide-nav" open>
-      <summary>手册目录</summary>
+  <div class="guide">
+    <aside class="guide-side">
       <nav aria-label="手册目录">
         {%- for group in site.data.guide %}
         <p class="guide-group">{{ group.group }}</p>
@@ -60,7 +57,7 @@
         </ul>
         {%- endfor %}
       </nav>
-    </details>
+    </aside>
 
     <main id="content" class="guide-body">
       <article class="prose">
@@ -85,10 +82,14 @@
 
   <footer><div class="container footer-inner"><span>© Snap Desk · GPL-3.0-only</span><nav aria-label="页脚链接"><a class="mlink plain" href="https://github.com/bitdan/snap-desk">GitHub</a><a class="mlink plain" href="https://github.com/bitdan/snap-desk/releases">下载</a><a class="mlink plain" href="https://bitdan.github.io/">作者主页</a></nav></div></footer>
   <script>
-    // 窄屏默认收起目录，宽屏始终展开。
+    // 目录较长或窄屏横排时，把当前页滚到目录可见区域中间；只滚目录自身，不移动正文。
     (function () {
-      var d = document.querySelector(".guide-nav");
-      if (d && matchMedia("(max-width: 900px)").matches) d.removeAttribute("open");
+      var side = document.querySelector(".guide-side");
+      var cur = side && side.querySelector('[aria-current="page"]');
+      if (!cur) return;
+      var s = side.getBoundingClientRect(), c = cur.getBoundingClientRect();
+      side.scrollTop += c.top - s.top - (s.height - c.height) / 2;
+      side.scrollLeft += c.left - s.left - (s.width - c.width) / 2;
     })();
   </script>
 </body>
