@@ -1,5 +1,7 @@
-//! Linux 零拷贝解码：在 Vulkan 设备上开启 DMA-BUF 导入扩展，把解码器导出的线性 NV12 DMA-BUF
-//! 包装成 wgpu 的 NV12 纹理，合成器直接采样 Y、UV 平面，画面不经过内存。
+//! Linux 零拷贝：在 Vulkan 设备上开启 DMA-BUF 扩展。
+//!
+//! 解码：把解码器导出的线性 NV12 DMA-BUF 包装成 wgpu 的 NV12 纹理，合成器直接采样 Y、UV 平面，画面不经过内存。
+//! 编码：在设备上分配可导出为 DMA-BUF 的缓冲，合成器把 NV12 写进去，编码器（VA-API）直接读取。
 //!
 //! 只处理两个平面在同一个 fd 里的情况；格式修饰符由调用方给出（解码端只协商线性 NV12）。
 //! 尚未在实机验证：外部内存的队列族所有权转移与隐式同步依赖驱动行为（Mesa 下通常不需要）。
@@ -7,7 +9,7 @@ use crate::{context::Context, DmaBufNv12, GpuError};
 use ash::vk;
 use std::{
     ffi::CStr,
-    os::fd::{AsRawFd, BorrowedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
 use wgpu::hal::api::Vulkan;
 
@@ -160,4 +162,80 @@ pub(crate) fn import_nv12(ctx: &Context, buffer: DmaBufNv12, size: (u32, u32)) -
     };
     drop(raw);
     Ok(texture)
+}
+
+/// 在设备上分配 `len` 字节、可导出为 DMA-BUF 的缓冲（只作复制目标），返回 wgpu 缓冲与导出的 fd。
+/// 缓冲与内存随 wgpu 缓冲释放；fd 是同一块内存的另一份引用，由调用方关闭，关闭前内存一直有效。
+pub(crate) fn export_buffer(ctx: &Context, len: u64) -> Result<(wgpu::Buffer, OwnedFd), GpuError> {
+    if !ctx.supports_dmabuf() || len == 0 {
+        return Err("设备不能导出 DMA-BUF。".into());
+    }
+    let native = |e: vk::Result| GpuError(format!("无法分配可导出的显存：{e}"));
+    // SAFETY: 只在本设备上新建缓冲与内存；成功后所有权交给 wgpu（from_raw_managed），失败时在这里销毁。
+    let (buffer, memory, size, fd) = unsafe {
+        let device = ctx.device.as_hal::<Vulkan>().ok_or("合成设备不是 Vulkan。")?;
+        let raw = device.raw_device();
+        let instance = device.shared_instance().raw_instance();
+        let fd_ext = ash::khr::external_memory_fd::Device::new(instance, raw);
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let info = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut external);
+        let buffer = raw.create_buffer(&info, None).map_err(native)?;
+        let allocated = (|| -> Result<(vk::DeviceMemory, u64, OwnedFd), GpuError> {
+            let requirements = raw.get_buffer_memory_requirements(buffer);
+            let properties = instance.get_physical_device_memory_properties(device.raw_physical_device());
+            let types = &properties.memory_types[..properties.memory_type_count as usize];
+            let allowed = |i: usize| requirements.memory_type_bits & (1 << i) != 0;
+            // 优先显存；集成显卡上所有类型都在同一块内存里。
+            let index = (0..types.len())
+                .find(|&i| allowed(i) && types[i].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .or_else(|| (0..types.len()).find(|&i| allowed(i)))
+                .ok_or("没有可导出 DMA-BUF 的内存类型。")?;
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(index as u32)
+                .push_next(&mut export)
+                .push_next(&mut dedicated);
+            let memory = raw.allocate_memory(&allocate, None).map_err(native)?;
+            let exported = raw.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
+                let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                fd_ext.get_memory_fd(&info)
+            });
+            match exported {
+                Ok(fd) if fd >= 0 => Ok((memory, requirements.size, OwnedFd::from_raw_fd(fd))),
+                Ok(_) => {
+                    raw.free_memory(memory, None);
+                    Err("驱动没有返回 DMA-BUF fd。".into())
+                }
+                Err(error) => {
+                    raw.free_memory(memory, None);
+                    Err(native(error))
+                }
+            }
+        })();
+        match allocated {
+            Ok((memory, size, fd)) => (buffer, memory, size, fd),
+            Err(error) => {
+                raw.destroy_buffer(buffer, None);
+                return Err(error);
+            }
+        }
+    };
+    let descriptor = wgpu::BufferDescriptor {
+        label: Some("snap-gpu dmabuf export"),
+        size: len,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    };
+    // SAFETY: 缓冲按 descriptor 的大小创建并绑定了专属内存；wgpu 释放缓冲时一并销毁缓冲与内存。
+    let wrapped = unsafe {
+        let hal = wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, size);
+        ctx.device.create_buffer_from_hal::<Vulkan>(hal, &descriptor)
+    };
+    Ok((wrapped, fd))
 }

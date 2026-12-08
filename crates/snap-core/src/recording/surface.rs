@@ -11,21 +11,24 @@
 //!
 //! macOS：CVPixelBufferPool 分配的 IOSurface 像素缓冲（BGRA）。合成器把结果复制进去、等 GPU 写完，
 //! 编码线程把像素缓冲直接交给 AVAssetWriter；编码器释放后缓冲回到池里。
+//!
+//! Linux：合成设备上导出为 DMA-BUF 的 NV12 缓冲。合成器把结果复制进去、等 GPU 写完，编码线程把 fd 包成
+//! GStreamer 的 DMA-BUF 内存交给 VA-API 编码器；GStreamer 释放那块内存时缓冲回到空闲队列。
 
-/// Linux 还没有零拷贝编码，这两个类型无法构造。
-#[cfg(not(any(windows, target_os = "macos")))]
+/// 其他平台没有零拷贝编码，这两个类型无法构造。
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub enum SurfacePool {}
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub enum Surface {}
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl SurfacePool {
     pub fn acquire(self: &std::sync::Arc<Self>) -> Result<Surface, String> {
         match **self {}
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl Surface {
     pub fn output(&self) -> snap_gpu::Output {
         match *self {}
@@ -36,6 +39,8 @@ impl Surface {
 pub use platform::{Surface, SurfacePool};
 #[cfg(target_os = "macos")]
 pub use mac::{Surface, SurfacePool};
+#[cfg(target_os = "linux")]
+pub use linux::{Surface, SurfacePool};
 
 #[cfg(windows)]
 mod platform {
@@ -480,6 +485,144 @@ mod mac {
             }
             crate::recording::stats::COPIES.gpu_readback(image.data.len());
             Ok(image)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use crate::recording::{decoder::Nv12Frame, frame::BgraImage};
+    use gstreamer as gst;
+    use gstreamer_allocators as gst_allocators;
+    use gstreamer_video as gst_video;
+    use std::{
+        ffi::c_void,
+        sync::{mpsc, Arc, Mutex},
+        time::Duration,
+    };
+
+    /// 等 GStreamer 释放缓冲的上限；超过视为编码管线卡死。
+    const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+    /// 合成设备导出的 NV12 DMA-BUF 与空闲队列。
+    pub struct SurfacePool {
+        targets: Vec<snap_gpu::DmaBufTarget>,
+        size: (u32, u32),
+        free_tx: Mutex<mpsc::Sender<usize>>,
+        free_rx: Mutex<mpsc::Receiver<usize>>,
+    }
+
+    impl SurfacePool {
+        /// 缓冲块数：合成器在途帧（3）+ 合成线程等待发出的帧（2）+ 编码队列（2）+ 编码器暂存的一帧 + appsrc 队列（3），
+        /// 再给 VA 编码器内部持有的帧留几块余量。
+        pub const SLOTS: usize = 16;
+
+        /// `targets` 是合成器为 `size` 画布导出的缓冲（[`snap_gpu::Compositor::export_dmabufs`]）。
+        pub fn new(targets: Vec<snap_gpu::DmaBufTarget>, size: (u32, u32)) -> Result<Arc<Self>, String> {
+            if targets.is_empty() || size.0 < 2 || size.1 < 2 || size.0 % 2 != 0 || size.1 % 2 != 0 {
+                return Err("零拷贝编码的画布尺寸或缓冲无效。".into());
+            }
+            let (free_tx, free_rx) = mpsc::channel();
+            for slot in 0..targets.len() {
+                let _ = free_tx.send(slot);
+            }
+            Ok(Arc::new(Self { targets, size, free_tx: Mutex::new(free_tx), free_rx: Mutex::new(free_rx) }))
+        }
+
+        /// 取一块空闲缓冲；全部被编码管线占用时等它释放。
+        pub fn acquire(self: &Arc<Self>) -> Result<Surface, String> {
+            let slot = self
+                .free_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(WAIT_LIMIT)
+                .map_err(|_| "编码管线长时间没有释放 DMA-BUF。".to_string())?;
+            Ok(Surface { pool: Arc::clone(self), slot: Some(slot) })
+        }
+
+        fn release(&self, slot: usize) {
+            let _ = self.free_tx.lock().unwrap_or_else(|e| e.into_inner()).send(slot);
+        }
+    }
+
+    /// 池里取出的一块缓冲；交给 GStreamer 之前丢弃时直接回到空闲队列。
+    pub struct Surface {
+        pool: Arc<SurfacePool>,
+        slot: Option<usize>,
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot.take() {
+                self.pool.release(slot);
+            }
+        }
+    }
+
+    /// GStreamer 释放 DMA-BUF 内存时把缓冲交还给池。
+    unsafe extern "C" fn released(data: *mut c_void, _: *mut gst::ffi::GstMiniObject) {
+        // SAFETY: data 是 into_buffer 里 Box::into_raw 的 (池, 序号)，弱引用回调只调用一次。
+        let owner = unsafe { Box::from_raw(data.cast::<(Arc<SurfacePool>, usize)>()) };
+        owner.0.release(owner.1);
+    }
+
+    impl Surface {
+        /// 合成器写入这块缓冲的输出方式。
+        pub fn output(&self) -> snap_gpu::Output {
+            snap_gpu::Output::DmaBuf { slot: self.slot.unwrap_or(usize::MAX) }
+        }
+
+        pub fn size(&self) -> (u32, u32) {
+            self.pool.size
+        }
+
+        /// 包成一个 GStreamer 缓冲（DMA-BUF 内存 + 平面排列）；内存释放时这块缓冲回到池里。
+        /// 调用方须在 GPU 写完之后调用（合成器的 finish 已等待）。
+        pub fn into_buffer(mut self) -> Result<gst::Buffer, String> {
+            let slot = self.slot.ok_or("DMA-BUF 已交出。")?;
+            let target = &self.pool.targets[slot];
+            let fd = target.fd.try_clone().map_err(|e| format!("无法复制 DMA-BUF fd：{e}"))?;
+            let allocator = gst_allocators::DmaBufAllocator::new();
+            // SAFETY: fd 是导出缓冲的一份新引用，内存对象接管并在释放时关闭；大小与导出时一致。
+            let memory = unsafe { allocator.alloc(fd, target.len as usize) }.map_err(|e| format!("无法包装 DMA-BUF：{e}"))?;
+            let (width, height) = self.pool.size;
+            let offsets = [target.planes[0].0 as usize, target.planes[1].0 as usize];
+            let strides = [target.planes[0].1 as i32, target.planes[1].1 as i32];
+            let owner = Box::into_raw(Box::new((Arc::clone(&self.pool), slot)));
+            // SAFETY: 弱引用回调在内存对象析构时调用一次，接回 owner；之后这块缓冲才能再写。
+            unsafe {
+                gst::ffi::gst_mini_object_weak_ref(memory.as_mut_ptr().cast(), Some(released), owner.cast());
+            }
+            // 从这里起由内存对象负责交还。
+            self.slot = None;
+            let mut buffer = gst::Buffer::new();
+            {
+                let buffer = buffer.get_mut().ok_or("GStreamer 缓冲不可写。")?;
+                buffer.append_memory(memory);
+                gst_video::VideoMeta::add_full(buffer, gst_video::VideoFrameFlags::empty(), gst_video::VideoFormat::Nv12, width, height, &offsets, &strides)
+                    .map_err(|e| format!("无法描述 DMA-BUF 平面：{e}"))?;
+            }
+            Ok(buffer)
+        }
+
+        /// 映射后复制成内存里的 BGRA（编码器不直接接收 DMA-BUF 时）。
+        pub fn read_bgra(self) -> Result<BgraImage, String> {
+            let (width, height) = self.pool.size;
+            let planes = self.slot.map(|slot| self.pool.targets[slot].planes).ok_or("DMA-BUF 已交出。")?;
+            let buffer = self.into_buffer()?;
+            let map = buffer.map_readable().map_err(|_| "无法映射 DMA-BUF。")?;
+            let data = map.as_slice();
+            let (w, h) = (width as usize, height as usize);
+            let mut tight = Vec::with_capacity(w * (h + h / 2));
+            for (plane, rows) in [(0, h), (1, h / 2)] {
+                let (offset, stride) = (planes[plane].0 as usize, planes[plane].1 as usize);
+                for y in 0..rows {
+                    let start = offset + y * stride;
+                    tight.extend_from_slice(data.get(start..start + w).ok_or("DMA-BUF 数据不完整。")?);
+                }
+            }
+            crate::recording::stats::COPIES.gpu_readback(tight.len());
+            Nv12Frame::new(tight, w, h, width, height)?.to_bgra()
         }
     }
 }

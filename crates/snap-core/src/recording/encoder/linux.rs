@@ -5,11 +5,14 @@
 //! 缺少插件时明确说明需要安装的软件包，不静默改用其他格式。
 //! 时间戳按 100 ns 换算为纳秒；每帧暂存到下一帧到达时才写出，以便给出准确时长，
 //! 静止画面每 100 ms 复用同一缓冲推进一次视频流，避免封装器为等待视频而积压音频。
-use super::{AudioPacket, BgraImage, Encoder, EncoderKind, EncodingPreference};
+//!
+//! 零拷贝编码（美化导出，需显式开启）：appsrc 直接送出合成设备导出的 NV12 DMA-BUF（GStreamer 1.24 起的
+//! DMA_DRM 协商）给 vah264enc，不经 videoconvert，画面不回到内存。尚未在实机验证。
+use super::{AudioPacket, BgraImage, Encoder, EncoderKind, EncodingPreference, Surface, SurfacePool};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 /// 帧重复间隔（100 ns）。
 const REPEAT: i64 = 1_000_000;
@@ -70,6 +73,20 @@ fn init() -> Result<(), String> {
 
 fn available(factory: &str) -> bool {
     gst::ElementFactory::find(factory).is_some()
+}
+
+/// 接收 DMA-BUF 的硬件编码器（VA-API 插件）。
+const DMABUF_ENCODER: Candidate = Candidate {
+    factory: "vah264enc",
+    kbps: true,
+    format: "NV12",
+    kind: EncoderKind::Hardware,
+};
+
+/// 能否把 DMA-BUF 直接交给硬件编码器：GStreamer 1.24 起的 DMA_DRM 协商与 vah264enc。
+pub fn dmabuf_encoding_available() -> bool {
+    let (major, minor, ..) = gst::version();
+    init().is_ok() && (major, minor) >= (1, 24) && available(DMABUF_ENCODER.factory)
 }
 
 /// 自动模式先试硬件再试软件；指定软件时只看软件插件。
@@ -151,6 +168,8 @@ pub struct GStreamer {
     converted: u64,
     /// BGRA → 补边 BGRx 复制的累计耗时（毫秒）。
     convert_millis: f64,
+    /// 视频输入是 DMA-BUF（零拷贝编码），见 [`Encoder::push_surface`]。
+    surfaces: bool,
 }
 
 impl GStreamer {
@@ -163,22 +182,68 @@ impl GStreamer {
         preference: EncodingPreference,
         audio: bool,
     ) -> Result<Self, String> {
+        Self::build(path, width, height, fps, bitrate, preference, audio, false)
+    }
+
+    /// 同 [`GStreamer::new`]；有 `surfaces`（合成设备导出的 DMA-BUF）、自动编码且系统支持时直接编码 DMA-BUF，
+    /// 管线搭不起来就用普通管线（之后 [`Encoder::push_surface`] 映射回读）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_surfaces(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        preference: EncodingPreference,
+        audio: bool,
+        surfaces: Option<Arc<SurfacePool>>,
+    ) -> Result<Self, String> {
+        if surfaces.is_some() && preference == EncodingPreference::Auto && dmabuf_encoding_available() {
+            match Self::build(path, width, height, fps, bitrate, preference, audio, true) {
+                Ok(encoder) => return Ok(encoder),
+                Err(error) => log::info!("event=recording.dmabuf_encode_unavailable module=recording reason={error:?}"),
+            }
+        }
+        Self::build(path, width, height, fps, bitrate, preference, audio, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        preference: EncodingPreference,
+        audio: bool,
+        dmabuf: bool,
+    ) -> Result<Self, String> {
         init()?;
         let location = path.to_str().ok_or("录屏文件路径编码无效。")?;
-        let candidate = choose(preference).ok_or(
+        let candidate = if dmabuf { Some(&DMABUF_ENCODER) } else { choose(preference) }.ok_or(
             "未找到 H.264 编码插件，请安装 gstreamer1.0-plugins-ugly（x264）或 gstreamer1.0-plugins-bad（OpenH264）。",
         )?;
         let padded = (even(width), even(height));
         let fps = fps.max(1);
         let pipeline = gst::Pipeline::builder().build();
 
-        let video_caps = gst::Caps::builder("video/x-raw")
-            .field("format", "BGRx")
-            .field("width", padded.0 as i32)
-            .field("height", padded.1 as i32)
-            .field("framerate", gst::Fraction::new(fps as i32, 1))
-            .build();
-        let frame_bytes = u64::from(padded.0) * u64::from(padded.1) * 4;
+        // DMA-BUF：不写修饰符的 "NV12" 即线性布局，与合成设备导出的缓冲一致。
+        let mut video_caps = if dmabuf {
+            gst::Caps::builder("video/x-raw").features(["memory:DMABuf"]).field("format", "DMA_DRM").field("drm-format", "NV12").build()
+        } else {
+            gst::Caps::builder("video/x-raw").field("format", "BGRx").build()
+        };
+        if let Some(structure) = video_caps.get_mut().and_then(|caps| caps.structure_mut(0)) {
+            structure.set("width", padded.0 as i32);
+            structure.set("height", padded.1 as i32);
+            structure.set("framerate", gst::Fraction::new(fps as i32, 1));
+        }
+        // DMA-BUF 缓冲按 256 字节对齐行距的 NV12 计。
+        let frame_bytes = if dmabuf {
+            u64::from(padded.0.next_multiple_of(256)) * u64::from(padded.1) * 3 / 2
+        } else {
+            u64::from(padded.0) * u64::from(padded.1) * 4
+        };
         // 最多排队 3 帧：编码跟不上时阻塞写入线程，由上游队列水位统计丢帧，而不是无限占用内存。
         let source = gst::ElementFactory::make("appsrc")
             .property("caps", video_caps)
@@ -215,7 +280,7 @@ impl GStreamer {
             .property("location", location)
             .build()
             .map_err(|_| missing("filesink"))?;
-        let mut video_chain = vec![source.clone(), convert, raw, encoder];
+        let mut video_chain = if dmabuf { vec![source.clone(), encoder] } else { vec![source.clone(), convert, raw, encoder] };
         // OpenH264 只输出 byte-stream，需要解析器转换为 MP4 所需的 avc 格式。
         if let Ok(parse) = gst::ElementFactory::make("h264parse").build() {
             video_chain.push(parse);
@@ -278,6 +343,7 @@ impl GStreamer {
             audio_end: None,
             converted: 0,
             convert_millis: 0.0,
+            surfaces: dmabuf,
         };
         encoder.check()?;
         Ok(encoder)
@@ -359,6 +425,29 @@ impl Encoder for GStreamer {
         self.last_pts = Some(pts);
         self.converted += bytes;
         Ok(true)
+    }
+    fn push_surface(&mut self, surface: Surface, pts: i64) -> Result<bool, String> {
+        if !self.surfaces {
+            let image = surface.read_bgra()?;
+            return self.push(&image, pts);
+        }
+        if surface.size() != (self.width, self.height) {
+            return Err("视频帧尺寸与编码器不一致。".into());
+        }
+        // 丢弃的帧随 surface 析构回到池里。
+        if self.last_pts.is_some_and(|last| pts <= last) {
+            return Ok(false);
+        }
+        let buffer = surface.into_buffer()?;
+        if let Some((held, held_pts)) = self.held.take() {
+            self.push_video(held, held_pts, pts)?;
+        }
+        self.held = Some((buffer, pts));
+        self.last_pts = Some(pts);
+        Ok(true)
+    }
+    fn encodes_surfaces(&self) -> bool {
+        self.surfaces
     }
     fn advance_video(&mut self, end: i64) -> Result<(), String> {
         let Some((held, held_pts)) = self.held.as_ref() else {
