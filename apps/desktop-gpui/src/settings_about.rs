@@ -1,7 +1,7 @@
 //! 设置窗口“关于与帮助”页。
 //!
-//! 应用更新：测试版开关、检查更新间隔、下载镜像、更新代理、当前版本与“检查更新 / 有更新”；发现新版本后
-//! 在下方展开更新面板（下载进度、退出并安装、下载失败时在浏览器中下载）。检查、下载、校验与安装在
+//! 应用更新：测试版开关、自动下载更新、检查更新间隔、下载镜像、更新代理、当前版本与“检查更新 / 有更新 /
+//! 重启并更新”；发现新版本后在下方展开更新面板（下载进度、重启并更新、下载失败时在浏览器中下载）。检查、下载、校验与安装在
 //! `crate::updater`，状态是全局的，离开页面后下载继续。
 use super::{SettingsView, card, col, heading, row};
 use crate::updater::{self, Phase};
@@ -56,7 +56,7 @@ impl SettingsView {
     fn update_panel(&self, view: &updater::View, t: &dyn Fn(&str) -> String, language: &snap_core::settings::Language, cx: &mut Context<Self>) -> Div {
         let status = t(match view.phase {
             Phase::Latest => "当前渠道暂无更新",
-            Phase::Ready => "更新已下载并通过校验",
+            Phase::Ready => "更新已就绪",
             Phase::Downloading => "正在下载更新…",
             Phase::Installing => "正在退出并安装…",
             _ => "发现新版本",
@@ -92,12 +92,12 @@ impl SettingsView {
         if matches!(view.phase, Phase::Available | Phase::Error) {
             line = line.child(
                 super::button("update-download", t("下载更新"), super::ButtonKind::Primary, !operating)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| updater::download(cx))),
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| updater::download(cx, false))),
             );
         }
         if view.phase == Phase::Ready {
             line = line.child(
-                super::button("update-install", t("退出并安装"), super::ButtonKind::Primary, !operating)
+                super::button("update-install", t("重启并更新"), super::ButtonKind::Primary, !operating)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| updater::install(cx))),
             );
         }
@@ -123,7 +123,7 @@ impl SettingsView {
             );
         }
         if view.phase == Phase::Ready {
-            panel = panel.child(div().mt(px(8.0)).text_xs().text_color(rgb(col::muted())).child(t("安装会退出应用，请先保存工作并结束录屏。")));
+            panel = panel.child(div().mt(px(8.0)).text_xs().text_color(rgb(col::muted())).child(t("已下载并通过签名校验。安装会重启应用，请先保存工作并结束录屏。")));
         }
         if let Some(error) = &view.error {
             panel = panel.child(
@@ -211,6 +211,10 @@ impl SettingsView {
                 .child(outline("update-release", t("打开发布页")).on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_release(cx))))
                 .child(super::button("update-check", t("检查更新"), super::ButtonKind::Outline, false))
                 .into_any_element()
+        } else if view.ready_to_install() {
+            super::button("update-check", t("重启并更新"), super::ButtonKind::Primary, true)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| updater::install(cx)))
+                .into_any_element()
         } else if has_update {
             dot_button("update-check", t("有更新"), true).into_any_element()
         } else {
@@ -265,6 +269,12 @@ impl SettingsView {
                     t("测试版更新"),
                     None,
                     preview_toggle,
+                ),
+                row(
+                    t("自动下载更新"),
+                    Some(t("发现新版本后在后台下载并校验，完成后一键重启即可更新。")),
+                    self.toggle("update-auto-download", s.auto_download_updates, cx, |s, v| s.auto_download_updates = v)
+                        .into_any_element(),
                 ),
                 row(t("检查更新间隔"), None, interval),
                 row(

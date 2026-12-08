@@ -1,6 +1,8 @@
 //! 应用内更新：启动 10 秒后检查一次，之后按设置的间隔复查（每分钟重读间隔，
-//! 失败 10 分钟后重试）；只提示，不自动下载。发现新版本后读取发布自带的固定清单，下载（镜像优先、断点续传）
-//! 并用编译时注入的公钥校验 minisign 签名，通过后才允许安装。
+//! 失败 10 分钟后重试）。发现新版本后读取发布自带的固定清单，下载（镜像优先、断点续传）
+//! 并用编译时注入的公钥校验 minisign 签名，通过后才允许安装。开启“自动下载更新”（默认）时，发现新版本即在
+//! 后台静默下载并校验，完成后设置窗口显示“重启并更新”，一键安装；后台下载失败不打扰，回到“发现新版本”
+//! 等下次复查重试。校验通过的包缓存在临时目录，重启应用后再次发现同一版本时直接复用（仍重新校验签名）。
 //!
 //! 分发形式：程序目录有 NSIS 卸载程序（`uninstall.exe`）即安装版，运行同一清单目标
 //! `windows-x86_64-nsis` 的安装器（`/P /UPDATE /R`，与 updater 插件被动模式一致，装完重启）；否则为独立 EXE，
@@ -167,6 +169,10 @@ impl View {
     pub fn has_update(&self) -> bool {
         self.version.is_some() && self.supported && self.configured
     }
+    /// 更新包已下载并校验，可一键重启安装。
+    pub fn ready_to_install(&self) -> bool {
+        self.has_update() && self.phase == Phase::Ready
+    }
 }
 
 #[derive(Default)]
@@ -297,7 +303,8 @@ pub fn check(cx: &mut App, background: bool, done: impl FnOnce(bool) + 'static) 
         let _ = cx.update(|cx| {
             match result {
                 Ok(package) => {
-                    if package.is_some() {
+                    let found = package.is_some();
+                    if found {
                         log::info!("event=gpui.update_available");
                     }
                     with_session(cx, |s| {
@@ -312,6 +319,9 @@ pub fn check(cx: &mut App, background: bool, done: impl FnOnce(bool) + 'static) 
                             ..Default::default()
                         }
                     });
+                    if found && crate::shell::settings(cx).auto_download_updates {
+                        download(cx, true);
+                    }
                 }
                 Err(error) => {
                     crate::logging::event("gpui.update_check_failed").message(&error).warn();
@@ -329,10 +339,13 @@ pub fn check(cx: &mut App, background: bool, done: impl FnOnce(bool) + 'static) 
     .detach();
 }
 
-/// 下载并校验安装包；下载期间每半秒刷新窗口显示进度。
-pub fn download(cx: &mut App) {
+/// 下载并校验安装包；下载期间每半秒刷新窗口显示进度。`background` 为发现新版本后的自动下载：
+/// 失败时只记日志，回到“发现新版本”，由用户手动重试或等下次复查。
+pub fn download(cx: &mut App, background: bool) {
     if let Err(error) = ready() {
-        with_session(cx, |s| s.error = Some(error));
+        if !background {
+            with_session(cx, |s| s.error = Some(error));
+        }
         return;
     }
     let include_preview = preview(cx);
@@ -347,6 +360,10 @@ pub fn download(cx: &mut App) {
             return;
         };
         let package = s.package.clone().filter(|_| s.preview == include_preview);
+        if background && (package.is_none() || s.phase != Phase::Available) {
+            busy.store(false, Ordering::SeqCst);
+            return;
+        }
         let Some(package) = package else {
             s.error = Some("请先检查更新。".into());
             busy.store(false, Ordering::SeqCst);
@@ -365,6 +382,9 @@ pub fn download(cx: &mut App) {
     let network = crate::shell::settings(cx).update_network;
     let progress = session.clone();
     let work = cx.background_executor().spawn(async move {
+        if let Some(bytes) = cached(&package) {
+            return Ok(bytes);
+        }
         let network = Network::from_settings(&network)?;
         let client = network.client(None)?;
         let routes = network.routes(&package.url);
@@ -382,6 +402,7 @@ pub fn download(cx: &mut App) {
         ))??;
         // 镜像与直连下载的字节一样不受信任：必须通过签名与版本校验才保存。
         package::verify(&bytes, &package.signature, PUBLIC_KEY, &package.version)?;
+        store(&package, &bytes);
         Ok::<_, String>(bytes)
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -399,14 +420,18 @@ pub fn download(cx: &mut App) {
         let _ = cx.update(|cx| {
             with_session(cx, |s| match result {
                 Ok(bytes) => {
-                    log::info!("event=gpui.update_downloaded bytes={}", bytes.len());
+                    log::info!("event=gpui.update_downloaded bytes={} background={background}", bytes.len());
                     s.bytes = Some(Arc::new(bytes));
                     s.phase = Phase::Ready;
                 }
                 Err(error) => {
                     crate::logging::event("gpui.update_download_failed").message(&error).warn();
-                    s.phase = Phase::Error;
-                    s.error = Some(error);
+                    if background {
+                        s.phase = Phase::Available;
+                    } else {
+                        s.phase = Phase::Error;
+                        s.error = Some(error);
+                    }
                 }
             })
         });
@@ -414,7 +439,59 @@ pub fn download(cx: &mut App) {
     .detach();
 }
 
-/// 退出并安装。截图、滚动截图或录屏进行中时拒绝，避免安装器直接终止它们。
+/// 已校验更新包的缓存目录（临时目录下，系统清理也无妨：缺失时重新下载）。
+fn cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("snap-desk-update-cache")
+}
+
+/// 缓存文件名取自清单地址的最后一段（只允许普通文件名），前缀版本号避免同名覆盖。
+fn cache_file(package: &Package) -> Option<std::path::PathBuf> {
+    let name = package
+        .url
+        .path_segments()?
+        .next_back()
+        .filter(|n| !n.is_empty() && !n.contains(['\\', '/', ':']) && !n.starts_with('.'))?;
+    Some(cache_dir().join(format!("{}-{name}", package.version)))
+}
+
+/// 之前下载并校验过的同版本更新包；缓存可能被改动，必须重新通过签名与版本校验。
+fn cached(package: &Package) -> Option<Vec<u8>> {
+    let path = cache_file(package)?;
+    let bytes = std::fs::read(&path).ok()?;
+    match package::verify(&bytes, &package.signature, PUBLIC_KEY, &package.version) {
+        Ok(()) => {
+            log::info!("event=gpui.update_cache_hit bytes={}", bytes.len());
+            Some(bytes)
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// 保存校验通过的更新包并删除旧版本的缓存；写入失败只影响下次是否需要重新下载。
+fn store(package: &Package, bytes: &[u8]) {
+    let Some(path) = cache_file(package) else { return };
+    let directory = cache_dir();
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            if entry.path() != path {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let partial = path.with_extension("partial");
+    let written = std::fs::create_dir_all(&directory)
+        .and_then(|_| std::fs::write(&partial, bytes))
+        .and_then(|_| std::fs::rename(&partial, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&partial);
+        log::warn!("event=gpui.update_cache_failed error={error}");
+    }
+}
+
+/// 重启并安装。截图、滚动截图或录屏进行中时拒绝，避免安装器直接终止它们。
 pub fn install(cx: &mut App) {
     if let Err(error) = ready() {
         with_session(cx, |s| s.error = Some(error));
