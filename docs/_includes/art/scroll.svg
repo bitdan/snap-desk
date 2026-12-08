@@ -1,0 +1,17 @@
+<svg class="art feature-art" viewBox="0 0 320 200" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="f-scroll-sh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity=".16"/></filter><linearGradient id="f-scroll-ph" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8ec5ff"/><stop offset="1" stop-color="#d9ecff"/></linearGradient></defs>
+  <rect x="116" y="14" width="104" height="186" rx="10" class="a-win" filter="url(#f-scroll-sh)"/>
+  <rect x="126" y="26" width="60" height="7" rx="3.5" class="a-ink" opacity=".75"/>
+  <rect x="126" y="42" width="84" height="5" rx="2.5" class="a-line2"/><rect x="126" y="53" width="70" height="5" rx="2.5" class="a-line2"/>
+  <rect x="126" y="64" width="84" height="40" rx="5" fill="url(#f-scroll-ph)"/>
+  <rect x="126" y="112" width="84" height="5" rx="2.5" class="a-line2"/><rect x="126" y="123" width="62" height="5" rx="2.5" class="a-line2"/><rect x="126" y="134" width="78" height="5" rx="2.5" class="a-line2"/><rect x="126" y="145" width="50" height="5" rx="2.5" class="a-line2"/>
+  <rect x="126" y="160" width="84" height="30" rx="5" class="a-line"/>
+  <path d="M112 86h112M112 140h112" class="a-accent-line" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <rect x="110" y="86" width="116" height="54" rx="4" fill="none" class="a-accent-line" stroke-width="1.8"/>
+  <rect x="238" y="30" width="6" height="150" rx="3" class="a-line"/>
+  <rect x="238" y="70" width="6" height="44" rx="3" class="a-accent"/>
+  <path d="M241 128v28M234 149l7 8 7-8" fill="none" class="a-accent-line" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="40" y="40" width="52" height="130" rx="7" class="a-win" filter="url(#f-scroll-sh)"/>
+  <rect x="47" y="47" width="38" height="20" rx="3" fill="url(#f-scroll-ph)"/>
+  <rect x="47" y="74" width="38" height="4" rx="2.0" class="a-line2"/><rect x="47" y="84" width="30" height="4" rx="2.0" class="a-line2"/><rect x="47" y="94" width="36" height="4" rx="2.0" class="a-line2"/><rect x="47" y="104" width="26" height="4" rx="2.0" class="a-line2"/><rect x="47" y="114" width="38" height="4" rx="2.0" class="a-line2"/><rect x="47" y="124" width="32" height="4" rx="2.0" class="a-line2"/><rect x="47" y="134" width="22" height="4" rx="2.0" class="a-line2"/><rect x="47" y="144" width="34" height="4" rx="2.0" class="a-line2"/>
+</svg>

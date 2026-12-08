@@ -1,30 +1,41 @@
-/* 使用手册：macOS 文档风格。左侧浅灰来源列表（独立滚动、吸顶），右侧正文控制在易读宽度。 */
+/* 使用手册：简洁文档风格。白底侧边栏（独立滚动、吸顶），当前页下列出本页小节；正文控制在易读宽度。 */
 .skip { position: absolute; left: -9999px; top: 8px; z-index: 20; padding: 8px 12px; border-radius: 8px; background: var(--ink); color: var(--bg); font-size: 13px; }
 .skip:focus { left: 12px; }
 .bar nav a[aria-current="page"] { color: var(--ink); font-weight: 500; }
-.guide-page .bar .container, .guide-page footer .container { width: auto; margin-inline: 28px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand-sub { padding-left: 12px; border-left: 1px solid var(--rule-strong); color: var(--muted); font-size: 15px; text-decoration: none; }
+.brand-sub:hover { color: var(--ink); }
+.guide-page .bar nav .mlink:not(.plain) { padding: 6px 16px; border-radius: 8px; background: var(--ink); color: var(--bg); }
+.guide-page .bar nav .mlink:not(.plain):hover { background: color-mix(in srgb, var(--ink) 82%, var(--bg)); }
 
-.guide { display: grid; grid-template-columns: 272px minmax(0, 1fr); align-items: start; }
+.guide { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 56px; align-items: start; width: min(100% - 80px, 1120px); margin-inline: auto; }
 
 /* 目录：吸在顶栏下方，高度等于视口剩余部分，内容超出时自己滚动，不带动正文 */
-.guide-side { position: sticky; top: var(--bar-h); height: calc(100vh - var(--bar-h)); height: calc(100dvh - var(--bar-h)); overflow-y: auto; overscroll-behavior: contain; padding: 24px 14px 40px; background: var(--bg-alt); border-right: 1px solid var(--rule); scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
-.guide-group { margin: 22px 10px 6px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .01em; }
+.guide-side { position: sticky; top: var(--bar-h); height: calc(100vh - var(--bar-h)); height: calc(100dvh - var(--bar-h)); overflow-y: auto; overscroll-behavior: contain; padding: 40px 12px 48px 0; scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
+.guide-group { margin: 26px 0 6px; padding-left: 8px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
 .guide-group:first-child { margin-top: 0; }
 .guide-side ul { list-style: none; margin: 0; padding: 0; }
-.guide-side li + li { margin-top: 1px; }
-.guide-side li a { display: block; padding: 6px 10px; border-radius: 7px; color: var(--ink); font-size: 14px; line-height: 1.4; text-decoration: none; }
-.guide-side li a:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
-.guide-side li a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.guide-side li a { display: block; padding: 5px 8px; border-radius: 6px; color: color-mix(in srgb, var(--ink) 82%, var(--bg)); font-size: 14px; line-height: 1.45; text-decoration: none; }
+.guide-side li a:hover { color: var(--ink); background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.guide-side li a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+.guide-side .toc { margin: 2px 0 8px; }
+.guide-side .toc a { padding: 4px 8px 4px 20px; color: var(--muted); font-size: 13px; }
+.guide-side .toc a.is-active { color: var(--ink); font-weight: 500; }
 
 /* 正文 */
-.guide-body { min-width: 0; width: 100%; max-width: calc(760px + 2 * 64px); margin-inline: auto; padding: 48px 64px 0; }
-.prose h1 { margin: 0; font-size: clamp(32px, 3.6vw, 42px); line-height: 1.15; letter-spacing: -.03em; }
-.guide-lead { margin: 14px 0 0; color: var(--muted); font-size: 19px; line-height: 1.6; }
-.prose h2 { margin: 52px 0 14px; padding-top: 28px; border-top: 1px solid var(--rule); font-size: 26px; line-height: 1.25; letter-spacing: -.02em; }
+.guide-body { min-width: 0; max-width: 780px; padding: 40px 0 0; }
+.crumb { margin: 0 0 10px; color: var(--muted); font-size: 13.5px; }
+.prose h1 { margin: 0; font-size: clamp(34px, 4vw, 48px); line-height: 1.12; letter-spacing: -.035em; }
+.guide-lead { margin: 16px 0 0; color: color-mix(in srgb, var(--ink) 75%, var(--bg)); font-size: 19px; line-height: 1.65; }
+.prose h2 { margin: 56px 0 14px; font-size: 26px; line-height: 1.25; letter-spacing: -.02em; }
 .prose h3 { margin: 32px 0 10px; font-size: 19px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em; }
 .prose p, .prose li { font-size: 16px; line-height: 1.75; }
 .prose p { margin: 14px 0; }
 .prose ul, .prose ol { margin: 14px 0; padding-left: 1.4em; }
+/* 有序列表：圆圈序号，像步骤 */
+.prose ol { list-style: none; padding-left: 0; counter-reset: step; }
+.prose ol > li { position: relative; padding-left: 2.3em; counter-increment: step; }
+.prose ol > li::before { content: counter(step); position: absolute; left: 0; top: .28em; display: grid; place-items: center; width: 1.55em; height: 1.55em; border: 1px solid var(--rule-strong); border-radius: 50%; color: var(--ink); font-size: 12px; font-weight: 600; line-height: 1; }
 .prose li + li { margin-top: 6px; }
 .prose li::marker { color: var(--muted); }
 .prose a { color: var(--accent); text-decoration: none; }
@@ -40,7 +51,7 @@
 kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--surface); box-shadow: 0 1px 0 var(--rule-strong); color: var(--ink); font: 500 .82em/1.5 var(--sans); text-align: center; white-space: nowrap; }
 
 /* 表格：圆角容器，表头浅灰 */
-.prose table { display: block; width: 100%; overflow-x: auto; margin: 22px 0; border: 1px solid var(--rule); border-radius: 12px; border-collapse: separate; border-spacing: 0; font-size: 14.5px; }
+.prose table { width: 100%; margin: 22px 0; border: 1px solid var(--rule); border-radius: 12px; border-collapse: separate; border-spacing: 0; font-size: 14.5px; }
 .prose th, .prose td { padding: 11px 16px; text-align: left; vertical-align: top; border-top: 1px solid var(--rule); line-height: 1.6; }
 .prose thead th { border-top: 0; background: var(--bg-alt); color: var(--muted); font-size: 13px; font-weight: 600; }
 .prose td:first-child { white-space: nowrap; }
@@ -73,21 +84,22 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border: 1px sol
 
 /* 窄屏：目录变成吸在顶栏下的横向滚动条，所有页面都能一次滑到 */
 @media (max-width: 860px) {
-  .guide { grid-template-columns: minmax(0, 1fr); }
-  .guide-side { z-index: 5; height: auto; overflow-x: auto; overflow-y: hidden; padding: 8px 16px; border-right: 0; border-bottom: 1px solid var(--rule); background: color-mix(in srgb, var(--bg-alt) 88%, transparent); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); scrollbar-width: none; }
+  .guide { grid-template-columns: minmax(0, 1fr); gap: 0; width: auto; }
+  .prose table { display: block; overflow-x: auto; }
+  .guide-side { z-index: 5; height: auto; overflow-x: auto; overflow-y: hidden; padding: 8px 16px; border-bottom: 1px solid var(--rule); background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); scrollbar-width: none; }
   .guide-side nav { display: flex; gap: 4px; width: max-content; }
   .guide-side ul { display: flex; gap: 4px; }
   .guide-side li + li { margin-top: 0; }
   .guide-group { display: none; }
   .guide-side li a { padding: 6px 12px; border-radius: 980px; white-space: nowrap; font-size: 13.5px; }
+  .guide-side li a[aria-current="page"] { background: var(--ink); color: var(--bg); }
+  .guide-side .toc { display: none; }
   html { scroll-padding-top: calc(var(--bar-h) + 64px); }
   .guide-body { padding: 28px 24px 0; }
   .cards { grid-template-columns: 1fr; }
-  .guide-page .bar .container, .guide-page footer .container { margin-inline: 24px; }
 }
 @media (max-width: 600px) {
   .guide-body { padding: 24px 16px 0; }
-  .guide-page .bar .container, .guide-page footer .container { margin-inline: 16px; }
   .prose table { font-size: 13.5px; }
   .prose th, .prose td { padding: 10px 12px; }
   .prose td:first-child { white-space: normal; min-width: 4.5em; }

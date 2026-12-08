@@ -1,0 +1,17 @@
+<svg class="art feature-art" viewBox="0 0 320 200" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="f-record-sh" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity=".16"/></filter></defs>
+  <rect x="40" y="40" width="240" height="146" rx="9" class="a-win" filter="url(#f-record-sh)"/>
+  <path d="M40 49a9 9 0 0 1 9-9h222a9 9 0 0 1 9 9v12H40z" class="a-chrome"/><circle cx="52" cy="50" r="3.5" fill="#ff5f57"/><circle cx="63" cy="50" r="3.5" fill="#febc2e"/><circle cx="74" cy="50" r="3.5" fill="#28c840"/>
+  <rect x="56" y="74" width="100" height="5" rx="2.5" class="a-line2"/><rect x="56" y="85" width="150" height="5" rx="2.5" class="a-line2"/>
+  <rect x="56" y="98" width="120" height="72" rx="6" class="a-line"/>
+  <path d="M106 122v24l20-12z" class="a-win"/>
+  <rect x="190" y="100" width="72" height="5" rx="2.5" class="a-line2"/><rect x="190" y="111" width="60" height="5" rx="2.5" class="a-line2"/><rect x="190" y="122" width="76" height="5" rx="2.5" class="a-line2"/><rect x="190" y="133" width="52" height="5" rx="2.5" class="a-line2"/><rect x="190" y="144" width="64" height="5" rx="2.5" class="a-line2"/>
+  <rect x="40" y="40" width="240" height="146" rx="9" fill="none" stroke="#ff3b30" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <circle cx="236" cy="150" r="14" fill="#0a84ff" opacity=".18"/><circle cx="236" cy="150" r="7" fill="#0a84ff" opacity=".3"/>
+  <path d="M234 146l12 6-5 1.5 3 5-2.5 1.2-3-5-4 3z" fill="#1d1d1f" stroke="#fff" stroke-width="1"/>
+  <rect x="108" y="12" width="104" height="24" rx="12" fill="#1d1d1f" filter="url(#f-record-sh)"/>
+  <circle cx="122" cy="24" r="4.5" fill="#ff3b30"/>
+  <text x="146" y="28" text-anchor="middle" class="a-mini" style="fill:#fff">00:12</text>
+  <rect x="172" y="19" width="3" height="10" rx="1" fill="#fff"/><rect x="178" y="19" width="3" height="10" rx="1" fill="#fff"/>
+  <rect x="190" y="19" width="10" height="10" rx="2.5" fill="#ff3b30"/>
+</svg>

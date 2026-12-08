@@ -1,0 +1,119 @@
+<svg class="art hero-art" viewBox="0 0 640 500" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="hero-wall" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" class="s-wall1"/><stop offset="1" class="s-wall2"/>
+    </linearGradient>
+    <linearGradient id="hero-photo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8ec5ff"/><stop offset="1" stop-color="#d9ecff"/>
+    </linearGradient>
+    <linearGradient id="hero-icon-a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4da3ff"/><stop offset="1" stop-color="#0a6cff"/></linearGradient>
+    <linearGradient id="hero-icon-b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5fd47a"/><stop offset="1" stop-color="#28a745"/></linearGradient>
+    <linearGradient id="hero-icon-c" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb340"/><stop offset="1" stop-color="#ff8a00"/></linearGradient>
+    <linearGradient id="hero-icon-d" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8c86ff"/><stop offset="1" stop-color="#5b4fe0"/></linearGradient>
+    <linearGradient id="hero-icon-e" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9a9aa1"/><stop offset="1" stop-color="#6e6e75"/></linearGradient>
+    <filter id="hero-shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000" flood-opacity=".18"/></filter>
+    <filter id="hero-shadow-s" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity=".16"/></filter>
+    <clipPath id="hero-clip"><rect width="640" height="500" rx="24"/></clipPath>
+    <clipPath id="hero-photo-clip"><rect x="198" y="160" width="280" height="118" rx="8"/></clipPath>
+    <clipPath id="hero-pin-clip"><rect x="494" y="222" width="112" height="70" rx="6"/></clipPath>
+  </defs>
+  <g clip-path="url(#hero-clip)">
+    <!-- 桌面壁纸与菜单栏 -->
+    <rect width="640" height="500" fill="url(#hero-wall)"/>
+    <circle cx="560" cy="80" r="160" fill="#fff" opacity=".12"/>
+    <rect width="640" height="26" class="a-glass"/>
+    <rect x="18" y="9" width="10" height="9" rx="2.5" class="a-ink" opacity=".75"/>
+    <rect x="40" y="10" width="38" height="7" rx="3.5" class="a-ink" opacity=".7"/>
+    <rect x="88" y="10" width="26" height="7" rx="3.5" class="a-ink" opacity=".4"/>
+    <rect x="124" y="10" width="26" height="7" rx="3.5" class="a-ink" opacity=".4"/>
+    <rect x="160" y="10" width="34" height="7" rx="3.5" class="a-ink" opacity=".4"/>
+    <rect x="512" y="5" width="20" height="17" rx="5" class="a-accent-soft"/>
+    <path d="M517 12V9h3M524 9h3v3M527 15v3h-3M520 18h-3v-3" class="a-accent-line" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+    <rect x="544" y="10" width="20" height="7" rx="3.5" class="a-ink" opacity=".4"/>
+    <rect x="574" y="10" width="48" height="7" rx="3.5" class="a-ink" opacity=".55"/>
+
+    <!-- 主窗口 -->
+    <g filter="url(#hero-shadow)">
+      <rect x="48" y="62" width="452" height="318" rx="12" class="a-win"/>
+    </g>
+    <path d="M48 74a12 12 0 0 1 12-12h428a12 12 0 0 1 12 12v24H48z" class="a-chrome"/>
+    <path d="M48 98v270a12 12 0 0 0 12 12h116V98z" class="a-side"/>
+    <line x1="48" y1="98.5" x2="500" y2="98.5" class="a-hair"/>
+    <circle cx="68" cy="80" r="6" fill="#ff5f57"/><circle cx="88" cy="80" r="6" fill="#febc2e"/><circle cx="108" cy="80" r="6" fill="#28c840"/>
+    <rect x="252" y="76" width="84" height="8" rx="4" class="a-line2"/>
+    <!-- 侧边栏 -->
+    <rect x="58" y="112" width="108" height="20" rx="6" class="a-accent-soft"/>
+    <rect x="66" y="118" width="8" height="8" rx="2" class="a-accent"/><rect x="80" y="119" width="50" height="6" rx="3" class="a-accent"/>
+    <rect x="66" y="144" width="8" height="8" rx="2" class="a-line2"/><rect x="80" y="145" width="58" height="6" rx="3" class="a-line2"/>
+    <rect x="66" y="168" width="8" height="8" rx="2" class="a-line2"/><rect x="80" y="169" width="44" height="6" rx="3" class="a-line2"/>
+    <rect x="66" y="192" width="8" height="8" rx="2" class="a-line2"/><rect x="80" y="193" width="64" height="6" rx="3" class="a-line2"/>
+    <rect x="66" y="230" width="34" height="5" rx="2.5" class="a-line"/>
+    <rect x="66" y="248" width="8" height="8" rx="2" class="a-line2"/><rect x="80" y="249" width="52" height="6" rx="3" class="a-line2"/>
+    <rect x="66" y="272" width="8" height="8" rx="2" class="a-line2"/><rect x="80" y="273" width="40" height="6" rx="3" class="a-line2"/>
+    <!-- 正文：一张图片和几行文字 -->
+    <rect x="198" y="116" width="120" height="10" rx="5" class="a-ink" opacity=".8"/>
+    <rect x="198" y="136" width="200" height="6" rx="3" class="a-line2"/>
+    <rect x="198" y="160" width="280" height="118" rx="8" fill="url(#hero-photo)"/>
+    <circle cx="300" cy="186" r="11" fill="#fff" opacity=".85"/>
+    <g clip-path="url(#hero-photo-clip)">
+      <path d="M198 252l52-42 38 28 30-20 52 38 32-22 76 40V290H198z" fill="#3d8bff" opacity=".55"/>
+      <path d="M198 266l70-32 50 24 40-16 120 30V290H198z" fill="#1f6fe0" opacity=".6"/>
+    </g>
+    <rect x="198" y="296" width="270" height="6" rx="3" class="a-line2"/>
+    <rect x="198" y="312" width="240" height="6" rx="3" class="a-line2"/>
+    <rect x="198" y="328" width="190" height="6" rx="3" class="a-line2"/>
+    <rect x="198" y="344" width="226" height="6" rx="3" class="a-line2"/>
+
+    <!-- 截图状态：选区外压暗 -->
+    <path d="M0 26h640v474H0zM232 146v176h236V146z" fill="#000" opacity=".16" fill-rule="evenodd"/>
+    <rect x="232" y="146" width="236" height="176" fill="none" class="a-accent-line" stroke-width="1.6"/>
+    <g class="a-handle" stroke-width="1.4">
+      <rect x="228.5" y="142.5" width="7" height="7" rx="1.5"/><rect x="346.5" y="142.5" width="7" height="7" rx="1.5"/><rect x="464.5" y="142.5" width="7" height="7" rx="1.5"/>
+      <rect x="228.5" y="230.5" width="7" height="7" rx="1.5"/><rect x="464.5" y="230.5" width="7" height="7" rx="1.5"/>
+      <rect x="228.5" y="318.5" width="7" height="7" rx="1.5"/><rect x="346.5" y="318.5" width="7" height="7" rx="1.5"/><rect x="464.5" y="318.5" width="7" height="7" rx="1.5"/>
+    </g>
+    <rect x="232" y="122" width="86" height="18" rx="5" class="a-accent"/>
+    <text x="275" y="135" text-anchor="middle" class="a-tag">1280 × 720</text>
+    <!-- 标注：高亮、箭头、序号 -->
+    <rect x="240" y="292" width="150" height="14" rx="3" fill="#ffd60a" opacity=".55"/>
+    <path d="M262 282C300 270 330 246 366 210" fill="none" stroke="#ff3b30" stroke-width="4" stroke-linecap="round"/>
+    <path d="M348 208l20-1-3 20" fill="none" stroke="#ff3b30" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="430" cy="176" r="12" fill="#ff3b30"/>
+    <text x="430" y="181" text-anchor="middle" class="a-num">1</text>
+    <!-- 选区下方的工具栏 -->
+    <g filter="url(#hero-shadow-s)"><rect x="236" y="334" width="228" height="38" rx="11" class="a-win"/></g>
+    <g fill="none" class="a-icon" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="250" y="346" width="13" height="13" rx="2.5"/>
+      <path d="M314 346h12M320 346v13"/>
+      <path d="M340 358l2-6 8-8 4 4-8 8z"/>
+      <path d="M394 346v9M389 351l5 5 5-5M388 359h12"/>
+    </g>
+    <rect x="276" y="342" width="22" height="22" rx="6" class="a-accent-soft"/>
+    <path d="M293 346l-10 12M287 346h6v6" fill="none" class="a-accent-line" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="374" y1="344" x2="374" y2="362" class="a-hair"/>
+    <rect x="416" y="341" width="36" height="24" rx="7" class="a-accent"/>
+    <path d="M427 353l5 5 9-10" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- 贴在桌面上的图片 -->
+    <g filter="url(#hero-shadow)">
+      <rect x="486" y="214" width="128" height="104" rx="10" class="a-win"/>
+    </g>
+    <rect x="494" y="222" width="112" height="70" rx="6" fill="url(#hero-photo)"/>
+    <path d="M494 276l30-22 22 16 18-12 42 28V300H494z" fill="#1f6fe0" opacity=".55" clip-path="url(#hero-pin-clip)"/>
+    <rect x="498" y="300" width="40" height="5" rx="2.5" class="a-line2"/>
+    <rect x="566" y="298" width="36" height="9" rx="4.5" class="a-line"/>
+    <rect x="566" y="298" width="22" height="9" rx="4.5" class="a-accent"/>
+    <circle cx="606" cy="222" r="9" class="a-accent"/>
+    <path d="M603 219h6M604 219v3l-2 3h8l-2-3v-3M606 225v3" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- 程序坞 -->
+    <rect x="186" y="420" width="268" height="58" rx="18" class="a-glass" stroke="rgba(255,255,255,.35)"/>
+    <rect x="198" y="429" width="40" height="40" rx="10" fill="url(#hero-icon-e)"/>
+    <rect x="248" y="429" width="40" height="40" rx="10" fill="url(#hero-icon-b)"/>
+    <rect x="298" y="429" width="40" height="40" rx="10" fill="url(#hero-icon-a)"/>
+    <path d="M308 443v-4a2 2 0 0 1 2-2h4M324 437h4a2 2 0 0 1 2 2v4M330 455v4a2 2 0 0 1-2 2h-4M314 461h-4a2 2 0 0 1-2-2v-4" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="318" cy="474" r="2" class="a-ink" opacity=".6"/>
+    <rect x="348" y="429" width="40" height="40" rx="10" fill="url(#hero-icon-c)"/>
+    <rect x="398" y="429" width="40" height="40" rx="10" fill="url(#hero-icon-d)"/>
+  </g>
+</svg>
