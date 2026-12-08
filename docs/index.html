@@ -51,18 +51,18 @@
         </div>
         <p class="meta">Windows · macOS · Linux　/　GPL-3.0　/　截图与录屏在本机完成</p>
       </div>
-      <figure class="hero-shot"><picture><source srcset="assets/screenshots/main-dark.png" media="(prefers-color-scheme: dark)"><img src="assets/screenshots/main-light.png" width="836" height="619" alt="Snap Desk 主界面：截图设置页" fetchpriority="high"></picture></figure>
+      {% include art/hero.svg %}
     </section>
 
     <section class="container" id="features">
       <div class="plaque"><h2>主要功能</h2><p>从截下一张图到把它用出去，中间的每一步都在同一个应用里。</p></div>
       <div class="exhibits">
-        <article class="exhibit"><span class="app-icon blue" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M9 15l6-6M10.5 9H15v4.5"/></svg></span><h3>截图与标注</h3><p>区域、全屏与窗口截图；箭头、文字、马赛克、模糊、序号等标注工具，支持 PNG、JPEG、WebP 导出。</p></article>
-        <article class="exhibit"><span class="app-icon green" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M12 8v7M9.5 12.5 12 15l2.5-2.5"/></svg></span><h3>滚动截图</h3><p>纵向或横向连续滚动，自动拼接与实时预览，完成后自动裁掉两端空白，导出长图。</p></article>
-        <article class="exhibit"><span class="app-icon orange" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M9 3h6M10 3v5l-3 4v2h10v-2l-3-4V3M12 14v7"/></svg></span><h3>桌面贴图</h3><p>将截图、图片或剪贴板内容固定在桌面，支持置顶、透明度、缩放与继续标注；画中画实时显示一个窗口或一块屏幕区域。</p></article>
-        <article class="exhibit"><span class="app-icon red" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="3" y="5" width="18" height="12" rx="2"/><circle cx="12" cy="11" r="2.6" fill="currentColor" stroke="none"/><path d="M9 21h6M12 17v4"/></svg></span><h3>录屏</h3><p>录制区域、窗口或显示器为 MP4 / GIF，支持暂停恢复、实时标注与系统音频及麦克风；录完在编辑窗口加上点击缩放、光标、背景圆角和键鼠特效再导出。</p></article>
-        <article class="exhibit"><span class="app-icon indigo" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M8 10h8M8 14h5"/></svg></span><h3>识别与翻译</h3><p>可选择 PaddleOCR、Windows OCR、Apple Vision 等离线引擎，或自行配置在线识别及翻译 API；截图翻译把译文直接画回原文位置。</p></article>
-        <article class="exhibit"><span class="app-icon teal" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/><path d="M9 11h6M9 15h4"/></svg></span><h3>剪贴板历史</h3><p>保存文本、图片与文件路径历史，提供分类、搜索、收藏、预览与导出。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/capture.svg %}</div><h3>截图与标注</h3><p>区域、全屏与窗口截图；箭头、文字、马赛克、模糊、序号等标注工具，支持 PNG、JPEG、WebP 导出。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/scroll.svg %}</div><h3>滚动截图</h3><p>纵向或横向连续滚动，自动拼接与实时预览，完成后自动裁掉两端空白，导出长图。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/pin.svg %}</div><h3>桌面贴图</h3><p>将截图、图片或剪贴板内容固定在桌面，支持置顶、透明度、缩放与继续标注；画中画实时显示一个窗口或一块屏幕区域。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/record.svg %}</div><h3>录屏</h3><p>录制区域、窗口或显示器为 MP4 / GIF，支持暂停恢复、实时标注与系统音频及麦克风；录完在编辑窗口加上点击缩放、光标、背景圆角和键鼠特效再导出。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>识别与翻译</h3><p>可选择 PaddleOCR、Windows OCR、Apple Vision 等离线引擎，或自行配置在线识别及翻译 API；截图翻译把译文直接画回原文位置。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/clipboard.svg %}</div><h3>剪贴板历史</h3><p>保存文本、图片与文件路径历史，提供分类、搜索、收藏、预览与导出。</p></article>
       </div>
     </section>
 
@@ -116,7 +116,6 @@
 
     <section class="container closing">
       <h2>免费开源，<br>装上就能用。</h2>
-      <p>不用注册账号，也没有订阅。截图、录屏和剪贴板历史只在本机处理和保存，源码以 <span class="nowrap">GPL-3.0</span> 许可公开在 GitHub。</p>
       <div class="links">
         <a class="mlink " href="#download">前往下载<span class="arrow" aria-hidden="true">→</span></a>
         <a class="mlink " href="https://bitdan.github.io/snap-desk/guide/">使用手册</a>

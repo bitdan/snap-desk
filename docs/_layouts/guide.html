@@ -22,7 +22,7 @@
   <a class="skip" href="#content">跳到正文</a>
   <header class="bar">
     <div class="container bar-inner">
-      <a class="wordmark" href="{{ '/' | relative_url }}">Snap Desk</a>
+      <div class="brand"><a class="wordmark" href="{{ '/' | relative_url }}">Snap Desk</a><a class="brand-sub" href="{{ '/guide/' | relative_url }}">使用手册</a></div>
       <nav aria-label="主导航">
         <a class="mlink plain wide" href="{{ '/' | relative_url }}">首页</a>
         <a class="mlink plain wide" href="{{ '/guide/' | relative_url }}" aria-current="page">使用手册</a>
@@ -40,10 +40,13 @@
   {%- for group in site.data.guide -%}
     {%- for item in group.pages -%}
       {%- if found and next == nil -%}{%- assign next = item -%}{%- endif -%}
-      {%- if item.url == page.url -%}{%- assign prev = last -%}{%- assign found = true -%}{%- endif -%}
+      {%- if item.url == page.url -%}{%- assign prev = last -%}{%- assign found = true -%}{%- assign cur_group = group.group -%}{%- endif -%}
       {%- assign last = item -%}
     {%- endfor -%}
   {%- endfor -%}
+
+  {%- comment -%} 从正文的二级标题生成本页小节目录，显示在侧边栏当前页下方。 {%- endcomment -%}
+  {%- assign sections = content | split: '<h2 id="' -%}
 
   <div class="guide">
     <aside class="guide-side">
@@ -52,7 +55,16 @@
         <p class="guide-group">{{ group.group }}</p>
         <ul>
           {%- for item in group.pages %}
-          <li><a href="{{ item.url | relative_url }}"{% if item.url == page.url %} aria-current="page"{% endif %}>{{ item.title }}</a></li>
+          <li><a href="{{ item.url | relative_url }}"{% if item.url == page.url %} aria-current="page"{% endif %}>{{ item.title }}</a>
+            {%- if item.url == page.url and sections.size > 1 %}
+            <ul class="toc">
+              {%- for part in sections offset: 1 %}
+              {%- assign sid = part | split: '"' | first -%}
+              {%- assign stitle = part | split: '</h2>' | first | split: '>' | shift | join: '>' | strip_html | strip %}
+              <li><a href="#{{ sid }}">{{ stitle }}</a></li>
+              {%- endfor %}
+            </ul>
+            {%- endif %}</li>
           {%- endfor %}
         </ul>
         {%- endfor %}
@@ -61,6 +73,7 @@
 
     <main id="content" class="guide-body">
       <article class="prose">
+        {% if cur_group %}<p class="crumb">使用手册 · {{ cur_group }}</p>{% endif %}
         <h1>{{ page.title }}</h1>
         {% if page.lead %}<p class="guide-lead">{{ page.lead }}</p>{% endif %}
         {{ content }}
@@ -90,6 +103,21 @@
       var s = side.getBoundingClientRect(), c = cur.getBoundingClientRect();
       side.scrollTop += c.top - s.top - (s.height - c.height) / 2;
       side.scrollLeft += c.left - s.left - (s.width - c.width) / 2;
+    })();
+    // 滚动正文时高亮侧边栏里对应的小节。
+    (function () {
+      var links = document.querySelectorAll(".toc a");
+      if (!links.length) return;
+      var heads = [], pending = false;
+      links.forEach(function (a) { var h = document.getElementById(decodeURIComponent(a.hash.slice(1))); if (h) heads.push([h, a]); });
+      function update() {
+        pending = false;
+        var cur = null;
+        heads.forEach(function (p) { if (p[0].getBoundingClientRect().top < innerHeight * .3) cur = p[1]; });
+        links.forEach(function (a) { a.classList.toggle("is-active", a === cur); });
+      }
+      addEventListener("scroll", function () { if (!pending) { pending = true; requestAnimationFrame(update); } }, { passive: true });
+      update();
     })();
   </script>
 </body>

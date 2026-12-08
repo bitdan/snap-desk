@@ -50,18 +50,18 @@
         </div>
         <p class="meta">Windows · macOS · Linux　/　GPL-3.0　/　Capture and recording run locally</p>
       </div>
-      <figure class="hero-shot"><picture><source srcset="../assets/screenshots/main-dark.png" media="(prefers-color-scheme: dark)"><img src="../assets/screenshots/main-light.png" width="836" height="619" alt="Snap Desk main window showing capture settings" fetchpriority="high"></picture></figure>
+      {% include art/hero.svg %}
     </section>
 
     <section class="container" id="features">
       <div class="plaque"><h2>Features</h2><p>Everything between taking a screenshot and putting it to use happens in the same app.</p></div>
       <div class="exhibits">
-        <article class="exhibit"><span class="app-icon blue" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M9 15l6-6M10.5 9H15v4.5"/></svg></span><h3>Capture &amp; annotate</h3><p>Capture regions, screens, or windows. Add arrows, text, numbered labels, blur, and mosaic; export PNG, JPEG, or WebP.</p></article>
-        <article class="exhibit"><span class="app-icon green" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M12 8v7M9.5 12.5 12 15l2.5-2.5"/></svg></span><h3>Scrolling capture</h3><p>Stitch vertical or horizontal content as you scroll, even continuously, with a live preview; blank ends are cropped automatically before export.</p></article>
-        <article class="exhibit"><span class="app-icon orange" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M9 3h6M10 3v5l-3 4v2h10v-2l-3-4V3M12 14v7"/></svg></span><h3>Pin to desktop</h3><p>Keep screenshots, images, or clipboard content on top of your desktop; adjust opacity, zoom, or annotations. Picture in Picture shows a window or screen region live.</p></article>
-        <article class="exhibit"><span class="app-icon red" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="3" y="5" width="18" height="12" rx="2"/><circle cx="12" cy="11" r="2.6" fill="currentColor" stroke="none"/><path d="M9 21h6M12 17v4"/></svg></span><h3>Screen recording</h3><p>Record a region, window, or screen to MP4 / GIF with pause/resume, live annotations, and system and microphone audio. Afterwards, add click zoom, a redrawn cursor, backgrounds, and input effects in the editor before exporting.</p></article>
-        <article class="exhibit"><span class="app-icon indigo" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M8 10h8M8 14h5"/></svg></span><h3>OCR &amp; translation</h3><p>Choose offline OCR engines such as PaddleOCR, Windows OCR, or Apple Vision, or configure optional online recognition and translation APIs. Screenshot translation draws the result over the original text.</p></article>
-        <article class="exhibit"><span class="app-icon teal" aria-hidden="true"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3.5" rx="1"/><path d="M9 11h6M9 15h4"/></svg></span><h3>Clipboard history</h3><p>Find text, images, and file paths with categories, search, favorites, preview, and export options.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/capture.svg %}</div><h3>Capture &amp; annotate</h3><p>Capture regions, screens, or windows. Add arrows, text, numbered labels, blur, and mosaic; export PNG, JPEG, or WebP.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/scroll.svg %}</div><h3>Scrolling capture</h3><p>Stitch vertical or horizontal content as you scroll, even continuously, with a live preview; blank ends are cropped automatically before export.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/pin.svg %}</div><h3>Pin to desktop</h3><p>Keep screenshots, images, or clipboard content on top of your desktop; adjust opacity, zoom, or annotations. Picture in Picture shows a window or screen region live.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/record.svg %}</div><h3>Screen recording</h3><p>Record a region, window, or screen to MP4 / GIF with pause/resume, live annotations, and system and microphone audio. Afterwards, add click zoom, a redrawn cursor, backgrounds, and input effects in the editor before exporting.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>OCR &amp; translation</h3><p>Choose offline OCR engines such as PaddleOCR, Windows OCR, or Apple Vision, or configure optional online recognition and translation APIs. Screenshot translation draws the result over the original text.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/clipboard.svg %}</div><h3>Clipboard history</h3><p>Find text, images, and file paths with categories, search, favorites, preview, and export options.</p></article>
       </div>
     </section>
 
@@ -115,7 +115,6 @@
 
     <section class="container closing">
       <h2>Free and open source.<br>Install it and go.</h2>
-      <p>No account to create and no subscription. Screenshots, recordings, and clipboard history are processed and stored on your computer, and the source is on GitHub under <span class="nowrap">GPL-3.0</span>.</p>
       <div class="links">
         <a class="mlink " href="#download">Download<span class="arrow" aria-hidden="true">→</span></a>
         <a class="mlink " href="https://github.com/bitdan/snap-desk/blob/master/README.en.md">Full guide</a>
