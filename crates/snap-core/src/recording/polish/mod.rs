@@ -32,6 +32,11 @@ use std::{
     time::Instant,
 };
 
+/// 导出用的 GPU 设备空闲五分钟后释放；正在导出时只重新计时。返回是否仍持有设备（为 false 时可停止定时检查）。
+pub fn release_idle_gpu() -> bool {
+    gpu::release_idle(gpu::IDLE)
+}
+
 /// 输出画面比例；非原始比例时录制画面居中，两侧或上下露出背景。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1019,6 +1024,7 @@ impl ExportReport {
 /// 解码、合成、编码分三个线程流水线进行，彼此之间各有两三帧的有界队列：最慢的一段决定整体速度，
 /// 内存占用恒定。解码器与编码器的 COM 对象各自只在创建它们的线程上使用。
 /// 合成优先用 GPU（见 [`gpu`]），不可用或任何一帧失败时改用 CPU 合成，导出照常完成。
+/// 导出用的 GPU 设备在导出之间复用，调用方应定期调用 [`release_idle_gpu`] 释放空闲设备。
 pub fn export(
     video: &Path,
     params: &Params,

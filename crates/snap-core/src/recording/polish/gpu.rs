@@ -9,16 +9,49 @@ use crate::recording::surface::SurfacePool;
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// 进程内共享的 GPU 设备：创建一次需要几十到几百毫秒，多次导出复用。
 /// 创建失败后本进程不再尝试（避免每次导出都等一次失败）；设备丢失时丢弃，下次导出重新创建。
+/// 设备常驻约 100 MB 私有内存与同等的 GPU 共享内存（集显实测），空闲 [`IDLE`] 后由 [`release_idle`] 释放。
 enum Shared {
     Untried,
-    Ready(Arc<Context>),
+    /// `idle_since`：最近一次被取用或用完的时间。
+    Ready { context: Arc<Context>, idle_since: Instant },
     Unavailable,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared::Untried);
+
+/// 与 OCR 引擎相同：空闲五分钟后释放设备，下次导出重新创建。
+pub const IDLE: Duration = Duration::from_secs(300);
+
+/// 设备用完（导出结束）时刷新空闲计时。
+fn touch() {
+    if let Shared::Ready { idle_since, .. } = &mut *SHARED.lock().unwrap_or_else(|e| e.into_inner()) {
+        *idle_since = Instant::now();
+    }
+}
+
+/// 设备空闲满 `idle` 且没有导出在用时释放。返回是否仍持有设备，调用方据此决定是否继续定时检查。
+pub fn release_idle(idle: Duration) -> bool {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let Shared::Ready { context, idle_since } = &mut *shared else {
+        return false;
+    };
+    // 导出还拿着设备：从现在重新计时。持锁期间 `context()` 无法再取出新的引用。
+    if Arc::strong_count(context) > 1 {
+        *idle_since = Instant::now();
+        return true;
+    }
+    if idle_since.elapsed() < idle {
+        return true;
+    }
+    // 持锁析构，避免旧设备尚未销毁时又创建新设备。
+    *shared = Shared::Untried;
+    log::info!("event=gpu.released module=gpu reason=idle");
+    false
+}
 
 /// 环境变量 `SNAP_DESK_GPU=0` 关闭 GPU 合成（排查画面问题、对比性能）。
 pub fn enabled() -> bool {
@@ -41,8 +74,9 @@ pub fn adapter_luid(context: &Context) -> Option<i64> {
 /// 取共享设备；不可用时返回原因。
 pub fn context() -> Result<Arc<Context>, String> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Shared::Ready(context) = &*shared {
+    if let Shared::Ready { context, idle_since } = &mut *shared {
         if !context.is_lost() {
+            *idle_since = Instant::now();
             return Ok(Arc::clone(context));
         }
         *shared = Shared::Untried;
@@ -61,7 +95,7 @@ pub fn context() -> Result<Arc<Context>, String> {
                 adapter.backend,
                 adapter.software
             );
-            *shared = Shared::Ready(Arc::clone(&context));
+            *shared = Shared::Ready { context: Arc::clone(&context), idle_since: Instant::now() };
             Ok(context)
         }
         Err(error) => {
@@ -88,6 +122,18 @@ pub struct GpuFrames {
     views: Vec<(f64, f64, f64, f64)>,
     marks: Vec<snap_gpu::Mark>,
     band: Option<KeyBand>,
+    /// 放在最后：字段按声明顺序析构，合成器的纹理先丢弃，再由它回收并刷新空闲计时。
+    _lease: Lease,
+}
+
+/// 导出结束时回收合成器丢下的显存，并从此刻开始计算设备空闲时间。
+struct Lease(Arc<Context>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.reclaim();
+        touch();
+    }
 }
 
 impl GpuFrames {
@@ -101,9 +147,17 @@ impl GpuFrames {
             inner: layout.inner,
             radius: layout.radius,
         };
+        let lease = Lease(Arc::clone(&context));
         let compositor = snap_gpu::Compositor::new(context, &scene).map_err(|e| e.to_string())?;
         COPIES.gpu_upload(composer.base().len());
-        Ok(Self { compositor, canvas: layout.canvas, views: Vec::with_capacity(8), marks: Vec::with_capacity(64), band: None })
+        Ok(Self {
+            compositor,
+            canvas: layout.canvas,
+            views: Vec::with_capacity(8),
+            marks: Vec::with_capacity(64),
+            band: None,
+            _lease: lease,
+        })
     }
 
     pub fn supports_nv12(&self) -> bool {
@@ -387,6 +441,22 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// 共享设备在用时不释放，只重新计时；用完后可以释放，之后再取会重新创建。
+    /// 其他测试可能同时用着共享设备，所以释放后只检查能否再次取得可用的设备。
+    #[test]
+    fn shared_device_is_kept_while_in_use_and_recreated_after_release() {
+        let Ok(held) = context() else {
+            eprintln!("跳过 GPU 测试：没有硬件适配器");
+            return;
+        };
+        assert!(release_idle(Duration::ZERO), "导出还拿着设备时不能释放");
+        assert!(Arc::ptr_eq(&held, &context().unwrap()), "未释放时复用同一设备");
+        drop(held);
+        release_idle(Duration::ZERO);
+        let again = context().expect("释放后重新创建设备");
+        assert!(!again.is_lost());
     }
 
     fn pattern(width: u32, height: u32) -> BgraImage {

@@ -159,6 +159,12 @@ impl Context {
         self.dmabuf
     }
 
+    /// 等已提交的工作完成，并真正销毁已经丢弃的纹理与缓冲。wgpu 只在 poll 或提交时回收，
+    /// 合成器丢弃后设备若一直闲着，这部分内存会留到设备析构。
+    pub fn reclaim(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     /// 设备是否已丢失；丢失后应丢弃此上下文，下次重新创建。
     pub fn is_lost(&self) -> bool {
         self.errors.lost.load(Ordering::Acquire)

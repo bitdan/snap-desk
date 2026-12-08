@@ -22,6 +22,29 @@ const POLL: Duration = Duration::from_millis(200);
 struct Running(Option<AnyWindowHandle>);
 impl Global for Running {}
 
+/// 释放空闲 GPU 设备的定时检查是否在运行；设备释放后检查随之结束，下次导出再启动。
+#[derive(Default)]
+struct GpuSweeper(bool);
+impl Global for GpuSweeper {}
+
+/// 每分钟检查一次导出用的 GPU 设备，空闲五分钟后释放（与 OCR 引擎一致）。
+fn sweep_gpu(cx: &mut App) {
+    if std::mem::replace(&mut cx.default_global::<GpuSweeper>().0, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(60)).await;
+            let held = cx.background_executor().spawn(async { polish::release_idle_gpu() }).await;
+            if !held {
+                break;
+            }
+        }
+        cx.update(|cx| cx.default_global::<GpuSweeper>().0 = false);
+    })
+    .detach();
+}
+
 /// 这段录像是否带光标轨道（即美化录制的产物）。
 pub fn available(video: &std::path::Path) -> bool {
     cursor_track::sidecar_path(video).is_file()
@@ -171,6 +194,7 @@ pub fn start(cx: &mut App, video: PathBuf, params: polish::Params) {
         cx.update(|cx| {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
             cx.default_global::<Running>().0 = None;
+            sweep_gpu(cx);
             match result {
                 Ok(output) => {
                     log::info!("event=gpui.polish_finished elapsed_ms={}", started.elapsed().as_millis());
