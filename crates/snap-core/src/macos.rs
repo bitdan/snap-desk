@@ -196,6 +196,32 @@ pub unsafe fn set_ns_window_frame(
     result
 }
 
+/// 同 [`set_ns_window_frame`]，但投递到主队列稍后执行，不读回结果。
+///
+/// GPUI 绘制或事件回调期间同步改 frame，系统会立刻回调窗口的 resize 处理，而 GPUI 此时正借用着
+/// App，重入会崩溃；与 GPUI 自己的 `resize` 一样异步提交即可。窗口在执行前被关闭也无妨：
+/// 这里持有一份引用，对象不会提前释放。
+///
+/// # Safety
+/// `ns_window` 必须是存活且非空的 NSWindow 指针；`scale` 须为正有限数。
+pub unsafe fn set_ns_window_frame_later(ns_window: *mut c_void, requested: (i32, i32, u32, u32), scale: f64) {
+    struct Pending {
+        window: Retained<AnyObject>,
+        requested: (i32, i32, u32, u32),
+        scale: f64,
+    }
+    extern "C" fn apply(context: *mut c_void) {
+        // SAFETY: context 来自下面的 Box::into_raw，只在主队列上取回一次。
+        let pending = unsafe { Box::from_raw(context as *mut Pending) };
+        unsafe { set_ns_window_frame(Retained::as_ptr(&pending.window) as *mut c_void, pending.requested, pending.scale) };
+    }
+    let Some(window) = Retained::retain(ns_window as *mut AnyObject) else {
+        return;
+    };
+    let pending = Box::into_raw(Box::new(Pending { window, requested, scale }));
+    dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q) as *const c_void, pending as *mut c_void, apply);
+}
+
 fn cocoa_frame(requested: (i32, i32, u32, u32), scale: f64, primary: f64) -> CGRect {
     let (x, y, width, height) = requested;
     let width = f64::from(width) / scale;
@@ -528,6 +554,9 @@ pub struct StreamDescription {
 
 extern "C" {
     fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    /// 主队列（`dispatch_get_main_queue()` 宏展开即取它的地址）。
+    static _dispatch_main_q: u8;
 }
 
 /// NSError 的本地化描述；空指针返回“未知错误”。
