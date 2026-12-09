@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { resolve } from 'node:path'
-import { appRunPath, executableNames, importedLibraries, packagerConfig, parseOptions, standaloneName, vcRuntimeImports } from './package-gpui.mjs'
+import { appRunPath, consoleLauncherNames, executableNames, importedLibraries, packagerConfig, parseOptions, standaloneName, vcRuntimeImports } from './package-gpui.mjs'
 import { RELEASE_ASSETS } from './release-assets.mjs'
 
 const root = resolve('/repo')
@@ -45,6 +45,16 @@ test('图标与随附许可证取自 resources/', () => {
 test('构建产物复制为主程序名交给打包器', () => {
   assert.deepEqual(executableNames('win32'), { built: 'snap-desk-gpui.exe', bundled: 'snap-desk.exe' })
   assert.deepEqual(executableNames('linux'), { built: 'snap-desk-gpui', bundled: 'snap-desk' })
+})
+
+test('Windows 安装包在主程序旁附带 snap-desk.com 控制台启动器', () => {
+  assert.deepEqual(consoleLauncherNames('win32'), { package: 'snap-desk-console', built: 'snap-desk-console.exe', bundled: 'snap-desk.com' })
+  assert.equal(consoleLauncherNames('darwin'), null)
+  assert.equal(consoleLauncherNames('linux'), null)
+  // 资源原样复制到安装目录根部，与 snap-desk.exe 同名并排。
+  assert.ok(config('win32').resources.some(item => item.src === resolve(releaseDirectory, 'snap-desk.com') && item.target === 'snap-desk.com'))
+  assert.ok(!config('darwin').resources.some(item => item.target === 'snap-desk.com'))
+  assert.ok(!config('linux').resources.some(item => item.target === 'snap-desk.com'))
 })
 
 test('AppRun 放在 cargo-packager 的 Linux 工具缓存里', () => {

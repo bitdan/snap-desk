@@ -1,0 +1,11 @@
+[package]
+name = "snap-desk-console"
+version = "0.0.0"
+license = "GPL-3.0-only"
+description = "Snap Desk Windows 控制台启动器：打包为 snap-desk.com，让终端等待命令行子命令结束并取得退出码"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+# 不依赖任何 crate：只转交参数并等待，体积保持在几百 KB。
+[dependencies]

@@ -226,6 +226,7 @@ WinGet is [under review](https://github.com/microsoft/winget-pkgs/pull/488147). 
 2. Pick OCR and translation engines under Recognition & Translation: install resources for offline engines, or enter your own API key for online services.
 3. Default shortcuts: `F1` capture · `F2` pin · `F3` record · `Alt+V` clipboard · `Alt+T` translate · `Alt+Z` shelf · `Alt+C` OCR (letter keys use `Ctrl+Alt` on macOS).
 4. If global shortcuts cannot be registered (for example on Wayland), bind a system shortcut to `snap-desk --action capture`; other actions are `pin`, `record`, `history`, `translate`, `shelf`, and `ocr`.
+5. Scripting: `snap-desk capture -o shot.png` saves a screenshot to a file and `snap-desk ocr [image]` prints recognized text to stdout, both without opening any window; run `snap-desk help` for all options, or see the [FAQ (Chinese)](docs/guide/faq.md#cli).
 
 For development, builds, and service integrations, see the [technical guide (Chinese)](TECHNICAL.md).
 

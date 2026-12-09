@@ -72,6 +72,15 @@ export function executableNames(platform) {
 }
 
 /**
+ * Windows 控制台启动器（apps/console-launcher）的构建产物名与安装后的文件名；其他平台为 null。
+ * 主程序是 GUI 子系统，PowerShell 不等待它；终端里输入 `snap-desk` 时按 PATHEXT 先选中同名 .com，
+ * 由它等待命令行子命令结束并转交退出码。独立 EXE 只有单个文件，不附带它。
+ */
+export function consoleLauncherNames(platform) {
+  return platform === 'win32' ? { package: 'snap-desk-console', built: 'snap-desk-console.exe', bundled: 'snap-desk.com' } : null
+}
+
+/**
  * cargo-packager 配置（JSON 字段为 camelCase）；不在发布范围内的平台返回 null。
  * Apple 芯片拒绝运行未签名的应用。CI 用固定的自签名证书（.github/actions/macos-signing 设置 APPLE_SIGNING_IDENTITY），
  * 未提供 APPLE_SIGNING_IDENTITY 时使用临时签名（ad-hoc），
@@ -99,7 +108,12 @@ export function packagerConfig({ platform, root, releaseDirectory, version, env 
       { src: path('resources', 'licenses', 'LXGW-OFL.txt'), target: 'licenses/LXGW-OFL.txt' },
     ],
   }
-  if (platform === 'win32') config.nsis = { installMode: 'currentUser' }
+  if (platform === 'win32') {
+    config.nsis = { installMode: 'currentUser' }
+    // 作为资源装到主程序旁边：binaries 会按可执行文件处理扩展名，资源则原样复制，卸载时一并删除。
+    const launcher = consoleLauncherNames(platform).bundled
+    config.resources.push({ src: resolve(releaseDirectory, launcher), target: launcher })
+  }
   if (platform === 'darwin') {
     // Info.plist 合并麦克风用途说明；缺少时系统会在录屏访问麦克风时直接终止进程。
     config.macos = { minimumSystemVersion: '13.3', entitlements: path('resources', 'Entitlements.plist'),
@@ -165,7 +179,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const env = { ...rustEnvironment(), CARGO_TARGET_DIR: target }
   console.log(`构建输出：${target}`)
   if (process.platform === 'win32') console.log('请先从托盘退出 Snap Desk，避免 Windows 阻止覆盖正在运行的 EXE。')
-  run('cargo', ['build', '-p', 'snap-desk-gpui', '--locked', ...(debug ? [] : ['--release'])], { cwd: root, env })
+  const launcher = consoleLauncherNames(process.platform)
+  // 独立 EXE 只有单个文件，不需要控制台启动器。
+  const packages = ['snap-desk-gpui', ...(launcher && !standaloneOnly ? [launcher.package] : [])]
+  run('cargo', ['build', ...packages.flatMap(name => ['-p', name]), '--locked', ...(debug ? [] : ['--release'])], { cwd: root, env })
 
   const names = executableNames(process.platform)
   const built = resolve(releaseDirectory, names.built)
@@ -178,6 +195,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   }
   copyFileSync(built, resolve(releaseDirectory, names.bundled))
+  if (launcher && !standaloneOnly) {
+    const launcherBuilt = resolve(releaseDirectory, launcher.built)
+    if (!existsSync(launcherBuilt)) throw new Error(`未找到构建产物：${launcherBuilt}`)
+    const runtime = vcRuntimeImports(importedLibraries(readFileSync(launcherBuilt)))
+    if (runtime.length) throw new Error(`控制台启动器依赖 ${runtime.join('、')}；检查 .cargo/config.toml 的 crt-static 设置`)
+    copyFileSync(launcherBuilt, resolve(releaseDirectory, launcher.bundled))
+  }
   if (process.platform === 'win32') {
     const standalone = resolve(releaseDirectory, standaloneName(version))
     copyFileSync(built, standalone)

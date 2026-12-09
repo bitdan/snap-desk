@@ -20,6 +20,24 @@ snap-desk --action capture
 
 可用的动作：`capture`（截图）、`pin`（贴图）、`record`（录屏）、`history`（剪贴板历史）、`translate`（翻译）、`shelf`（暂存架）、`ocr`（截图识字）。
 
+## 能在脚本里截图或识字吗？ {#cli}
+
+可以。`capture` 和 `ocr` 子命令不打开界面，在当前进程里完成后把结果写到标准输出，Snap Desk 是否在运行都不影响：
+
+```bash
+snap-desk capture                              # 按设置的格式和命名存入截图保存目录，输出文件路径
+snap-desk capture -o shot.png --region 0,0,800,600
+snap-desk ocr                                  # 截全屏并识别，输出文字
+snap-desk ocr shot.png --json                  # 识别图片，输出含逐行位置的 JSON
+snap-desk help                                 # 全部参数
+```
+
+- `--region X,Y,W,H` 使用物理像素坐标，主屏左上角为 `0,0`，左侧或上方的副屏是负数；识别图片文件时为图片内坐标。
+- 识别使用“识别与翻译”里选择的 OCR 引擎；`--merge-lines` / `--keep-lines` 临时覆盖“自动合并换行”。
+- 退出码：`0` 成功，`1` 截图或识别失败，`2` 参数错误。
+- Windows：安装版在安装目录里附带 `snap-desk.com`，在终端输入 `snap-desk`（不带扩展名）会自动使用它，终端等待命令结束并取得退出码；可把安装目录加入 `PATH`。独立 EXE 版没有它，请用 `cmd /c snap-desk.exe ...` 调用。中文乱码时先执行 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`。
+- macOS：程序位于 `Snap Desk.app/Contents/MacOS/snap-desk`；从终端运行时，“录屏与系统录音”权限要授予该终端应用。
+
 ## macOS 截图黑屏，或录屏提示没有权限？ {#macos-permission}
 
 macOS 按应用签名记录“录屏与系统录音”授权。换了签名的新版本会让旧授权失效，即使开关仍然显示开启。在终端执行：

@@ -1,8 +1,9 @@
 # Cargo workspace 根：Cargo.lock 与 target/ 在仓库根目录，发版脚本与 CI 都从这里构建。
 # 应用为 apps/desktop-gpui（主程序 snap-desk-gpui，打包时复制为 snap-desk），业务核心在 crates/snap-core，
-# GPU 合成引擎在 crates/snap-gpu（wgpu，与录屏和界面无关）。
+# GPU 合成引擎在 crates/snap-gpu（wgpu，与录屏和界面无关）；apps/console-launcher 是 Windows 的
+# snap-desk.com 控制台启动器（命令行子命令在 PowerShell 中等待结果）。
 [workspace]
-members = ["crates/snap-core", "crates/snap-gpu", "apps/desktop-gpui", "tools/release-sign"]
+members = ["crates/snap-core", "crates/snap-gpu", "apps/desktop-gpui", "apps/console-launcher", "tools/release-sign"]
 exclude = ["vendor"]
 resolver = "2"
 

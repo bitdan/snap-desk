@@ -32,6 +32,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `apps/desktop-gpui/` | GPUI 桌面应用，主程序 `snap-desk-gpui`（打包时复制为 `snap-desk`）。按功能分文件：`capture*.rs`、`pins.rs`、`clipboard*.rs`、`recording.rs`、`settings_*.rs` 等；`shell.rs` 负责启动组装与托盘 / 快捷键入口；`shelf.rs` 是顶部暂存架界面。图标与品牌图在 `assets/` |
+| `apps/console-launcher/` | Windows 控制台启动器，安装包里复制为 `snap-desk.com`：让终端等待命令行子命令（`capture`、`ocr` 等）结束并取得退出码 |
 | `crates/snap-core/` | 与界面无关的业务逻辑；界面词典在 `i18n/`。`snap_core::shelf` 只保存暂存架的分类与卡片展示偏好，内容复用剪贴板历史 |
 | `crates/snap-gpu/` | wgpu GPU 合成引擎，与录屏和界面无关 |
 | `resources/` | 应用与打包共用资源：`icons/`、`licenses/`、macOS `Entitlements.plist` / `Info.plist`、`assets/` 下的下载与模型目录 |
