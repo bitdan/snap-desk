@@ -6,6 +6,7 @@ pub mod annotations;
 pub mod auto_save;
 pub mod autostart;
 pub mod capture;
+pub mod cli;
 pub mod clipboard;
 pub mod desktop_support;
 pub mod diagnostics;

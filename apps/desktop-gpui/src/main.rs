@@ -7,8 +7,10 @@
 //! 命令行（与旧版兼容，供系统快捷键或脚本调用）：`--action <名称>`、`--action=<名称>` 或 `--<名称>`（如 `--capture`）。
 //! `--polish <录屏.mp4>` 为美化录制的录屏打开美化窗口（重新调整并导出）。
 //! 已有实例运行时，参数经单实例通道转交给它，本进程随即退出。
+//! 脚本用子命令 `capture`、`ocr`、`help`、`version` 不打开界面，在本进程输出结果后退出（见 `cli.rs`）。
 mod annotate;
 mod capture;
+mod cli;
 mod clipboard;
 mod clipboard_export;
 mod clipboard_preview;
@@ -38,8 +40,12 @@ use futures::channel::mpsc;
 use gpui_kit::*;
 
 fn main() {
-    let log_path = logging::init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // 脚本用子命令（capture、ocr 等）在本进程完成后退出，不初始化日志、不经单实例转交。
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
+    let log_path = logging::init();
     // 托盘“重启”拉起的新进程：等旧进程退出、释放单实例锁后再继续。
     if let Some(index) = args.iter().position(|a| a.starts_with(shell::RELAUNCH_ARG)) {
         let arg = args.remove(index);

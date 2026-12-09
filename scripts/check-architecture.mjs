@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const slash = value => value.replaceAll('\\', '/')
 /** 含 Rust 源码的 workspace 成员；内嵌资源（include_str! / include_bytes!）必须存在。 */
-const rustRoots = ['crates/snap-core', 'crates/snap-gpu', 'apps/desktop-gpui', 'tools/release-sign']
+const rustRoots = ['crates/snap-core', 'crates/snap-gpu', 'apps/desktop-gpui', 'apps/console-launcher', 'tools/release-sign']
 
 function files(directory) {
   if (!existsSync(directory)) return []

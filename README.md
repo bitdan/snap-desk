@@ -225,6 +225,7 @@ WinGet [正在审核](https://github.com/microsoft/winget-pkgs/pull/488147)，AU
 2. 在“识别与翻译”中选择 OCR / 翻译引擎：离线引擎按提示安装资源，在线服务填写自己的 API Key。
 3. 默认快捷键：`F1` 截图 · `F2` 贴图 · `F3` 录屏 · `Alt+V` 剪贴板 · `Alt+T` 翻译 · `Alt+Z` 暂存架 · `Alt+C` 识别（macOS 字母键为 `Ctrl+Alt`）。
 4. 无法注册全局快捷键时（如 Wayland），可把系统快捷键绑定到 `snap-desk --action capture`，动作还有 `pin`、`record`、`history`、`translate`、`shelf`、`ocr`。
+5. 脚本调用：`snap-desk capture -o shot.png` 截图到文件，`snap-desk ocr [图片]` 把识别文字输出到标准输出，均不打开界面；`snap-desk help` 查看全部参数，详见[常见问题](docs/guide/faq.md#cli)。
 
 开发、构建与服务接入见 [技术说明](TECHNICAL.md)。
 

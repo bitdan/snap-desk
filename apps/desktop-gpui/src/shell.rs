@@ -326,8 +326,8 @@ fn handle(cx: &mut App, event: ShellEvent) {
 }
 
 /// 设置文件路径。开发调试用：`SNAP_DESK_SETTINGS` 指向另一份 settings.json，可与已安装的版本
-/// 同时运行而不抢快捷键。
-fn settings_path() -> Option<PathBuf> {
+/// 同时运行而不抢快捷键。命令行子命令（`cli.rs`）读取同一份设置。
+pub(crate) fn settings_path() -> Option<PathBuf> {
     std::env::var_os("SNAP_DESK_SETTINGS")
         .map(PathBuf::from)
         .or_else(settings::default_path)
