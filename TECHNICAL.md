@@ -25,7 +25,7 @@
 
 OCR 路由只调用已保存的引擎，不因本地失败自动回退到在线服务。启用在线 OCR 后，识别操作直接上传选区图片，不再逐次弹出上传确认。
 
-Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步接口（自定义地址）**。官方异步地址为 `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs`；应用上传截图、轮询任务并读取 JSONL 文本结果，最多等待两分钟，不重复上传，也不下载结果中的可视化图片。在线 OCR 当前不提供定位框，图片翻译使用文本对照。
+Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步接口（自定义地址）**。官方异步地址为 `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs`；应用上传截图、轮询任务并读取 JSONL 文本结果，最多等待两分钟，不重复上传，也不下载结果中的可视化图片。在线 OCR 当前不提供定位框，图片翻译按行序把译文铺满整张图。
 
 [OCR.space 免费规则](https://ocr.space/ocrapi)：1 MB/文件、25,000 次/月、500 次/日/IP；[官方 FAQ](https://ocr.space/faq)允许商业项目使用，免费版无可用性保证。[PaddleOCR 配额规则](https://ai.baidu.com/ai-doc/AISTUDIO/Xmjclapam)规定每用户、每模型每天 20,000 页；免费云端服务的商用授权尚未从公开条款确认，不能从本地开源许可推导。服务规则可能调整，以账号及官方页面为准。
 

@@ -881,7 +881,7 @@ impl Render for Translator {
                                 }
                             })
                             .on_click(|_, window, cx| {
-                                // 框选完成后在图片翻译窗口显示结果；本窗口保留。
+                                // 框选完成后在截图浮层里原地翻译；本窗口最小化保留。
                                 let mut settings = crate::shell::settings(cx);
                                 settings.delay_seconds = 0;
                                 crate::capture::start(

@@ -1,7 +1,6 @@
 //! 截图导出：复制、贴图、识别、保存（含另存为对话框、快速保存与自动保存），
 //! 以及保存取消后重新打开浮层。都在后台线程合成选区，主线程只负责收尾。
 use super::*;
-use snap_core::recognition::providers::TranslationRequest;
 
 /// 取出待导出的选区、源图与标注并标记忙碌；没有选区、已在导出、文字输入或栅格化未完成时返回 None。
 pub(super) fn begin_export(cx: &mut App) -> Option<(Entity<Session>, Arc<RgbaImage>, Rect, Vec<Annotation>, Option<Shape>)> {
@@ -197,17 +196,16 @@ pub fn recognize(cx: &mut App, mode: RecognitionMode) {
 }
 
 /// 截图翻译：在浮层里原地完成——识别原始像素（标注不参与），按段落翻译，再把译文作为一组标注
-/// 盖在原文位置：取样底色遮住原文，字号从原文行高拟合，按原文段落宽度换行。浮层保持打开，
-/// 译文可以撤销、移动、双击改字，再复制、保存或贴图。识别结果无法按段落定位（倾斜文字、
-/// 识别坐标与原图比例不符）或某段译文过长时，退回独立的翻译结果窗口。
+/// 盖在原文位置（见 `crate::inline_translate`）。浮层保持打开，译文可以撤销、移动、双击改字，
+/// 再复制、保存或贴图。
 pub fn translate(cx: &mut App) {
     let Some((session, image, rect, _shapes, mask)) = begin_export(cx) else {
         return;
     };
     let settings = crate::shell::settings(cx);
     // 未配置翻译服务时立即提示，不必先识别。
-    let ai = match snap_core::recognition::services::translation_config(&settings).and_then(|ai| ai.ready().map(|_| ai)) {
-        Ok(ai) => ai,
+    let (ai, keys) = match crate::inline_translate::config(&settings) {
+        Ok(config) => config,
         Err(error) => {
             session.update(cx, |s, cx| {
                 s.busy = false;
@@ -217,7 +215,6 @@ pub fn translate(cx: &mut App) {
             return;
         }
     };
-    let keys = snap_core::recognition::services::key_ids(&settings, &ai.service_id);
     session.update(cx, |s, cx| {
         s.notice = Some(s.text("正在识别并翻译…"));
         s.editor.error = None;
@@ -229,47 +226,18 @@ pub fn translate(cx: &mut App) {
             .background_executor()
             .spawn(async move { snap_core::capture::compose_shaped(&image, rect, &[], mask.as_ref()) })
             .await;
-        let image = match composed {
-            Ok(image) => Arc::new(image),
-            Err(error) => return cx.update(|cx| translate_failed(cx, &session, error)),
+        let blocks = match composed {
+            Ok(image) => crate::inline_translate::blocks(cx, Arc::new(image), ai, keys, origin).await,
+            Err(error) => Err(error),
         };
-        let ocr = cx.update(|cx| crate::recognition::recognize_text(cx, image.clone())).await;
-        let ocr = match ocr {
-            Ok(ocr) => ocr,
-            Err(error) => return cx.update(|cx| translate_failed(cx, &session, error)),
-        };
-        if ocr.full_text.trim().is_empty() && ocr.lines.iter().all(|l| l.text.trim().is_empty()) {
-            return cx.update(|cx| translate_failed(cx, &session, "没有识别到文字。".into()));
-        }
-        let Some(paragraphs) = snap_core::recognition::overlay::paragraphs(&ocr.lines) else {
-            return cx.update(|cx| translate_in_window(cx, &session, image));
-        };
-        let request = TranslationRequest {
-            texts: paragraphs.iter().map(|p| p.text.clone()).collect(),
-            source_language: None,
-            target_language: ai.target_language.clone(),
-        };
-        if let Err(error) = request.validate() {
-            return cx.update(|cx| translate_failed(cx, &session, error));
-        }
-        let texts = match snap_core::recognition::providers::spawn_translate(ai, request, keys).await {
-            Ok(texts) => texts,
-            Err(error) => return cx.update(|cx| translate_failed(cx, &session, error)),
-        };
-        let blocks = cx
-            .background_executor()
-            .spawn({
-                let image = image.clone();
-                async move { translation_blocks(&image, (ocr.image_width, ocr.image_height), &paragraphs, texts, origin) }
-            })
-            .await;
         cx.update(|cx| {
             // 期间按 Esc 关闭了浮层或开始了新的截图：不再写回。
             if current(cx).is_none_or(|c| c != session) {
                 return;
             }
-            let Some(blocks) = blocks else {
-                return translate_in_window(cx, &session, image);
+            let blocks = match blocks {
+                Ok(blocks) => blocks,
+                Err(error) => return translate_failed(cx, &session, error),
             };
             let job = session.update(cx, |s, cx| {
                 s.busy = false;
@@ -288,49 +256,6 @@ pub fn translate(cx: &mut App) {
     .detach();
 }
 
-/// 原地翻译的各段：段落框从识别坐标换算到原图像素后取色、拟合字号，再平移到编辑器坐标。
-/// 识别坐标与原图宽高比不一致（被裁剪或变形）、段数不符或某段译文超过文字标注上限时返回 None。
-fn translation_blocks(
-    image: &RgbaImage,
-    ocr_size: (u32, u32),
-    paragraphs: &[snap_core::recognition::overlay::Paragraph],
-    texts: Vec<String>,
-    origin: (f64, f64),
-) -> Option<Vec<annotate::OverlayBlock>> {
-    use snap_core::recognition::overlay;
-    let sx = image.width() as f32 / ocr_size.0.max(1) as f32;
-    let sy = image.height() as f32 / ocr_size.1.max(1) as f32;
-    if (sx - sy).abs() > sx.max(sy) * 0.02 || texts.len() != paragraphs.len() {
-        return None;
-    }
-    paragraphs
-        .iter()
-        .zip(texts)
-        .filter(|(_, text)| !text.trim().is_empty())
-        .map(|(paragraph, text)| {
-            if text.chars().count() > 500 {
-                return None;
-            }
-            let r = paragraph.rect;
-            let rect = overlay::Rect { x: r.x * sx, y: r.y * sy, width: r.width * sx, height: r.height * sy };
-            let colors = overlay::sample_colors(image, rect);
-            let (font, _) = overlay::fit_text(&text, rect.width, rect.height, paragraph.line_height * sy, 8.0, &overlay::estimate_width);
-            Some(annotate::OverlayBlock {
-                bounds: ImageBounds {
-                    x: origin.0 + f64::from(rect.x),
-                    y: origin.1 + f64::from(rect.y),
-                    width: f64::from(rect.width),
-                    height: f64::from(rect.height),
-                },
-                text: text.trim().to_owned(),
-                font_size: f64::from(font),
-                foreground: colors.foreground,
-                background: colors.background,
-            })
-        })
-        .collect()
-}
-
 fn translate_failed(cx: &mut App, session: &Entity<Session>, error: String) {
     session.read(cx).report("gpui.capture_translate_failed").message(&error).warn();
     session.update(cx, |s, cx| {
@@ -339,16 +264,6 @@ fn translate_failed(cx: &mut App, session: &Entity<Session>, error: String) {
         s.editor.error = Some(error);
         cx.notify();
     });
-}
-
-/// 无法原地覆盖时沿用独立的翻译结果窗口（可编辑原文、逐段对照）。
-fn translate_in_window(cx: &mut App, session: &Entity<Session>, image: Arc<RgbaImage>) {
-    if current(cx).is_none_or(|c| c != *session) {
-        return;
-    }
-    log::info!("event=gpui.capture_translate_window width={} height={}", image.width(), image.height());
-    finish(cx);
-    crate::recognition::open(cx, Arc::unwrap_or_clone(image), RecognitionMode::Translate);
 }
 
 /// 保存选区。置顶浮层会挡住系统保存对话框，因此先关闭浮层但保留会话；取消或失败时重新打开浮层，
@@ -637,48 +552,4 @@ pub(super) fn reopen(cx: &mut App, session: &Entity<Session>) {
         s.sync();
     });
     open_overlays(cx, session);
-}
-
-#[cfg(test)]
-mod translation_tests {
-    // 不能 `use super::*`：gpui 的 `test` 宏会遮蔽标准库 #[test]。
-    use super::translation_blocks;
-    use image::RgbaImage;
-    use snap_core::recognition::overlay::{Paragraph, Rect as OcrRect};
-
-    fn page() -> RgbaImage {
-        // 白底，(20,20)–(220,60) 一段深色“文字”。
-        RgbaImage::from_fn(400, 200, |x, y| {
-            let ink = (20..220).contains(&x) && (20..60).contains(&y) && (x + y) % 3 == 0;
-            image::Rgba(if ink { [20, 20, 20, 255] } else { [255, 255, 255, 255] })
-        })
-    }
-
-    fn paragraph() -> Paragraph {
-        // 识别引擎把图片缩小了一半。
-        Paragraph { text: "Hello world".into(), rect: OcrRect { x: 10.0, y: 10.0, width: 100.0, height: 20.0 }, line_height: 20.0 }
-    }
-
-    /// 段落框按识别缩放换算回原图，再平移到选区在整屏截图里的位置；底色取白、字色取深色。
-    #[test]
-    fn blocks_map_ocr_boxes_to_editor_coordinates_and_sample_colors() {
-        let blocks = translation_blocks(&page(), (200, 100), &[paragraph()], vec![" 你好，世界 ".into()], (1000.0, 500.0)).unwrap();
-        assert_eq!(blocks.len(), 1);
-        let b = &blocks[0];
-        assert_eq!((b.bounds.x, b.bounds.y, b.bounds.width, b.bounds.height), (1020.0, 520.0, 200.0, 40.0));
-        assert_eq!(b.text, "你好，世界");
-        assert_eq!(b.background, [255, 255, 255]);
-        assert!(b.foreground.iter().all(|&c| c < 128));
-        assert!((8.0..=40.0).contains(&b.font_size));
-    }
-
-    /// 比例不符、段数不符或译文过长时交回翻译窗口；空译文的段落保留原文。
-    #[test]
-    fn blocks_fall_back_when_overlay_would_be_wrong() {
-        let p = [paragraph()];
-        assert!(translation_blocks(&page(), (300, 100), &p, vec!["x".into()], (0.0, 0.0)).is_none());
-        assert!(translation_blocks(&page(), (200, 100), &p, vec![], (0.0, 0.0)).is_none());
-        assert!(translation_blocks(&page(), (200, 100), &p, vec!["字".repeat(501)], (0.0, 0.0)).is_none());
-        assert_eq!(translation_blocks(&page(), (200, 100), &p, vec!["  ".into()], (0.0, 0.0)).unwrap().len(), 0);
-    }
 }

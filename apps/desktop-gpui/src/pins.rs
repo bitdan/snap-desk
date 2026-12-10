@@ -1781,6 +1781,7 @@ impl Pin {
     fn select(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
         match item {
+            Item::Recognize(crate::recognition::Mode::Translate) => self.translate(cx),
             Item::Recognize(mode) => self.recognize(mode, cx),
             Item::SelectText => self.toggle_text_select(window, cx),
             Item::CopyText => self.copy_text(cx),
@@ -1854,6 +1855,55 @@ impl Pin {
                     let _ = this.update(cx, |pin, cx| pin.flash(error, cx));
                 }
             }
+        })
+        .detach();
+    }
+
+    /// 翻译图片：在贴图上原地完成（与截图翻译共用 `crate::inline_translate`）——识别原图（标注不参与），
+    /// 按段落翻译，再把译文作为一组标注盖在原文位置；可撤销、移动、双击改字，再复制或保存。
+    fn translate(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.editor.pending || self.editor.interacting() {
+            return;
+        }
+        if self.refresh_live(cx, |pin, _, cx| pin.translate(cx)) {
+            return;
+        }
+        let (ai, keys) = match crate::inline_translate::config(&crate::shell::settings(cx)) {
+            Ok(config) => config,
+            Err(error) => {
+                let message = snap_core::i18n::for_language(&self.language, &error).to_owned();
+                self.flash_for(message, 3000, cx);
+                return;
+            }
+        };
+        self.busy = true;
+        // 识别与翻译可能要几秒：提示一直显示到完成。
+        self.badge_task = None;
+        self.badge = Some(self.text("正在识别并翻译…"));
+        cx.notify();
+        let image = self.image.clone();
+        cx.spawn(async move |this, cx| {
+            let blocks = crate::inline_translate::blocks(cx, image.clone(), ai, keys, (0.0, 0.0)).await;
+            let _ = this.update(cx, |pin, cx| {
+                pin.busy = false;
+                pin.badge = None;
+                match blocks {
+                    // 翻译期间旋转、翻转或替换了图片：坐标已不对应，丢弃结果。
+                    Ok(_) if !Arc::ptr_eq(&pin.image, &image) => {}
+                    Ok(blocks) => {
+                        log::info!("event=gpui.pin_translate_inline width={} height={}", image.width(), image.height());
+                        let job = pin.editor.translation_overlay(blocks);
+                        pin.layers.update(&pin.editor);
+                        pin.run(job, cx);
+                    }
+                    Err(error) => {
+                        crate::logging::event("gpui.pin_translate_failed").message(&error).warn();
+                        let message = snap_core::i18n::for_language(&pin.language, &error).to_owned();
+                        pin.flash_for(message, 3000, cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

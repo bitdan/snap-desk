@@ -1,15 +1,10 @@
-//! 截图翻译“覆盖原文”的纯逻辑：识别行合并为段落、原图取色与译文排版。
+//! 原地翻译（截图与贴图）“覆盖原文”的纯逻辑：识别行合并为段落、原图取色与译文排版。
 //!
 //! 坐标单位均为识别输入图片的像素（`OcrResult::image_width/height` 所在坐标系）；
-//! 界面层按显示缩放比换算后绘制。任一前提不满足（缺坐标、明显倾斜、段落过多）时返回 `None`，
-//! 调用方退回普通的分栏翻译显示。
+//! 界面层按显示缩放比换算后绘制。[`layout`] 供原地翻译使用，缺坐标或倾斜时也给出可覆盖的布局。
 use super::ocr::{OcrLine, merge_lines};
 use image::RgbaImage;
 
-/// 批量翻译最多 50 段；超出时退回普通翻译，不截断原文。
-const MAX_PARAGRAPHS: usize = 50;
-/// 倾斜超过约 15° 的行（竖排、旋转文字）无法用水平文本覆盖。
-const MAX_TILT: f32 = 0.268;
 /// 译文行距（字号的倍数）。
 pub const LINE_SPACING: f32 = 1.2;
 
@@ -37,7 +32,7 @@ pub struct Colors {
     pub foreground: [u8; 3],
 }
 
-fn line_rect(line: &OcrLine) -> Option<(Rect, f32)> {
+fn line_rect(line: &OcrLine) -> Option<Rect> {
     let points = line.polygon.as_ref()?;
     if points.len() < 3 || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
@@ -49,70 +44,101 @@ fn line_rect(line: &OcrLine) -> Option<(Rect, f32)> {
         x1 = x1.max(p.x);
         y1 = y1.max(p.y);
     }
-    // 前两个顶点是文字基线方向，用它估计倾斜。
-    let (dx, dy) = (points[1].x - points[0].x, points[1].y - points[0].y);
-    let tilt = if dx > 0.0 { (dy / dx).abs() } else { f32::INFINITY };
-    Some((Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }, tilt))
+    Some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
 }
 
-/// 按阅读顺序把相邻行合成段落：行高相近、上下间距小且水平方向重叠。
-/// 逐行翻译会把句子拆碎，按段落翻译语义更完整。
-pub fn paragraphs(lines: &[OcrLine]) -> Option<Vec<Paragraph>> {
+/// 原地翻译单段原文的字数上限：更长的段落拆开，单次请求不会超出服务限制。
+const LAYOUT_CHARS: usize = 1200;
+
+/// 截图 / 贴图原地翻译的段落布局，总能给出可覆盖的结果（没有文字时为空）：
+/// - 每行都有定位框时把相邻行合段（行高相近、上下间距小且水平方向重叠，逐行翻译会把句子拆碎），
+///   倾斜或竖排的行用外接框，段数不设上限；
+/// - 有行缺少定位框（引擎不返回坐标）时按阅读顺序把整张图从上到下切成几条，每条按行数分得高度。
+///
+/// `width` / `height` 是识别坐标系的图片尺寸。
+pub fn layout(lines: &[OcrLine], width: u32, height: u32) -> Vec<Paragraph> {
     let mut sorted: Vec<&OcrLine> = lines.iter().filter(|l| !l.text.trim().is_empty()).collect();
-    if sorted.is_empty() {
-        return None;
-    }
     sorted.sort_by_key(|l| l.order);
-    let mut groups: Vec<Vec<(&OcrLine, Rect)>> = Vec::new();
-    for line in sorted {
-        let (rect, tilt) = line_rect(line)?;
-        if rect.width <= 0.0 || rect.height <= 0.0 || tilt > MAX_TILT {
-            return None;
+    let boxed: Option<Vec<_>> = sorted
+        .iter()
+        .map(|line| line_rect(line).filter(|r| r.width > 0.0 && r.height > 0.0).map(|r| (*line, r)))
+        .collect();
+    match boxed {
+        Some(boxed) => group(boxed, LAYOUT_CHARS),
+        None => stacked(&sorted, width.max(1) as f32, height.max(1) as f32),
+    }
+}
+
+/// 没有定位框：相邻行按字数凑成不超过上限的几条，自上而下占满图片（左右各留 2%）。
+fn stacked(lines: &[&OcrLine], width: f32, height: f32) -> Vec<Paragraph> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let slot = height / lines.len() as f32;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < lines.len() {
+        let mut end = start;
+        let mut chars = 0;
+        while end < lines.len() && (end == start || chars + lines[end].text.chars().count() <= LAYOUT_CHARS) {
+            chars += lines[end].text.chars().count();
+            end += 1;
         }
+        let text = lines[start..end].iter().map(|l| l.text.trim()).collect::<Vec<_>>().join("\n");
+        out.push(Paragraph {
+            text: merge_lines(&text),
+            rect: Rect { x: width * 0.02, y: start as f32 * slot, width: width * 0.96, height: (end - start) as f32 * slot },
+            line_height: slot,
+        });
+        start = end;
+    }
+    out
+}
+
+/// 已按阅读顺序排好、带外接框的行合成段落；累计字数超过 `max_chars` 时另起一段。
+/// 行高取外接框较短的一边，竖排文字按列宽估计字号。
+fn group(lines: Vec<(&OcrLine, Rect)>, max_chars: usize) -> Vec<Paragraph> {
+    let mut groups: Vec<Vec<(&OcrLine, Rect)>> = Vec::new();
+    let mut chars = 0;
+    for (line, rect) in lines {
+        let count = line.text.chars().count();
         if let Some(group) = groups.last_mut() {
             let last = group.last().map(|(_, r)| *r).unwrap_or(rect);
             let small = last.height.min(rect.height);
             let large = last.height.max(rect.height);
             let gap = rect.y - (last.y + last.height);
             let overlap = (last.x + last.width).min(rect.x + rect.width) - last.x.max(rect.x);
-            if large / small <= 1.6 && gap <= small * 0.8 && gap >= -small * 0.5 && overlap > -small {
+            if large / small <= 1.6
+                && gap <= small * 0.8
+                && gap >= -small * 0.5
+                && overlap > -small
+                && chars + count <= max_chars
+            {
                 group.push((line, rect));
+                chars += count;
                 continue;
             }
         }
         groups.push(vec![(line, rect)]);
+        chars = count;
     }
-    if groups.len() > MAX_PARAGRAPHS {
-        return None;
-    }
-    Some(
-        groups
-            .into_iter()
-            .map(|group| {
-                let x = group.iter().map(|(_, r)| r.x).fold(f32::MAX, f32::min);
-                let y = group.iter().map(|(_, r)| r.y).fold(f32::MAX, f32::min);
-                let right = group.iter().map(|(_, r)| r.x + r.width).fold(f32::MIN, f32::max);
-                let bottom = group.iter().map(|(_, r)| r.y + r.height).fold(f32::MIN, f32::max);
-                let mut heights: Vec<f32> = group.iter().map(|(_, r)| r.height).collect();
-                heights.sort_by(f32::total_cmp);
-                let text = group.iter().map(|(l, _)| l.text.trim()).collect::<Vec<_>>().join("\n");
-                Paragraph {
-                    text: merge_lines(&text),
-                    rect: Rect { x, y, width: right - x, height: bottom - y },
-                    line_height: heights[heights.len() / 2],
-                }
-            })
-            .collect(),
-    )
-}
-
-/// 用户改过原文后，段落译文不再对应原图；比较时忽略空白和连字符（合并行会去掉断词连字符）。
-pub fn matches(text: &str, paragraphs: &[Paragraph]) -> bool {
-    let compact = |value: &str| -> String {
-        value.chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '‐' | '‑')).collect()
-    };
-    !paragraphs.is_empty()
-        && compact(text) == compact(&paragraphs.iter().map(|p| p.text.as_str()).collect::<String>())
+    groups
+        .into_iter()
+        .map(|group| {
+            let x = group.iter().map(|(_, r)| r.x).fold(f32::MAX, f32::min);
+            let y = group.iter().map(|(_, r)| r.y).fold(f32::MAX, f32::min);
+            let right = group.iter().map(|(_, r)| r.x + r.width).fold(f32::MIN, f32::max);
+            let bottom = group.iter().map(|(_, r)| r.y + r.height).fold(f32::MIN, f32::max);
+            let mut heights: Vec<f32> = group.iter().map(|(_, r)| r.height.min(r.width)).collect();
+            heights.sort_by(f32::total_cmp);
+            let text = group.iter().map(|(l, _)| l.text.trim()).collect::<Vec<_>>().join("\n");
+            Paragraph {
+                text: merge_lines(&text),
+                rect: Rect { x, y, width: right - x, height: bottom - y },
+                line_height: heights[heights.len() / 2],
+            }
+        })
+        .collect()
 }
 
 /// 取色：背景取段落外沿一圈最常见的颜色（量化后取众数再求均值），可抵抗相邻文字和抗锯齿；
@@ -312,19 +338,39 @@ mod tests {
             line(1, "world", 10.0, 34.0, 90.0, 20.0),
             line(2, "Footer", 10.0, 200.0, 80.0, 20.0),
         ];
-        let result = paragraphs(&lines).unwrap();
+        let result = layout(&lines, 300, 300);
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].text, "Hello world");
         assert_eq!(result[0].rect, Rect { x: 10.0, y: 10.0, width: 100.0, height: 44.0 });
-        assert!(matches("Hello\nworld\n\nFooter", &result));
-        assert!(!matches("Hello there", &result));
+        assert_eq!(result[1].text, "Footer");
     }
 
+    /// 缺少定位框时按行序把整张图切成几条：条带上下相接、占满高度，字数超出上限另起一条。
     #[test]
-    fn missing_polygon_disables_overlay() {
-        let mut bad = line(0, "x", 0.0, 0.0, 10.0, 10.0);
-        bad.polygon = None;
-        assert!(paragraphs(&[bad]).is_none());
+    fn layout_stacks_lines_without_boxes_over_the_whole_image() {
+        let mut lines: Vec<OcrLine> = (0..4).map(|i| line(i, "Hello", 0.0, 0.0, 1.0, 1.0)).collect();
+        for l in &mut lines {
+            l.polygon = None;
+        }
+        lines[3].text = "x".repeat(LAYOUT_CHARS);
+        let result = layout(&lines, 200, 100);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].text, "Hello Hello Hello");
+        assert_eq!(result[0].rect, Rect { x: 4.0, y: 0.0, width: 192.0, height: 75.0 });
+        assert_eq!(result[1].rect.y, 75.0);
+        assert_eq!(result[1].rect.y + result[1].rect.height, 100.0);
+        assert_eq!(result[0].line_height, 25.0);
+    }
+
+    /// 倾斜的行和超过 50 段的结果也能原地覆盖。
+    #[test]
+    fn layout_accepts_tilted_lines_and_many_paragraphs() {
+        let mut tilted = line(0, "Slanted", 0.0, 0.0, 100.0, 20.0);
+        tilted.polygon.as_mut().unwrap()[1].y = 50.0;
+        assert_eq!(layout(&[tilted], 200, 200).len(), 1);
+        let many: Vec<OcrLine> = (0..60).map(|i| line(i, "Row", 0.0, i as f32 * 100.0, 50.0, 20.0)).collect();
+        assert_eq!(layout(&many, 100, 6000).len(), 60);
+        assert!(layout(&[], 10, 10).is_empty());
     }
 
     #[test]
