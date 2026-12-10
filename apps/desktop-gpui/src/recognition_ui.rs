@@ -1,11 +1,10 @@
 //! 截图识别结果窗口的界面：文字识别、翻译与二维码 / 条形码结果。
 //!
 //! 文字识别：左侧浅底原图（识别框描边），右侧整理工具条与可编辑文字，底栏为行数/字数与“翻译文字”“复制文字”。
-//! 截图翻译：默认只显示原图一栏（译文原地画在图上），底栏提供“返回识别”、显示原文/译文与“复制译文”；
-//! 出错、隐藏原图或无法覆盖时才显示原文卡片、语言条与译文卡片。
+//! “翻译文字”把草稿交给文字翻译窗口；图片翻译在截图浮层与贴图上原地完成，不经过本窗口。
 //! 原图栏可缩放（滚轮 / Ctrl +/-）、放大后拖动平移，双击或点右上角比例还原。
 //! 二维码 / 条形码：按原图阅读顺序排列的结果卡片（格式名、链接或文本、内容与操作）与底栏。
-use super::{Mode, Panel, TARGETS};
+use super::{Mode, Panel};
 use crate::theme;
 use gpui_kit::{
     component::{Icon, input::Textarea},
@@ -23,18 +22,15 @@ mod icons {
     icon!(ERASER, "eraser");
     icon!(RESTORE, "rotate-ccw");
     icon!(IMAGE, "image");
-    icon!(LANGUAGES, "languages");
     icon!(TRANSLATE, "translate-text");
     icon!(COPY, "copy");
     icon!(CHECK, "check");
-    icon!(BACK, "chevron-left");
     icon!(PIN, "pin");
     icon!(PIN_FILLED, "pin-filled");
     icon!(QR, "qr-code");
     icon!(LINK, "link");
     icon!(TYPE, "type");
     icon!(RETRY, "rotate-ccw");
-    icon!(EYE, "eye");
 }
 
 /// `--ocr-*` 与 `--qr-*` 色值。
@@ -49,9 +45,6 @@ struct Colors {
     danger: u32,
     hover: u32,
     success: u32,
-    /// 翻译面板的卡片与条带（`--card-bg` / `--bar-bg`）。
-    card: u32,
-    bar: u32,
 }
 
 fn colors() -> Colors {
@@ -67,8 +60,6 @@ fn colors() -> Colors {
             danger: 0xff8a80,
             hover: 0x2b323c,
             success: 0x73d69a,
-            card: 0x27272a,
-            bar: 0x323237,
         }
     } else {
         Colors {
@@ -82,8 +73,6 @@ fn colors() -> Colors {
             danger: 0xb42318,
             hover: 0xeef1f4,
             success: 0x24834b,
-            card: 0xffffff,
-            bar: 0xeeeef1,
         }
     }
 }
@@ -223,46 +212,6 @@ impl Panel {
                     .object_fit(ObjectFit::Fill),
             );
         let mut boxes = 0;
-        // 覆盖原文：每段先铺取样背景遮住原文，再按框宽逐行排版译文；字号从原文行高起步，放不下时缩小。
-        let overlay = self
-            .overlay
-            .as_ref()
-            .filter(|_| self.mode == Mode::Translate && self.show_overlay);
-        for item in overlay.into_iter().flatten() {
-            let r = item.rect;
-            let (w, h) = (r.width * k, r.height * k);
-            let (font, lines) = recognition::overlay::fit_text(
-                &item.text,
-                w,
-                h,
-                item.line_height * k,
-                8.0,
-                &recognition::overlay::estimate_width,
-            );
-            let pad = (item.line_height * k * 0.08).max(1.0);
-            let line = font * recognition::overlay::LINE_SPACING;
-            let top = ((h - lines.len() as f32 * line) / 2.0).max(0.0);
-            let [br, bg, bb] = item.colors.background;
-            let [fr, fg, fb] = item.colors.foreground;
-            let mut block = div()
-                .absolute()
-                .left(px(r.x * k - pad))
-                .top(px(r.y * k - pad))
-                .w(px(w + pad * 2.0))
-                .h(px(h + pad * 2.0))
-                .pl(px(pad))
-                .pt(px(pad + top))
-                .flex()
-                .flex_col()
-                .bg(rgb(u32::from_be_bytes([0, br, bg, bb])))
-                .text_color(rgb(u32::from_be_bytes([0, fr, fg, fb])))
-                .text_size(px(font))
-                .line_height(px(line));
-            for text in lines {
-                block = block.child(div().whitespace_nowrap().child(text));
-            }
-            figure = figure.child(block);
-        }
         if self.mode == Mode::Ocr {
             for line in self.ocr.iter().flat_map(|r| r.lines.iter()) {
                 let Some(points) = line.polygon.as_ref().filter(|p| !p.is_empty()) else {
@@ -498,214 +447,6 @@ impl Panel {
             }))
     }
 
-    fn translate_main(&self, cx: &mut Context<Self>, c: &Colors) -> Div {
-        let idle = self.busy.is_none();
-        let has = !self.draft.read(cx).value().trim().is_empty();
-        let translated = !self.translated.read(cx).value().trim().is_empty();
-        let mut languages = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(2.0))
-            .px(px(4.0))
-            .py(px(2.0))
-            .rounded(px(10.0))
-            .bg(rgb(c.bar));
-        for (index, (code, name)) in TARGETS.into_iter().enumerate() {
-            let active = self.target == code;
-            let bar = c.card;
-            let mut chip = div()
-                .id(("translate-target", index))
-                .h(px(28.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_size(px(13.0))
-                .child(self.t(name))
-                .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| p.set_target(code, cx)));
-            chip = if active {
-                chip.bg(rgb(c.card))
-                    .text_color(rgb(0x2563eb))
-                    .font_weight(FontWeight::SEMIBOLD)
-            } else {
-                chip.text_color(rgb(c.muted)).hover(move |s| s.bg(rgb(bar)))
-            };
-            languages = languages.child(chip);
-        }
-        let service = recognition::services::translation_config(&self.settings)
-            .ok()
-            .map(|ai| match ai.provider.as_str() {
-                "deepl" => "DeepL".into(),
-                _ => url::Url::parse(&ai.endpoint)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| self.t("兼容服务")),
-            })
-            .unwrap_or_else(|| self.t("翻译服务"));
-        let card = |content: Div| {
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(10.0))
-                .overflow_hidden()
-                .bg(rgb(c.card))
-                .child(content)
-        };
-        let source = card(
-            div()
-                .flex_1()
-                .min_h(px(120.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .p(px(12.0))
-                        .text_size(px(14.0))
-                        .line_height(relative(1.65))
-                        .child(Textarea::new(&self.draft).appearance(false).h_full()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .child(
-                            tool_button(
-                                "translate-copy-source",
-                                icons::COPY,
-                                self.t("复制原文"),
-                                false,
-                                has,
-                                c,
-                            )
-                            .on_click(cx.listener(
-                                |p, _: &ClickEvent, _, cx| {
-                                    let value = p.draft.read(cx).value().to_string();
-                                    p.copy(value, "原文已复制。", cx);
-                                },
-                            )),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            tool_button(
-                                "translate-send",
-                                icons::TRANSLATE,
-                                self.t("翻译"),
-                                true,
-                                has && idle,
-                                c,
-                            )
-                            .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.translate(cx))),
-                        ),
-                ),
-        )
-        .flex_1();
-        let status: Option<AnyElement> = if self.busy.is_some() {
-            Some(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(c.muted))
-                    .child(self.t("翻译中"))
-                    .into_any_element(),
-            )
-        } else if translated {
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(c.success))
-                    .child(icon(icons::CHECK, 13.0, c.success))
-                    .child(self.t("已完成"))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-        let output = card(
-            div()
-                .flex_1()
-                .min_h(px(140.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .min_h(px(32.0))
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .bg(rgb(c.bar))
-                        .child(icon(icons::LANGUAGES, 16.0, 0x2563eb))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(service))
-                        .child(div().flex_1())
-                        .children(status),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .p(px(12.0))
-                        .text_size(px(14.0))
-                        .line_height(relative(1.65))
-                        .child(Textarea::new(&self.translated).appearance(false).h_full()),
-                )
-                .children(self.error.clone().map(|e| {
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .text_xs()
-                        .text_color(rgb(c.danger))
-                        .child(e)
-                }))
-                .child(
-                    div().flex().items_center().px(px(8.0)).py(px(4.0)).child(
-                        tool_button(
-                            "translate-copy",
-                            icons::COPY,
-                            self.t("复制译文"),
-                            false,
-                            translated,
-                            c,
-                        )
-                        .on_click(cx.listener(
-                            |p, _: &ClickEvent, _, cx| {
-                                let value = p.translated.read(cx).value().to_string();
-                                p.copy(value, "译文已复制。", cx);
-                            },
-                        )),
-                    ),
-                ),
-        )
-        .flex_1();
-        div()
-            .flex_1()
-            .min_w(px(320.0))
-            .h_full()
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .bg(rgb(c.soft))
-            .child(source)
-            .child(languages)
-            .child(
-                div()
-                    .px(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(c.muted))
-                    .child(self.t("在线翻译会发送原文，可能产生费用。")),
-            )
-            .child(output)
-    }
-
-    /// 码多时（如整页商品条码）列表可滚动，卡片不压缩。
     fn codes_body(&self, cx: &mut Context<Self>, c: &Colors) -> Stateful<Div> {
         let mut body = div()
             .id("codes-body")
@@ -943,10 +684,6 @@ impl Render for Panel {
             self.draft
                 .update(cx, |state, cx| state.set_value(value, window, cx));
         }
-        if let Some(value) = self.fill_translation.take() {
-            self.translated
-                .update(cx, |state, cx| state.set_value(value, window, cx));
-        }
         let c = colors();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -1041,30 +778,18 @@ impl Render for Panel {
                     );
                 (self.codes_body(cx, &c).into_any_element(), footer)
             }
-            mode => {
-                // 覆盖原文时只留原图一栏（译文画在图上），右侧面板不渲染。
-                let only = self.overlay_only();
-                let main_width = if only {
-                    0.0
-                } else {
-                    (width * 0.45).max(320.0).min(width)
-                };
+            Mode::Ocr | Mode::Translate => {
+                let main_width = (width * 0.45).max(320.0).min(width);
                 let pane_width = (width - main_width).max(0.0);
                 self.view = (pane_width, height - 52.0);
                 let image = self.image_pane(pane_width, height - 52.0, &c, cx);
-                let main = (!only).then(|| {
-                    if mode == Mode::Ocr {
-                        self.ocr_main(cx, &c)
-                    } else {
-                        self.translate_main(cx, &c)
-                    }
-                });
+                let main = self.ocr_main(cx, &c);
                 let content = div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .children(image)
-                    .children(main)
+                    .child(main)
                     .into_any_element();
                 let mut footer = div()
                     .flex()
@@ -1076,7 +801,7 @@ impl Render for Panel {
                     .py(px(8.0))
                     .border_t_1()
                     .border_color(rgb(c.border));
-                if mode == Mode::Ocr {
+                {
                     let text = self.draft.read(cx).value().to_string();
                     let filled = !text.trim().is_empty() && self.busy.is_none();
                     let stats = format!(
@@ -1127,7 +852,7 @@ impl Render for Panel {
                                 &c,
                             )
                             .on_click(cx.listener(
-                                |p, _: &ClickEvent, _, cx| p.enter_translate(cx),
+                                |p, _: &ClickEvent, _, cx| p.open_translation(cx),
                             )),
                         )
                         .child(
@@ -1146,88 +871,6 @@ impl Render for Panel {
                                 },
                             )),
                         );
-                } else {
-                    let hover = c.hover;
-                    footer = footer
-                        .child(
-                            div()
-                                .id("translate-back")
-                                .h(px(34.0))
-                                .px(px(12.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .rounded(px(6.0))
-                                .text_color(rgb(c.muted))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(hover)))
-                                .child(icon(icons::BACK, 15.0, c.muted))
-                                .child(self.t("返回识别"))
-                                .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
-                                    p.mode = Mode::Ocr;
-                                    if p.ocr.is_none() && p.busy.is_none() {
-                                        p.recognize(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .children(message(self))
-                        .child(div().flex_1())
-                        .children(
-                            (self.overlay.is_some() && self.show_image && self.preview.is_some()).then(|| {
-                                let shown = self.show_overlay;
-                                tool_button(
-                                    "translate-overlay",
-                                    icons::EYE,
-                                    self.t(if shown { "显示原文" } else { "显示译文" }),
-                                    shown,
-                                    true,
-                                    &c,
-                                )
-                                .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
-                                    p.show_overlay = !p.show_overlay;
-                                    cx.notify();
-                                }))
-                            }),
-                        )
-                        .child(pin)
-                        // 原地覆盖时不提供隐藏原图（没有侧边面板可切换）；退回文字面板时保留。
-                        .children((!only).then(|| {
-                            tool_button(
-                                "translate-image",
-                                icons::IMAGE,
-                                self.t(if self.show_image {
-                                    "隐藏原图"
-                                } else {
-                                    "显示原图"
-                                }),
-                                self.show_image,
-                                true,
-                                &c,
-                            )
-                            .on_click(cx.listener(
-                                |p, _: &ClickEvent, _, cx| {
-                                    p.show_image = !p.show_image;
-                                    cx.notify();
-                                },
-                            ))
-                        }))
-                        // 只显示原图时右侧面板的复制按钮不在，底栏补上主操作。
-                        .children(only.then(|| {
-                            let translated = !self.translated.read(cx).value().trim().is_empty();
-                            footer_button(
-                                "translate-copy-overlay",
-                                Some(icons::COPY),
-                                self.t("复制译文"),
-                                true,
-                                translated && self.busy.is_none(),
-                                &c,
-                            )
-                            .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
-                                let value = p.translated.read(cx).value().to_string();
-                                p.copy(value, "译文已复制。", cx);
-                            }))
-                        }));
                 }
                 (content, footer)
             }

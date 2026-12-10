@@ -1,19 +1,15 @@
-//! 识别结果窗口：文字识别（可编辑草稿）、图片翻译、二维码与条形码。截图与贴图共用。
+//! 识别结果窗口：文字识别（可编辑草稿）、二维码与条形码。截图与贴图共用。
 //!
-//! 截图与贴图的识别结果：
 //! - 识别出内容后截图浮层即关闭，结果窗口独立存活，直到用户关闭；
 //! - OCR 严格使用设置中所选引擎（本地 PP-OCR、系统 OCR、WeChat OCR（实验性，仅 Windows x64）、在线服务），
 //!   设置“自动复制”“自动合并换行”；
-//! - 进入翻译视图（截图翻译或点击“翻译文字”）即视为确认，自动用所选服务翻译识别出的文字；
-//! - 截图翻译默认原地覆盖：原文未改动时按段落翻译，并把译文按原图配色画回原位置
-//!   （`snap_core::recognition::overlay`），窗口只显示原图；缺坐标、倾斜或出错时才显示文字面板；
+//! - “翻译文字”把当前草稿交给文字翻译窗口（`translation_window.rs`）；图片翻译在截图浮层与贴图上
+//!   原地完成（`crate::inline_translate`），不经过本窗口；
 //! - 原图支持缩放：滚轮或 Ctrl +/- 以光标（或中心）为锚点缩放，放大后左键拖动平移，双击或 Ctrl+0 还原；
 //! - 二维码 / 条形码逐个列出格式与内容，只在用户确认后才打开 HTTP/HTTPS 链接。
-//! 识别与翻译在后台线程执行（翻译用一个临时的单线程 tokio 运行时承载异步 HTTP 请求）。
 //!
-//! 文字翻译窗口复用同一面板、不带图片：“翻译”快捷键先在前台应用
-//! 复制选中文字（core `recognition::selected_text`；X11 读 PRIMARY 选区），取到时自动翻译，否则打开空白窗口
-//! 手动输入；窗口内可“截图翻译”。
+//! “翻译”快捷键先在前台应用复制选中文字（core `recognition::selected_text`；X11 读 PRIMARY 选区），
+//! 再打开文字翻译窗口。
 #[path = "recognition_ui.rs"]
 mod ui;
 use gpui_kit::{
@@ -26,8 +22,6 @@ use snap_core::{
         self,
         ocr::OcrResult,
         Engines,
-        overlay::{self, Paragraph},
-        providers::TranslationRequest,
         codes::CodeItem,
     },
     settings::Settings,
@@ -37,20 +31,11 @@ use std::{sync::Arc, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Ocr,
+    /// 图片翻译：截图的“截图后动作”与贴图菜单项，原地完成；识别窗口按文字识别打开。
     Translate,
     /// 二维码与条形码（沿用 `Qr` 名称，截图与贴图的入口不变）。
     Qr,
 }
-
-/// 翻译目标语言（与 `providers::language` 支持的集合一致）。
-const TARGETS: [(&str, &str); 6] = [
-    ("zh-CN", "简体中文"),
-    ("en", "英语"),
-    ("ja", "日语"),
-    ("ko", "韩语"),
-    ("fr", "法语"),
-    ("de", "德语"),
-];
 
 /// 本地 PP-OCR 与微信 OCR 连接在进程内共享；空闲五分钟后释放模型与连接。
 struct SharedEngines(Arc<Engines>);
@@ -72,22 +57,6 @@ fn local_engine(cx: &mut App) -> Arc<Engines> {
     })
     .detach();
     local
-}
-
-/// 把识别文字切成翻译段落：按空行分段，最多 50 段（超出部分并入最后一段）。
-pub fn segments(text: &str) -> Vec<String> {
-    let mut parts: Vec<String> = text
-        .replace("\r\n", "\n")
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if parts.len() > 50 {
-        let tail = parts.split_off(49).join("\n\n");
-        parts.push(tail);
-    }
-    parts
 }
 
 /// “翻译”快捷键：记下前台窗口，后台复制其中选中的文字后打开文字翻译窗口；同一时间只执行一次。
@@ -176,8 +145,7 @@ fn title(settings: &Settings, mode: Mode) -> String {
     text(
         settings,
         match mode {
-            Mode::Ocr => "文字识别结果",
-            Mode::Translate => "图片翻译",
+            Mode::Ocr | Mode::Translate => "文字识别结果",
             Mode::Qr => "二维码 / 条形码识别",
         },
     )
@@ -193,9 +161,6 @@ struct Panel {
     /// 识别结果草稿（可编辑）与原始识别结果。
     draft: Entity<TextareaState>,
     ocr: Option<OcrResult>,
-    /// 译文（可编辑、可复制）。
-    translated: Entity<TextareaState>,
-    target: String,
     codes: Option<Vec<CodeItem>>,
     /// 待确认打开的码内链接（`codes` 的下标）。
     pending_link: Option<usize>,
@@ -205,19 +170,10 @@ struct Panel {
     focus: FocusHandle,
     /// 识别结果首次就绪时填入草稿（需要窗口，留到下次渲染执行）。
     fill: Option<String>,
-    fill_translation: Option<String>,
     /// 窗口置顶；新窗口为普通层级。
     pinned: bool,
     /// 显示左侧原图（“显示/隐藏原图”）。
     show_image: bool,
-    /// 识别结果合成的覆盖段落；缺坐标或倾斜时为 None（只能普通翻译）。
-    paragraphs: Option<Vec<Paragraph>>,
-    /// 最近一次按段落翻译的覆盖块；重新翻译或切换语言即清空。
-    overlay: Option<Vec<OverlayItem>>,
-    /// 覆盖块显示译文还是露出原文（底栏眼睛按钮切换）。
-    show_overlay: bool,
-    /// 正在按段落翻译、完成后会覆盖原文；期间就不显示文字面板，避免面板出现又消失。
-    overlay_pending: bool,
     /// 原图相对“适应窗口”的缩放倍数（≥ 1）与平移量（逻辑像素，相对原图栏中心）。
     zoom: f32,
     pan: (f32, f32),
@@ -225,17 +181,6 @@ struct Panel {
     drag: Option<(f32, f32)>,
     /// 最近一次渲染的原图栏尺寸；原图栏位于窗口左上角，事件坐标可直接换算。
     view: (f32, f32),
-    /// 当前译文对应的（目标语言, 原文）；回到翻译视图时两者都没变才沿用旧译文。
-    translated_for: Option<(String, String)>,
-}
-
-/// 一个覆盖块：原图像素坐标下的段落框、行高、译文与取色。
-#[derive(Clone)]
-struct OverlayItem {
-    rect: overlay::Rect,
-    line_height: f32,
-    text: String,
-    colors: overlay::Colors,
 }
 
 impl Panel {
@@ -254,9 +199,6 @@ impl Panel {
             }
             Arc::new(RenderImage::new(vec![image::Frame::new(frame)]))
         });
-        let target = snap_core::recognition::services::translation_config(&settings)
-            .map(|ai| ai.target_language)
-            .unwrap_or_else(|_| "zh-CN".into());
         // 新窗口没有任何元素持有焦点时按键无处投递，Esc 关不掉窗口；先聚焦面板根节点，
         // 按键沿焦点路径冒泡到 `key`。点进文本框后焦点移入文本框，Esc 仍会冒泡上来。
         let focus = cx.focus_handle();
@@ -266,11 +208,9 @@ impl Panel {
             preview,
             mode,
             draft: cx.new(|cx| TextareaState::new(window, cx)),
-            translated: cx.new(|cx| TextareaState::new(window, cx)),
             settings,
             local,
             ocr: None,
-            target,
             codes: None,
             pending_link: None,
             busy: None,
@@ -278,29 +218,13 @@ impl Panel {
             message: None,
             focus,
             fill: None,
-            fill_translation: None,
             pinned: false,
             show_image: true,
-            paragraphs: None,
-            overlay: None,
-            show_overlay: true,
-            overlay_pending: false,
             zoom: 1.0,
             pan: (0.0, 0.0),
             drag: None,
             view: (0.0, 0.0),
-            translated_for: None,
         }
-    }
-
-    /// 截图翻译只显示原图（译文原地画在图上，不再提供侧边面板）：识别中、按段落翻译中或已有覆盖结果时。
-    /// 出错（需要看到原因）、隐藏原图或识别结果无法覆盖（缺坐标、倾斜）时退回文字面板。
-    fn overlay_only(&self) -> bool {
-        self.mode == Mode::Translate
-            && self.show_image
-            && self.preview.is_some()
-            && self.error.is_none()
-            && (self.overlay.is_some() || self.overlay_pending || self.ocr.is_none())
     }
 
     /// “适应窗口”时原图的显示比例（原图栏留 12 像素边距、底部留提示行）。
@@ -396,15 +320,8 @@ impl Panel {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             panel.message = Some(panel.t("已复制识别文字"));
                         }
-                        panel.paragraphs = overlay::paragraphs(&result.lines);
-                        panel.overlay = None;
-                        panel.translated_for = None;
                         panel.fill = Some(text.clone());
                         panel.ocr = Some(result);
-                        // 截图翻译入口：识别完成即自动翻译。
-                        if panel.mode == Mode::Translate && !text.trim().is_empty() {
-                            panel.translate_text(text, cx);
-                        }
                     }
                     Err(error) => {
                         crate::logging::event("gpui.ocr_failed").message(&error).warn();
@@ -457,133 +374,12 @@ impl Panel {
         .detach();
     }
 
-    /// 切换到翻译视图；尚无当前语言的译文时自动翻译（进入翻译视图即视为确认发送）。
-    fn enter_translate(&mut self, cx: &mut Context<Self>) {
-        self.mode = Mode::Translate;
-        let current = (self.target.clone(), self.draft.read(cx).value().to_string());
-        if self.busy.is_none() && self.translated_for.as_ref() != Some(&current) {
-            self.translate(cx);
+    /// “翻译文字”：把当前草稿（含手动修正）交给文字翻译窗口并立即翻译。
+    fn open_translation(&mut self, cx: &mut Context<Self>) {
+        let text = self.draft.read(cx).value().to_string();
+        if !text.trim().is_empty() {
+            open_text(cx, Some(text));
         }
-        cx.notify();
-    }
-
-    /// 切换目标语言并立即重新翻译。
-    fn set_target(&mut self, code: &str, cx: &mut Context<Self>) {
-        if self.target == code {
-            return;
-        }
-        self.target = code.into();
-        self.fill_translation = Some(String::new());
-        self.overlay = None;
-        self.translated_for = None;
-        if self.busy.is_none() {
-            self.translate(cx);
-        }
-        cx.notify();
-    }
-
-    /// 点击翻译按钮或进入翻译视图即视为确认上传识别文字。
-    fn translate(&mut self, cx: &mut Context<Self>) {
-        let source = self.draft.read(cx).value().to_string();
-        self.translate_text(source, cx);
-    }
-
-    fn translate_text(&mut self, source: String, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
-            return;
-        }
-        // 覆盖模式：识别段落可用且原文未改动时按段落翻译，译文才能一一对应原图位置。
-        let paragraphs = self
-            .paragraphs
-            .clone()
-            .filter(|list| self.image.is_some() && overlay::matches(&source, list));
-        let mut texts = segments(&source);
-        if texts.is_empty() {
-            self.error = Some(self.t("没有可翻译的文字。"));
-            cx.notify();
-            return;
-        }
-        let mut ai = match recognition::services::translation_config(&self.settings) {
-            Ok(ai) => ai,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        ai.target_language = self.target.clone();
-        if let Err(error) = ai.ready() {
-            self.error = Some(error);
-            cx.notify();
-            return;
-        }
-        if let Some(list) = &paragraphs {
-            texts = list.iter().map(|p| p.text.clone()).collect();
-        }
-        let request = TranslationRequest { texts, source_language: None, target_language: self.target.clone() };
-        if let Err(error) = request.validate() {
-            self.error = Some(error);
-            cx.notify();
-            return;
-        }
-        let keys = recognition::services::key_ids(&self.settings, &ai.service_id);
-        let auto_copy = ai.auto_copy;
-        let done_key = (self.target.clone(), source.clone());
-        // 取色需要原图与识别坐标的比例；识别引擎可能缩放过输入图片。
-        let sample = paragraphs
-            .zip(self.image.clone())
-            .zip(self.ocr.as_ref().map(|r| (r.image_width, r.image_height)));
-        self.overlay_pending = sample.is_some();
-        self.busy = Some("正在翻译…");
-        self.error = None;
-        self.message = None;
-        self.overlay = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            // 请求在 core 的共享网络线程上执行，连接跨次复用。
-            let result = recognition::providers::spawn_translate(ai, request, keys).await;
-            // 覆盖模式在后台线程按段落取色（逐像素扫描），完成后连同译文一起交给界面。
-            let result = match (result, sample) {
-                (Ok(texts), Some(((list, image), (ocr_width, ocr_height)))) if texts.len() == list.len() => {
-                    let items = cx
-                        .background_executor()
-                        .spawn({
-                            let texts = texts.clone();
-                            async move { overlay_items(&image, ocr_width, ocr_height, &list, texts) }
-                        })
-                        .await;
-                    Ok((texts, items))
-                }
-                (result, _) => result.map(|texts| (texts, None)),
-            };
-            let _ = this.update(cx, |panel, cx| {
-                panel.busy = None;
-                panel.overlay_pending = false;
-                match result {
-                    Ok((texts, items)) => {
-                        log::info!(
-                            "event=gpui.translation_finished segments={} overlay={}",
-                            texts.len(),
-                            items.is_some()
-                        );
-                        let text = texts.join("\n\n");
-                        panel.overlay = items;
-                        panel.show_overlay = true;
-                        panel.translated_for = Some(done_key);
-                        panel.fill_translation = Some(text.clone());
-                        if auto_copy {
-                            panel.copy(text, "译文已复制。", cx);
-                        }
-                    }
-                    Err(error) => {
-                        log::warn!("event=gpui.translation_failed");
-                        panel.error = Some(error);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn copy(&mut self, value: String, done: &'static str, cx: &mut Context<Self>) {
@@ -613,56 +409,5 @@ impl Panel {
                 window.remove_window();
             }
         }
-    }
-}
-
-/// 把段落框从识别坐标换算到原图像素后取色；识别坐标与原图宽高比不一致（被裁剪或变形）时不覆盖，避免错位。
-fn overlay_items(
-    image: &RgbaImage,
-    ocr_width: u32,
-    ocr_height: u32,
-    paragraphs: &[Paragraph],
-    texts: Vec<String>,
-) -> Option<Vec<OverlayItem>> {
-    let sx = image.width() as f32 / ocr_width.max(1) as f32;
-    let sy = image.height() as f32 / ocr_height.max(1) as f32;
-    if (sx - sy).abs() > sx.max(sy) * 0.02 {
-        return None;
-    }
-    Some(
-        paragraphs
-            .iter()
-            .zip(texts)
-            .map(|(paragraph, text)| {
-                let r = paragraph.rect;
-                let rect = overlay::Rect {
-                    x: r.x * sx,
-                    y: r.y * sy,
-                    width: r.width * sx,
-                    height: r.height * sy,
-                };
-                OverlayItem {
-                    rect,
-                    line_height: paragraph.line_height * sy,
-                    text,
-                    colors: overlay::sample_colors(image, rect),
-                }
-            })
-            .collect(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::segments;
-
-    #[test]
-    fn segments_split_paragraphs_and_cap_at_fifty() {
-        assert_eq!(segments("a\nb\n\n\n c \n\n"), vec!["a\nb", "c"]);
-        assert!(segments("  \n\n ").is_empty());
-        let many = (0..60).map(|i| i.to_string()).collect::<Vec<_>>().join("\n\n");
-        let parts = segments(&many);
-        assert_eq!(parts.len(), 50);
-        assert!(parts[49].starts_with("49") && parts[49].ends_with("59"));
     }
 }

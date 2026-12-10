@@ -14,6 +14,7 @@ mod cli;
 mod clipboard;
 mod clipboard_export;
 mod clipboard_preview;
+mod inline_translate;
 mod countdown;
 mod drag_out;
 mod logging;
