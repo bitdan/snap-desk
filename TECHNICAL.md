@@ -50,7 +50,7 @@ DeepSeek 可在 OCR、翻译或服务管理中选择预设；服务管理保存�
 
 - 文本模型与视觉模型分别配置；兼容文本协议不表示模型支持图片输入。
 - 系统凭据按连接与服务地址隔离；更改地址不会把旧地址的密钥发送给新地址。
-- 凭据存入 Windows 凭据库，配置导出只携带非敏感字段。
+- 凭据存入系统凭据库：Windows 凭据管理器、macOS 钥匙串、Linux Secret Service（没有密钥环服务时报错，不降级写文件）；配置导出只携带非敏感字段。实现见 [ai_credentials.rs](crates/snap-core/src/recognition/ai_credentials.rs)。
 - 当前使用 API Key / Token；官方凭据页面入口只打开服务商页面，不等同于 OAuth 授权。
 - 已保存的自定义同步地址保持原值；选择新的官方异步地址不会自动迁移旧凭据。
 - 本地 OCR / 翻译资源按需下载或导入，进行校验并支持空闲回收。
@@ -59,12 +59,30 @@ DeepSeek 可在 OCR、翻译或服务管理中选择预设；服务管理保存�
 
 | 职责 | 文件 |
 | --- | --- |
-| 服务管理界面 | [settings_services.rs](apps/desktop-gpui/src/settings_services.rs) |
+| 服务管理界面 | [settings_services.rs](apps/desktop-gpui/src/settings_services.rs)（服务预设在 [settings_recognition.rs](apps/desktop-gpui/src/settings_recognition.rs)） |
 | 服务目录、配置与凭据操作 | [services.rs](crates/snap-core/src/recognition/services.rs) |
 | OCR 引擎选择 | [recognition/mod.rs](crates/snap-core/src/recognition/mod.rs) |
 | 在线 OCR 适配 | [online_ocr.rs](crates/snap-core/src/recognition/online_ocr.rs) |
 | Paddle 异步任务与结果解析 | [paddle_ocr.rs](crates/snap-core/src/recognition/paddle_ocr.rs) |
 | 在线文本翻译 | [providers/](crates/snap-core/src/recognition/providers/) |
+| 截图 / 贴图原地翻译 | [inline_translate.rs](apps/desktop-gpui/src/inline_translate.rs) |
+
+## 命令行
+
+主程序带两个可写进脚本的子命令，不打开界面、不经单实例转交，在当前进程里完成后退出：
+
+```text
+snap-desk capture [-o <文件>|-] [--region X,Y,W,H] [--primary] [--cursor]
+snap-desk ocr [<图片>|-] [--region X,Y,W,H] [--primary] [--json] [--merge-lines|--keep-lines]
+snap-desk help
+```
+
+- `--region` 为全局物理像素，主屏左上角为 0,0；macOS 只截鼠标所在屏（`--primary` 为主屏）。
+- 解析与执行在 [snap-core/src/cli.rs](crates/snap-core/src/cli.rs)，控制台对接与退出码在 [apps/desktop-gpui/src/cli.rs](apps/desktop-gpui/src/cli.rs)。
+- `--action <名称>` 与子命令不同：它让已运行的应用打开对应界面，用于把系统快捷键绑定到截图等动作（Wayland 无法注册全局快捷键时）。
+- Windows 的主程序是窗口程序，终端不会等它结束；安装包另带 `snap-desk.com`（[apps/console-launcher](apps/console-launcher/)），在终端里输入 `snap-desk` 时优先命中它，由它启动主程序、转发输出并返回退出码。
+
+用户用法见[常见问题](docs/guide/faq.md#cli)。
 
 ## 本地开发
 
@@ -110,8 +128,9 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 
 ### 持续集成
 
-- 推送到 `master` 和 PR 触发脚本检查 / 测试，以及 Windows、macOS、Linux 三个平台的 `cargo test --workspace`；非 Windows 的平台分支只在这里被编译。
-- 只改 `*.md`、`docs/` 或 `LICENSE` 的提交不触发 CI；测试与构建不读取这些文件，同时改了代码的提交照常运行。`legal/` 下的许可文本由校验脚本按字节审核，不在跳过范围内。
+- `ci.yml`：推送到 `master` 和 PR 时，在 Windows、macOS、Linux 三个平台运行 snap-core 边界与内嵌资源检查（`check:architecture`）和 `cargo test --workspace`；非 Windows 的平台分支只在这里被编译。只改 `*.md`、`docs/`、`LICENSE` 或打包脚本（`scripts/*.mjs`、`package.json`、`package-lock.json`）的提交不触发它；`legal/` 下的许可文本由校验脚本按字节审核，不在跳过范围内。
+- `scripts.yml`：只在 `scripts/*.mjs`、`tools/`、`package.json`、`package-lock.json`、`Cargo.lock` 变化时运行 `npm test` 中的脚本测试；纯 Rust 改动不触发。
+- 手动工作流：`check-secrets.yml` 实际验证发布用 secrets 是否可用（配置或轮换令牌后运行一次）；`recover-release.yml` 按标签恢复已有的 Release 草稿。
 - 提交信息以 `chore(release):` 开头的发版准备提交跳过测试，随后推送的标签会在发布流水线里运行同一套测试。
 - 测试包（`test-build.yml`）为任意分支构建安装包，不发布 Release、不签名、不生成更新清单：在 Actions 中手动运行并选择平台（`gh workflow run test-build.yml --ref <分支> -f platform=windows|macos|linux|all`），或给 PR 加 `test-build`（全部平台）/ `mac-build`（仅 macOS）标签。安装包作为 Actions 附件保留 7 天；测试包没有内置更新公钥，不能检查更新；macOS 与正式版使用同一张自签名证书。
 
@@ -122,25 +141,37 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 ```text
 Cargo.toml             # workspace 根；Cargo.lock 与 target/ 在仓库根目录
 apps/desktop-gpui/     # 桌面应用（主程序 snap-desk-gpui，打包时复制为 snap-desk）
-  src/shell.rs         # 启动组装、托盘、全局快捷键与单实例转发
-  src/capture*.rs · selection.rs · magnifier.rs · scroll.rs · recording.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出）、滚动截图与录屏
+  src/shell.rs         # 启动组装、托盘、全局快捷键（single_instance.rs 单实例转发）
+  src/cli.rs           # 命令行子命令的控制台对接与退出码
+  src/theme.rs         # 界面配色：浅色 / 深色调色板、设置窗口配色、截图浮层的深色标签（hud）
+  src/toast.rs · logging.rs · drag_out.rs  # 角落提示、日志、拖出文件
+  src/capture*.rs · selection.rs · magnifier.rs · countdown.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出、capture_history 截图历史）、取色放大镜、延时倒计时
+  src/scroll.rs · scroll_result.rs · recording.rs  # 滚动截图与结果窗口、录屏
   src/annotate*.rs · live_annotate.rs  # 标注（annotate_layers 预览图层、annotate_toolbar 工具栏）
   src/pins.rs · native.rs              # 桌面贴图（含画中画的实时刷新）与平台窗口能力
   src/polish_window.rs · polish_export.rs  # 录屏编辑窗口（录后编辑）与导出进度
   src/clipboard*.rs · shelf.rs         # 剪贴板历史与顶部暂存架
-  src/recognition*.rs · translation_window.rs  # OCR、二维码 / 条形码与翻译
+  src/recognition*.rs · translation_window.rs · inline_translate.rs  # 识别工作区、二维码 / 条形码、翻译窗口与截图 / 贴图原地翻译
   src/settings_*.rs    # 设置窗口（settings_window.rs 外壳与共用控件，其余为各分类页）
   src/updater.rs       # 在线更新（portable.ps1 为独立 EXE 的替换脚本）
-  assets/              # 界面图标与服务商品牌图
+  assets/              # 界面图标（Lucide）与服务商品牌图
+apps/console-launcher/ # Windows 控制台启动器 snap-desk.com：让终端等待命令行子命令并取得退出码
+crates/snap-gpu/       # wgpu GPU 合成引擎，与录屏和界面无关
 crates/snap-core/      # 与界面无关的业务核心
   src/capture/         # 桌面采集与窗口/控件候选（Windows、macOS、Linux X11/Wayland）、选区合成；画中画来源（live_windows.rs 的 DWM 缩略图、live_macos.rs 的 ScreenCaptureKit 流，区域取帧复用 recording/capture）
   src/settings/        # 设置模型、校验、落盘与快捷键事务
+  src/scroll/          # 滚动截图：采集、稳定检测、匹配、拼接与锚点恢复
+  src/annotations/     # 标注编辑、样式偏好与光栅化（annotations.rs 为入口）
+  src/diagnostics/     # 详细日志（脱敏）、运行环境快照与诊断包
+  src/cli.rs           # 命令行子命令（capture / ocr）的解析与执行
   src/recognition/     # 服务目录、OCR、贴图文字层（选择文字）、翻译与凭据
   src/clipboard/       # 历史模型、分类、SQLite 仓库与 Windows 图片剪贴板
   src/recording/       # 录屏采集、编码与输入事件；美化录制的光标轨道与美化导出（polish/：自动缩放、镜头、光标重画与外框合成）
   src/pins/            # 贴图布局、像素预算、缩放步进、变换、图片文件解码与文字贴图
   src/updates/         # 更新清单、下载与签名校验
   src/export.rs · annotations.rs · text_image.rs  # 导出、标注渲染与文字转图片
+  src/auto_save.rs · history_store.rs · save_dialog.rs · trash.rs · drag.rs  # 自动保存与清理、截图 / 贴图历史存储、保存对话框、回收站、拖出到其他应用
+  src/paths.rs · resources.rs · autostart.rs · i18n.rs  # 数据目录、下载资源（OCR 模型、运行库、字体）、开机启动与界面文案
   src/platform.rs · desktop_support.rs · x11.rs · wayland_probe.rs · macos.rs  # 平台设施
   i18n/                # 界面与原生文案的英文词典
   tests/fixtures/      # 测试字体
