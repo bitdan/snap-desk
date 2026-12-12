@@ -947,7 +947,7 @@ pub fn error_row(message: String) -> Div {
         .rounded(px(6.0))
         .bg(rgb(surface()))
         .text_xs()
-        .text_color(rgb(0xfb7185))
+        .text_color(rgb(crate::theme::c().error_text))
         .child(message)
 }
 

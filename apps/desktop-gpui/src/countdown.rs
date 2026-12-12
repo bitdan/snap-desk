@@ -51,10 +51,10 @@ impl Render for View {
             .gap(px(6.0))
             // 与截图浮层提示同一套深色圆角框。
             .rounded(px(10.0))
-            .bg(rgba(0x242330ed))
-            .text_color(rgb(0xffffff))
+            .bg(rgba(crate::theme::hud::BG))
+            .text_color(rgb(crate::theme::hud::TEXT))
             .child(div().text_size(px(56.0)).font_weight(FontWeight::SEMIBOLD).child(self.remaining.to_string()))
-            .child(div().px(px(12.0)).text_xs().text_color(rgb(0xb7b4c8)).child(self.hint.clone()))
+            .child(div().px(px(12.0)).text_xs().text_color(rgb(crate::theme::hud::MUTED)).child(self.hint.clone()))
     }
 }
 
