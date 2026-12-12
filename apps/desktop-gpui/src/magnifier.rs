@@ -3,6 +3,7 @@
 //! 放大镜与取色：
 //! Shift 切换 HEX / RGB，C 复制色值（保留截图会话，可继续取色或框选），P 切换全局/相对坐标。
 //! 像素格直接用 225 个纯色方块绘制，不生成纹理，光标高频移动时没有 GPU 上传与释放。
+use crate::theme::hud;
 use gpui_kit::*;
 use image::RgbaImage;
 
@@ -77,8 +78,8 @@ pub fn element(
     }
     let center = radius as f32 * ZOOM;
     grid = grid
-        .child(div().absolute().left(px(0.0)).top(px(center + ZOOM / 2.0 - 0.5)).w_full().h(px(1.0)).bg(rgba(0x2f80ff80)))
-        .child(div().absolute().top(px(0.0)).left(px(center + ZOOM / 2.0 - 0.5)).h_full().w(px(1.0)).bg(rgba(0x2f80ff80)))
+        .child(div().absolute().left(px(0.0)).top(px(center + ZOOM / 2.0 - 0.5)).w_full().h(px(1.0)).bg(rgba(hud::ACCENT << 8 | 0x80)))
+        .child(div().absolute().top(px(0.0)).left(px(center + ZOOM / 2.0 - 0.5)).h_full().w(px(1.0)).bg(rgba(hud::ACCENT << 8 | 0x80)))
         .child(div().absolute().left(px(center - 1.0)).top(px(center - 1.0)).size(px(ZOOM + 2.0)).border_1().border_color(rgb(0xffffff)));
     let (cx, cy) = if picker.relative {
         (i64::from(pixel.0) - i64::from(origin.0), i64::from(pixel.1) - i64::from(origin.1))
@@ -90,7 +91,7 @@ pub fn element(
         .and_then(|hex| u32::from_str_radix(&hex[1..], 16).ok())
         .unwrap_or(0);
     let hint = |message: String, highlight: bool| {
-        div().text_xs().text_color(rgb(if highlight { 0x86efac } else { 0xa1a1aa })).child(message)
+        div().text_xs().text_color(rgb(if highlight { hud::OK } else { hud::MUTED })).child(message)
     };
     div()
         .absolute()
@@ -101,12 +102,10 @@ pub fn element(
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .rounded(px(6.0))
-        .bg(rgba(0x18181be8))
-        .border_1()
-        .border_color(rgb(0x3f3f46))
+        .rounded(px(hud::RADIUS))
+        .bg(rgba(hud::BG))
         .shadow_lg()
-        .text_color(rgb(0xf4f4f5))
+        .text_color(rgb(hud::TEXT))
         .child(grid)
         .child(
             div()

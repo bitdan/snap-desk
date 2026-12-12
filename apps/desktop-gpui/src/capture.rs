@@ -21,6 +21,7 @@
 //! 物理像素，导出时随选区一起交给 `compose`。已有标注时选区不能再移动或缩放（避免标注被裁掉）。
 use crate::annotate::{self, Action, Editor, Job, Layers, Tool, ToolbarProps};
 use crate::magnifier::{self, Picker};
+use crate::theme::hud;
 use crate::recognition::Mode as RecognitionMode;
 use crate::selection::{self, Handle, Snap, SnapKind};
 use gpui_kit::{
@@ -52,10 +53,8 @@ use grab::Deferred;
 pub use output::*;
 use size_panel::*;
 
-/// 选区边框与吸附框（#60a5fa）。
-const ACCENT: u32 = 0x60a5fa;
-/// 手柄边框。
-const HANDLE_BORDER: u32 = 0x3b82f6;
+/// 选区边框、吸附框与手柄边框（#60a5fa）。
+const ACCENT: u32 = hud::ACCENT;
 /// 选区外的遮罩：半透明黑，保留冻结画面可辨认。
 const MASK: u32 = 0x0000_0066;
 /// 手柄命中半径与绘制边长（逻辑像素）。
@@ -1293,7 +1292,7 @@ fn current(cx: &App) -> Option<Entity<Session>> {
 }
 
 /// 模式条占据的大致范围（逻辑像素，从屏幕左上角量起）；宽度按最长的语言估算，选区与它重叠时隐藏模式条。
-const MODE_BAR_EXTENT: (f32, f32) = (680.0, 56.0);
+const MODE_BAR_EXTENT: (f32, f32) = (720.0, 56.0);
 
 /// 选区（本屏逻辑坐标）是否压到左上角的模式条。
 fn covers_mode_bar(b: Bounds<Pixels>) -> bool {
@@ -1303,7 +1302,8 @@ fn covers_mode_bar(b: Bounds<Pixels>) -> bool {
 /// 截图历史模式条：上一张、位置、下一张。
 fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) -> Stateful<Div> {
     let enabled = !s.busy && !s.editor.pending && !s.editor.interacting();
-    let button = |id: &'static str, label: String, on: bool| {
+    // 按钮文字后的快捷键用次要文字色，与名称分开。
+    let button = |id: &'static str, label: String, key: &'static str, on: bool| {
         let button = div()
             .id(id)
             .h(px(30.0))
@@ -1316,7 +1316,8 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
             // 只有按钮拦截按下；按钮之间的空隙与模式条内边距照常穿到浮层，可以吸附或开始框选。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(label);
+            .child(label)
+            .children((!key.is_empty()).then(|| div().text_color(rgb(annotate::muted())).child(key)));
         if on {
             button.cursor_pointer().hover(|b| b.bg(rgb(annotate::hover())))
         } else {
@@ -1339,11 +1340,11 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
         .border_color(rgb(annotate::border()))
         .bg(rgb(annotate::surface()))
         .shadow_lg()
-        .text_xs()
+        .text_size(px(13.0))
         .text_color(rgb(annotate::text()));
     if !s.recording {
         let previous = enabled && has_history;
-        let mut back = button("capture-replay-previous", s.text("上一张 ,"), previous);
+        let mut back = button("capture-replay-previous", s.text("上一张"), ",", previous);
         if previous {
             back = back.on_click(|_, _, cx| history::replay(cx, history::Direction::Previous));
         }
@@ -1357,7 +1358,7 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
             );
         }
         let next = enabled && position.is_some();
-        let mut forward = button("capture-replay-next", s.text("下一张 ."), next);
+        let mut forward = button("capture-replay-next", s.text("下一张"), ".", next);
         if next {
             forward = forward.on_click(|_, _, cx| history::replay(cx, history::Direction::Next));
         }
@@ -1365,7 +1366,7 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
     }
     if !s.recording {
         let live = enabled && position.is_none();
-        let mut refresh = button("capture-refresh", s.text("截取界面 F5"), live);
+        let mut refresh = button("capture-refresh", s.text("截取界面"), "F5", live);
         if live {
             refresh = refresh.on_click(|_, _, cx| history::refresh(cx));
         }
@@ -1373,17 +1374,18 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
     }
     if !s.recording {
         let switchable = enabled && s.can_switch_shape();
-        bar = bar.child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(rgb(annotate::border())));
-        for (id, label, mode) in [
-            ("capture-shape-rect", "矩形", ShapeMode::Rect),
-            ("capture-shape-free", "自由 F", ShapeMode::Free),
-            ("capture-shape-polyline", "折线 L", ShapeMode::Polyline),
-            ("capture-shape-windows", "多窗口 M", ShapeMode::Windows),
+        bar = bar.child(annotate::divider());
+        for (id, label, key, mode) in [
+            ("capture-shape-rect", "矩形", "", ShapeMode::Rect),
+            ("capture-shape-free", "自由", "F", ShapeMode::Free),
+            ("capture-shape-polyline", "折线", "L", ShapeMode::Polyline),
+            ("capture-shape-windows", "多窗口", "M", ShapeMode::Windows),
         ] {
             let active = s.shape_mode == mode;
-            let mut item = button(id, s.text(label), switchable || active);
+            let mut item = button(id, s.text(label), key, switchable || active);
             if active {
-                item = item.bg(rgb(annotate::hover())).text_color(rgb(ACCENT));
+                // 选中态与标注工具栏一致：淡色强调底 + 强调色文字。
+                item = item.bg(rgb(annotate::active_bg())).text_color(rgb(annotate::active_fg()));
             }
             if switchable {
                 item = item.on_click(move |_, _, cx| {
@@ -1397,12 +1399,12 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
             }
             bar = bar.child(item);
         }
-        bar = bar.child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(rgb(annotate::border())));
+        bar = bar.child(annotate::divider());
     }
     let recent = enabled
         && !s.selection_locked()
         && recent::restore(s.recent.as_ref(), s.image.width(), s.image.height(), &s.layout_key).is_some();
-    let mut restore = button("capture-recent", s.text("最近选区 R"), recent)
+    let mut restore = button("capture-recent", s.text("最近选区"), "R", recent)
         .child(annotate::icon(annotate::icons::FOCUS, annotate::text()).size(px(15.0)));
     if recent {
         restore = restore.on_click(|_, _, cx| {
@@ -1452,20 +1454,20 @@ fn capture_tip(s: &Session) -> Div {
                 .hover(|tip| tip.opacity(0.0))
                 .px(px(24.0))
                 .py(px(14.0))
-                .rounded(px(10.0))
-                .bg(rgba(0x242330ed))
+                .rounded(px(hud::RADIUS))
+                .bg(rgba(hud::BG))
                 .text_size(px(14.0))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(hud::TEXT))
                 .flex()
                 .flex_wrap()
                 .items_baseline()
                 .justify_center()
                 .gap_x(px(20.0))
                 .child(s.text(main))
-                .child(div().text_xs().text_color(rgb(0xb7b4c8)).child(s.text(keys)))
+                .child(div().text_xs().text_color(rgb(hud::MUTED)).child(s.text(keys)))
                 // 锁定了比例时提示：拖动会保持该比例（在选区尺寸标签打开的尺寸条里解除）。
                 .children(s.ratio().map(|(w, h)| {
-                    div().text_xs().text_color(rgb(0x93c5fd)).child(s.text("比例 {0}").replace("{0}", &format!("{w}:{h}")))
+                    div().text_xs().text_color(rgb(ACCENT)).child(s.text("比例 {0}").replace("{0}", &format!("{w}:{h}")))
                 })),
         )
 }
@@ -1503,10 +1505,10 @@ fn level_label(s: &Session, b: Bounds<Pixels>, viewport: Size<Pixels>) -> Div {
         .px(px(8.0))
         .flex()
         .items_center()
-        .rounded(px(4.0))
-        .bg(rgba(0x242330ed))
+        .rounded(px(hud::RADIUS))
+        .bg(rgba(hud::BG))
         .text_size(px(12.0))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(hud::TEXT))
         .whitespace_nowrap()
         .overflow_hidden()
         .child(parts.join(" · "))
@@ -2946,18 +2948,21 @@ impl Render for Overlay {
                 .absolute()
                 .left(b.origin.x)
                 .top(label_top)
-                .px(px(7.0))
-                .py(px(3.0))
-                .bg(rgba(0x242330dc))
-                .text_size(px(11.0))
-                .text_color(rgb(0xffffff))
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(hud::RADIUS))
+                .bg(rgba(hud::BG))
+                .text_size(px(12.0))
+                .text_color(rgb(hud::TEXT))
                 .whitespace_nowrap()
                 .child(size_label(s, rect));
             if !s.selection_locked() && !s.busy {
                 let tip = s.text("输入位置和尺寸");
                 label = label
                     .cursor_pointer()
-                    .hover(|label| label.bg(rgba(0x2563ebe6)))
+                    .hover(|label| label.bg(rgba(hud::HOVER)))
                     .tooltip(move |_, cx| cx.new(|_| annotate::Tooltip(tip.clone().into())).into())
                     // 标签可能在选区内：按下不能冒泡成移动选区。
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2982,7 +2987,7 @@ impl Render for Overlay {
                         .size(px(HANDLE_SIZE))
                         .bg(rgb(0xffffff))
                         .border_1()
-                        .border_color(rgb(HANDLE_BORDER)),
+                        .border_color(rgb(ACCENT)),
                 );
             }
         }
@@ -3116,7 +3121,7 @@ impl Render for Overlay {
         } else if b.origin.y - px(height + 8.0) >= px(0.0) {
             b.origin.y - px(height + 6.0)
         } else {
-            (bottom - px(height + 6.0)).max(px(4.0))
+            (bottom.min(viewport.height) - px(height + 8.0)).max(px(8.0))
         };
         // 右对齐到选区右边；选区太靠左时改为从屏幕左边起排，避免工具栏被挤出屏幕。
         let min_width = if grouped { 760.0 } else { 1040.0 };
@@ -3148,11 +3153,11 @@ impl Render for Overlay {
         let dx = px(s.toolbar_offset.0);
         // 工具栏的大致范围（宽度按最小排布宽度估算），供尺寸条避让。
         let toolbar_left = if right >= px(min_width) {
-            toolbar = toolbar.right((viewport.width - right).max(px(4.0)) - dx);
-            right.min(viewport.width - px(4.0)) + dx - px(min_width)
+            toolbar = toolbar.right((viewport.width - right).max(px(8.0)) - dx);
+            right.min(viewport.width - px(8.0)) + dx - px(min_width)
         } else {
-            toolbar = toolbar.left(px(4.0) + dx).items_start();
-            px(4.0) + dx
+            toolbar = toolbar.left(px(8.0) + dx).items_start();
+            px(8.0) + dx
         };
         root = root.child(toolbar);
         if let Some(panel) = panel {

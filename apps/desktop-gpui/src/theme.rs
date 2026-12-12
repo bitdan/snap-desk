@@ -27,6 +27,21 @@ pub struct Palette {
     /// 成功、错误、警告提示文字。
     pub ok_text: u32,
     pub warn_text: u32,
+    pub error_text: u32,
+}
+
+/// 截图浮层上的深色信息标签（顶部提示、层级 / 尺寸标签、取色放大镜）与选区强调色。
+/// 它们画在冻结画面上，不随主题变化，始终是深底浅字；同一位置先后出现的标签因此看起来一致。
+pub mod hud {
+    pub const BG: u32 = 0x242330ed;
+    /// 可点击标签（选区尺寸）的悬停底色。
+    pub const HOVER: u32 = 0x3a3950f2;
+    pub const TEXT: u32 = 0xffffff;
+    pub const MUTED: u32 = 0xb7b4c8;
+    pub const OK: u32 = 0x86efac;
+    pub const RADIUS: f32 = 6.0;
+    /// 选区边框、吸附框、手柄与放大镜十字线。
+    pub const ACCENT: u32 = 0x60a5fa;
 }
 
 pub const DARK_PALETTE: Palette = Palette {
@@ -39,6 +54,7 @@ pub const DARK_PALETTE: Palette = Palette {
     active_fg: 0x93c5fd,
     ok_text: 0x86efac,
     warn_text: 0xfbbf24,
+    error_text: 0xfb7185,
 };
 
 pub const LIGHT_PALETTE: Palette = Palette {
@@ -51,6 +67,7 @@ pub const LIGHT_PALETTE: Palette = Palette {
     active_fg: 0x2563eb,
     ok_text: 0x15803d,
     warn_text: 0xb45309,
+    error_text: 0xdc2626,
 };
 
 /// 剪贴板历史窗口的色值。
