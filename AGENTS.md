@@ -21,8 +21,9 @@
 | 任务 | 先读 |
 | --- | --- |
 | 改任何界面（窗口、设置页、浮层） | [`UI-GUIDELINES.md`](UI-GUIDELINES.md) + 本文[界面与快捷键](#界面与快捷键) |
+| 改功能行为、按键、界面文案 | 本文[用户文档](#用户文档) |
 | 找模块、新增文件、接入 OCR / 翻译服务 | [`TECHNICAL.md`](TECHNICAL.md#代码组织) + 本文[代码组织](#代码组织) |
-| 改官网 `docs/` | 本文[官网页面](#官网页面) |
+| 改官网 `docs/`（页面与 `docs/guide/` 使用指南） | 本文[官网页面](#官网页面)、[用户文档](#用户文档) |
 | 改 `scripts/`、工作流、打包 | 本文[验证](#验证)、[构建](#构建) |
 | 发版、写更新说明 | 本文[发版](#发版与更新说明) |
 | 更新开发进度 | [`Snap_Desk_TODO.md`](Snap_Desk_TODO.md) + 本文[TODO 与交付](#todo-与交付) |
@@ -31,15 +32,15 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `apps/desktop-gpui/` | GPUI 桌面应用，主程序 `snap-desk-gpui`（打包时复制为 `snap-desk`）。按功能分文件：`capture*.rs`、`pins.rs`、`clipboard*.rs`、`recording.rs`、`settings_*.rs` 等；`shell.rs` 负责启动组装与托盘 / 快捷键入口；`shelf.rs` 是顶部暂存架界面。图标与品牌图在 `assets/` |
+| `apps/desktop-gpui/` | GPUI 桌面应用，主程序 `snap-desk-gpui`（打包时复制为 `snap-desk`）。按功能分文件：`capture*.rs`、`pins.rs`、`clipboard*.rs`、`recording.rs`、`settings_*.rs` 等；`shell.rs` 负责启动组装与托盘 / 快捷键入口；`cli.rs` 对接命令行子命令；`theme.rs` 集中界面配色；`shelf.rs` 是顶部暂存架界面。图标与品牌图在 `assets/` |
 | `apps/console-launcher/` | Windows 控制台启动器，安装包里复制为 `snap-desk.com`：让终端等待命令行子命令（`capture`、`ocr` 等）结束并取得退出码 |
-| `crates/snap-core/` | 与界面无关的业务逻辑；界面词典在 `i18n/`。`snap_core::shelf` 只保存暂存架的分类与卡片展示偏好，内容复用剪贴板历史 |
+| `crates/snap-core/` | 与界面无关的业务逻辑（含命令行子命令的解析与执行 `cli.rs`）；界面词典在 `i18n/`。`snap_core::shelf` 只保存暂存架的分类与卡片展示偏好，内容复用剪贴板历史 |
 | `crates/snap-gpu/` | wgpu GPU 合成引擎，与录屏和界面无关 |
 | `resources/` | 应用与打包共用资源：`icons/`、`licenses/`、macOS `Entitlements.plist` / `Info.plist`、`assets/` 下的下载与模型目录 |
 | `tools/release-sign/` | 发布签名工具 |
 | `scripts/` | 版本同步、打包、发布清单、架构检查等 Node 脚本及其测试 |
 | `vendor/gpui-pre-windows/` | GPUI Windows 平台层补丁副本，改动见其中 `SNAP_DESK_PATCH.md` |
-| `docs/` | 官网（GitHub Pages） |
+| `docs/` | 官网（GitHub Pages）；`docs/guide/` 是按功能分页的使用指南 |
 
 规则：
 
@@ -77,7 +78,7 @@
 | 场景 | 做法 |
 | --- | --- |
 | 修改当前页的单项设置（开关、下拉、单个输入框） | 行内直接生效 |
-| 新增 / 编辑独立对象（服务、账号、规则等多字段表单，带保存 / 取消） | 模态对话框，本项目统一用独立窗口；不在列表行下展开表单 |
+| 新增 / 编辑独立对象（服务、账号、规则等多字段表单，带保存 / 取消） | 模态对话框：画在设置窗口内的遮罩弹窗（参照 `settings_services.rs` 的 `service_dialog`），点遮罩或 Esc 关闭；不在列表行下展开表单 |
 
 对话框标题写“添加 / 编辑 + 对象”；底部右侧依次为“取消”“主按钮”；取消或关闭不保存；保存失败保留已填内容供重试。
 
@@ -85,6 +86,7 @@
 
 - 截图默认 `F1`，其他全局功能避开它。
 - 只在功能实现时注册快捷键，不预留占位。
+- 新增或修改按键时同步 `docs/guide/shortcuts.md` 与对应功能页（见[用户文档](#用户文档)）。
 
 ## 官网页面
 
@@ -96,6 +98,15 @@ npx.cmd -y modern-web-guidance@latest retrieve "<id>"
 ```
 
 指南与 `UI-GUIDELINES.md` 或本文件冲突时以项目约定为准。
+
+## 用户文档
+
+`README.md` / `README.en.md` 与 `docs/guide/*.md` 面向用户，描述的是当前行为。
+
+- 改了用户能看到或用到的东西（新功能、按键、按钮名称、默认值、平台限制），在同一 PR 里更新对应的 `docs/guide/` 页面；功能清单或快捷键总表变化时同步两份 README。
+- 按键统一写进 `docs/guide/shortcuts.md`，功能页只写与该功能相关的部分。
+- 界面文案改动时同步 `crates/snap-core/i18n/` 的英文词典；以中文为键，删掉不再使用的旧键。
+- 只写用户操作与结果，不写实现细节；开发与集成信息放 `TECHNICAL.md`。
 
 ## 验证
 

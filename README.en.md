@@ -50,6 +50,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 ![Capture: a selected region with the annotation and action toolbar below](docs/assets/screenshots/annotate.png)
 
 - ✅ Region and full-screen capture, snapping to windows and interface elements
+- ✅ Freehand, polygon, and multi-window capture, transparent outside the shape
 - ✅ Multiple monitors, mixed scaling, capture delay, optional cursor
 - ✅ Magnifier and color picker
 - ✅ Reuse last selection; copy, pin, or save right after selecting
