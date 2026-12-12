@@ -277,7 +277,7 @@
   "区域": "Region",
   "整个屏幕": "Whole screen",
   "拖动框选屏幕": "Drag to select a screen region",
-  "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区": "C for color picker · Esc to cancel · Ctrl / ⌘ + A for full screen · R for recent region",
+  "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区 · 按住 Space 隐藏浮层": "C for color picker · Esc to cancel · Ctrl / ⌘ + A for full screen · R for recent region · Hold Space to hide overlays",
   "最近选区 R": "Recent region · R",
   "自由 F": "Free-form · F",
   "折线 L": "Polygon · L",

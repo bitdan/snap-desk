@@ -158,6 +158,8 @@ pub struct Session {
     /// 工具栏被拖动后的偏移（逻辑像素；双击工具栏恢复位置），与拖动起点。
     toolbar_offset: (f32, f32),
     toolbar_drag: Option<(Point<Pixels>, (f32, f32))>,
+    /// 按住 Space 时为真：暂时隐藏模式条、提示、工具栏、尺寸标签与放大镜，露出并可操作被它们挡住的画面。
+    peek: bool,
     /// 位置与尺寸输入条（单击选区尺寸标签打开）。
     size_editor: Option<SizeEditor>,
     /// 比例锁定、尺寸条单位与尺寸预设（`capture-size.json`），修改即保存。
@@ -855,6 +857,7 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
                         include_cursor: grabbed.include_cursor,
                         toolbar_offset: (0.0, 0.0),
                         toolbar_drag: None,
+                        peek: false,
                         size_editor: None,
                         sizing: sizing::default_path().map(|path| sizing::load(&path)).unwrap_or_default(),
                     });
@@ -1289,6 +1292,14 @@ fn current(cx: &App) -> Option<Entity<Session>> {
     cx.try_global::<CaptureState>()?.session.clone()
 }
 
+/// 模式条占据的大致范围（逻辑像素，从屏幕左上角量起）；宽度按最长的语言估算，选区与它重叠时隐藏模式条。
+const MODE_BAR_EXTENT: (f32, f32) = (680.0, 56.0);
+
+/// 选区（本屏逻辑坐标）是否压到左上角的模式条。
+fn covers_mode_bar(b: Bounds<Pixels>) -> bool {
+    b.origin.x < px(MODE_BAR_EXTENT.0) && b.origin.y < px(MODE_BAR_EXTENT.1)
+}
+
 /// 截图历史模式条：上一张、位置、下一张。
 fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) -> Stateful<Div> {
     let enabled = !s.busy && !s.editor.pending && !s.editor.interacting();
@@ -1301,6 +1312,10 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
             .items_center()
             .gap(px(5.0))
             .rounded(px(6.0))
+            .cursor_default()
+            // 只有按钮拦截按下；按钮之间的空隙与模式条内边距照常穿到浮层，可以吸附或开始框选。
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(label);
         if on {
             button.cursor_pointer().hover(|b| b.bg(rgb(annotate::hover())))
@@ -1325,10 +1340,7 @@ fn mode_bar(s: &Session, position: Option<(usize, usize)>, has_history: bool) ->
         .bg(rgb(annotate::surface()))
         .shadow_lg()
         .text_xs()
-        .text_color(rgb(annotate::text()))
-        .cursor_default()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        .text_color(rgb(annotate::text()));
     if !s.recording {
         let previous = enabled && has_history;
         let mut back = button("capture-replay-previous", s.text("上一张 ,"), previous);
@@ -1422,9 +1434,9 @@ fn capture_tip(s: &Session) -> Div {
     } else if s.shape_mode == ShapeMode::Windows {
         ("单击窗口加入截图，再次单击移除 · 拖动加入区域", "双击或 Enter 完成 · M 回到矩形")
     } else if !s.targets.is_empty() {
-        ("点击吸附 · 滚轮 / Tab 切换层级 · Alt 整个窗口 · 拖动框选", "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区")
+        ("点击吸附 · 滚轮 / Tab 切换层级 · Alt 整个窗口 · 拖动框选", "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区 · 按住 Space 隐藏浮层")
     } else {
-        ("拖动框选屏幕", "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区")
+        ("拖动框选屏幕", "C 取色 · Esc 取消 · Ctrl / ⌘ + A 全屏 · R 最近选区 · 按住 Space 隐藏浮层")
     };
     div()
         .absolute()
@@ -1434,7 +1446,10 @@ fn capture_tip(s: &Session) -> Div {
         .flex()
         .justify_center()
         .child(
+            // 光标移到提示上时隐藏，露出下面的画面与吸附高亮；提示不接收按下，单击照常穿到浮层。
             div()
+                .id("capture-tip")
+                .hover(|tip| tip.opacity(0.0))
                 .px(px(24.0))
                 .py(px(14.0))
                 .rounded(px(10.0))
@@ -1994,6 +2009,19 @@ impl Overlay {
             cx.stop_propagation();
             return;
         }
+        // 按住 Space：暂时隐藏浮在画面上的模式条、提示、工具栏、尺寸标签与放大镜，松开恢复。
+        if key == "space" && !command && !keystroke.modifiers.alt {
+            if !event.is_held {
+                self.session.update(cx, |s, cx| {
+                    if !s.peek {
+                        s.peek = true;
+                        cx.notify();
+                    }
+                });
+            }
+            cx.stop_propagation();
+            return;
+        }
         // 框选方式：F 自由、L 折线、M 多窗口（再按一次回到矩形）；画折线时 Enter 闭合、Backspace 撤销顶点，
         // 正在画时 Esc 只放弃这次轨迹。
         if !command && !keystroke.modifiers.alt {
@@ -2168,6 +2196,18 @@ impl Overlay {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// 松开 Space 时恢复被暂时隐藏的浮层。
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" {
+            self.session.update(cx, |s, cx| {
+                if s.peek {
+                    s.peek = false;
+                    cx.notify();
+                }
+            });
         }
     }
 
@@ -2640,6 +2680,7 @@ impl Render for Overlay {
             .overflow_hidden()
             .cursor_crosshair()
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers))
             .on_scroll(cx.listener(Self::wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
@@ -2813,23 +2854,26 @@ impl Render for Overlay {
                         .border_2()
                         .border_color(rgb(ACCENT)),
                 );
-                if !dragging {
+                if !dragging && !s.peek {
                     root = root.child(level_label(s, b, viewport));
                 }
             }
         }
 
         // 左上角模式条：截图历史上一张 / 下一张（录屏框选时不显示），只画在光标所在屏。
+        // 选区压到模式条时不画（与 Snow Shot 一致），快捷键照常可用；按住 Space 时也不画。
         let active = s.picker.at.map_or(0, |(owner, _, _)| owner);
-        if active == self.index && !dragging {
+        if active == self.index && !dragging && !s.peek {
             if selection.is_none() {
                 root = root.child(capture_tip(s));
             }
-            root = root.child(mode_bar(s, history::position(cx), history::has_entries(cx)));
+            if !visible.is_some_and(|rect| covers_mode_bar(local(rect, region, scale))) {
+                root = root.child(mode_bar(s, history::position(cx), history::has_entries(cx)));
+            }
         }
                 // 取色放大镜画在最上层（工具栏之后追加），光标在本屏时才显示。
         let picker = s.picker;
-        let loupe = picker.at.filter(|(owner, _, _)| *owner == self.index && s.picking()).map(|(_, x, y)| {
+        let loupe = picker.at.filter(|(owner, _, _)| *owner == self.index && s.picking() && !s.peek).map(|(_, x, y)| {
             let pointer = (
                 (x as f32 + 0.5 - region.x as f32) / scale,
                 (y as f32 + 0.5 - region.y as f32) / scale,
@@ -2894,7 +2938,7 @@ impl Render for Overlay {
             .as_ref()
             .filter(|editor| editor.owner == self.index)
             .map(|editor| size_panel(s, editor, panel_size, &view, window));
-        if panel.is_none() {
+        if panel.is_none() && !s.peek {
             // 尺寸标签：px 与导出图片一致，dp 按显示器缩放换算；单击打开位置与尺寸条。顶部放不下时放进选区内。
             let label_top = if b.origin.y >= px(30.0) { b.origin.y - px(28.0) } else { b.origin.y + px(6.0) };
             let mut label = div()
@@ -2975,7 +3019,7 @@ impl Render for Overlay {
         }
         // 工具栏只画在选区右下角所在的屏幕上；下方放不下时放到选区上方，再不行贴着底边放在内侧。
         let corner = (i64::from(rect.x + rect.width) - 1, i64::from(rect.y + rect.height) - 1);
-        if dragging || !selection::contains(region, corner) {
+        if dragging || s.peek || !selection::contains(region, corner) {
             if let Some(panel) = panel.take() {
                 let origin = size_panel_origin(b, viewport, panel_size, None);
                 root = root.child(panel.left(origin.x).top(origin.y));
@@ -3076,6 +3120,14 @@ impl Render for Overlay {
         };
         // 右对齐到选区右边；选区太靠左时改为从屏幕左边起排，避免工具栏被挤出屏幕。
         let min_width = if grouped { 760.0 } else { 1040.0 };
+        // 每一行自己拦截按下（否则会冒泡成新建选区或绘制）；行与行之间的间隙、短行旁的空白照常穿到浮层。
+        let row = |element: AnyElement| {
+            div()
+                .cursor_default()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(element)
+        };
         let mut toolbar = div()
             .id("capture-toolbar")
             .absolute()
@@ -3084,15 +3136,15 @@ impl Render for Overlay {
             .flex_col()
             .items_end()
             .gap(px(6.0))
-            .cursor_default()
-            // 工具栏上的按下不能冒泡到浮层，否则会被当作新建选区或绘制。
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .children(record_row)
-            .child(tools)
-            .children(options)
-            .children(error.map(annotate::error_row))
-            .children(notice.map(annotate::notice_row));
+            .children(record_row.map(|r| row(r.into_any_element())))
+            .child(row(tools.into_any_element()))
+            .children(options.map(|r| row(r.into_any_element())))
+            .children(error.map(|e| row(annotate::error_row(e).into_any_element())))
+            .children(notice.map(|n| row(annotate::notice_row(n).into_any_element())));
+        // 选区放不下工具栏、它被放进选区里时，画图或拖动图形经过它也要看得见：按住期间淡出。
+        if s.editor.pressing() {
+            toolbar = toolbar.opacity(0.12);
+        }
         let dx = px(s.toolbar_offset.0);
         // 工具栏的大致范围（宽度按最小排布宽度估算），供尺寸条避让。
         let toolbar_left = if right >= px(min_width) {

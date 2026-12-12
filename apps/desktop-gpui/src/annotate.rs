@@ -717,6 +717,10 @@ impl Editor {
     pub fn interacting(&self) -> bool {
         self.draft.is_some() || self.text.is_some()
     }
+    /// 鼠标正按着在画新图形或拖动已有图形（不含文字输入）。
+    pub fn pressing(&self) -> bool {
+        self.draft.is_some() || self.gesture.is_some()
+    }
     /// 正在拖动选中的图形（预览时从底层图层中排除它）。
     pub fn editing_index(&self) -> Option<usize> {
         self.gesture
