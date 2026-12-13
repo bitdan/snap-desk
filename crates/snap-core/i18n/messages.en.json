@@ -1585,5 +1585,9 @@
   "设为结尾": "Set as end",
   "清除裁剪": "Clear trim",
   "导出时长": "Export length",
-  "播放": "Play"
+  "播放": "Play",
+  "Azure 资源所在区域，例如 eastasia；全局资源留空。": "Region of the Azure resource, such as eastasia. Leave empty for a global resource.",
+  "服务拒绝认证，请检查密钥与区域。": "Service rejected authentication. Check the API key and region.",
+  "Azure 区域只能包含字母和数字，例如 eastasia。": "The Azure region may contain only letters and digits, such as eastasia.",
+  "Azure Translator 仅支持微软官方的翻译接口地址。": "Azure Translator requires an official Microsoft translation endpoint."
 }

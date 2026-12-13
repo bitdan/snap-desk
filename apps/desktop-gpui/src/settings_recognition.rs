@@ -38,7 +38,7 @@ struct Preset {
     vision: bool,
 }
 
-const PRESETS: [Preset; 7] = [
+const PRESETS: [Preset; 8] = [
     Preset {
         id: "deepseek",
         name: "DeepSeek",
@@ -88,6 +88,14 @@ const PRESETS: [Preset; 7] = [
         vision: false,
     },
     Preset {
+        id: "azure-translator",
+        name: "Microsoft Translator",
+        protocol: "azure-translator",
+        endpoint: "https://api.cognitive.microsofttranslator.com/translate",
+        model: "",
+        vision: false,
+    },
+    Preset {
         id: "custom",
         name: "自定义兼容服务",
         protocol: "openai-compatible",
@@ -130,7 +138,7 @@ pub(super) struct RecognitionState {
 /// 服务能力说明。
 fn service_kind(service: &RecognitionService) -> &'static str {
     match service.protocol.as_str() {
-        "deepl" => "在线翻译",
+        "deepl" | "azure-translator" => "在线翻译",
         "ocr-space" | "paddle-ocr" => "在线 OCR",
         _ if url::Url::parse(&service.endpoint)
             .ok()
@@ -149,6 +157,7 @@ fn portal(protocol: &str, endpoint: &str) -> Option<&'static str> {
     let host = url::Url::parse(endpoint).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
     match protocol {
         "deepl" => Some("https://www.deepl.com/your-account/keys"),
+        "azure-translator" => Some("https://portal.azure.com/#create/Microsoft.CognitiveServicesTextTranslation"),
         "ocr-space" => Some("https://ocr.space/ocrapi"),
         "paddle-ocr" => Some("https://aistudio.baidu.com/paddleocr/task"),
         _ if host.ends_with("groq.com") => Some("https://console.groq.com/keys"),
@@ -187,7 +196,7 @@ fn remove_service(settings: &mut Settings, id: &str) {
 /// 翻译引擎指向 `service`，同步运行时使用的协议、地址与模型。
 pub(super) fn bind_translation(settings: &mut Settings, service: &RecognitionService) {
     settings.ai.service_id = service.id.clone();
-    settings.ai.provider = if service.protocol == "deepl" { "deepl" } else { "online-llm" }.into();
+    settings.ai.provider = snap_core::recognition::services::translation_provider(&service.protocol).into();
     settings.ai.endpoint = service.endpoint.clone();
     settings.ai.model = service.model.clone();
 }
@@ -655,6 +664,7 @@ impl SettingsView {
         };
         let protocol_label = match editor.protocol {
             "deepl" => "DeepL",
+            "azure-translator" => "Microsoft Translator",
             "ocr-space" => "OCR.space",
             "paddle-ocr" => "PaddleOCR",
             _ => "OpenAI 兼容",
@@ -671,8 +681,23 @@ impl SettingsView {
             field(t("名称"), &editor.name),
             field(t("接口地址"), &editor.endpoint),
         ];
-        if editor.protocol != "deepl" {
-            rows.push(field(t("模型"), &editor.model));
+        match editor.protocol {
+            "deepl" => {}
+            // Azure 没有模型，同一字段保存资源区域；全局资源留空。
+            "azure-translator" => rows.push(
+                row(
+                    t("区域"),
+                    Some(t("Azure 资源所在区域，例如 eastasia；全局资源留空。")),
+                    div()
+                        .w(px(300.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(col::border()))
+                        .bg(rgb(col::surface()))
+                        .child(Input::new(&editor.model)),
+                ),
+            ),
+            _ => rows.push(field(t("模型"), &editor.model)),
         }
         if editor.protocol == "openai-compatible" {
             let vision = editor.vision;
@@ -786,6 +811,7 @@ mod tests {
     #[test]
     fn key_pages_follow_protocol_and_host() {
         assert_eq!(portal("deepl", ""), Some("https://www.deepl.com/your-account/keys"));
+        assert!(portal("azure-translator", "").is_some_and(|url| url.starts_with("https://portal.azure.com/")));
         assert_eq!(portal("openai-compatible", "https://api.groq.com/openai/v1/chat/completions"), Some("https://console.groq.com/keys"));
         assert_eq!(portal("openai-compatible", "https://api.deepseek.com/chat/completions"), Some("https://platform.deepseek.com/api_keys"));
         assert_eq!(portal("openai-compatible", "http://127.0.0.1:11434/v1"), None);

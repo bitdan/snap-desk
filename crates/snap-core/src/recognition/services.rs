@@ -27,7 +27,7 @@ impl RecognitionService {
             || (self.protocol == "openai-compatible" && self.vision)
     }
     pub fn supports_translation(&self) -> bool {
-        matches!(self.protocol.as_str(), "openai-compatible" | "deepl")
+        matches!(self.protocol.as_str(), "openai-compatible" | "deepl" | "azure-translator")
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.id.is_empty()
@@ -64,9 +64,23 @@ impl RecognitionService {
             "deepl" => {
                 super::translation::deepl_endpoint(&self.endpoint)?;
             }
+            // 此协议的 model 字段保存资源区域，空值表示全局资源。
+            "azure-translator" => {
+                super::translation::azure_endpoint(&self.endpoint)?;
+                super::providers::azure::region(&self.model)?;
+            }
             _ => return Err("服务协议或模型无效。".into()),
         }
         Ok(())
+    }
+}
+
+/// 服务协议对应的翻译引擎：专用翻译协议同名，其余走 OpenAI 兼容的 `online-llm`。
+pub fn translation_provider(protocol: &str) -> &'static str {
+    match protocol {
+        "deepl" => "deepl",
+        "azure-translator" => "azure-translator",
+        _ => "online-llm",
     }
 }
 
@@ -85,12 +99,7 @@ pub fn translation_config(settings: &Settings) -> Result<super::translation::AiS
         if !service.supports_translation() {
             return Err("所选服务不支持翻译。".into());
         }
-        value.provider = if service.protocol == "deepl" {
-            "deepl"
-        } else {
-            "online-llm"
-        }
-        .into();
+        value.provider = translation_provider(&service.protocol).into();
         value.endpoint = service.endpoint.clone();
         value.model = service.model.clone();
     }
@@ -246,7 +255,7 @@ impl ServiceTest {
         }
         let mut config = ai;
         config.service_id = service.id.clone();
-        config.provider = if service.protocol == "deepl" { "deepl" } else { "online-llm" }.into();
+        config.provider = translation_provider(&service.protocol).into();
         config.endpoint = service.endpoint.clone();
         config.model = service.model.clone();
         config.target_language = "zh-CN".into();
@@ -303,5 +312,30 @@ mod key_tests {
         service.validate().unwrap();
         assert!(validate_secret("a\nb").is_err());
         assert!(validate_secret("sk-ok").is_ok());
+    }
+
+    #[test]
+    fn azure_service_keeps_region_in_model_field() {
+        let mut service = RecognitionService {
+            id: "azure".into(),
+            name: "Microsoft Translator".into(),
+            protocol: "azure-translator".into(),
+            endpoint: "https://api.cognitive.microsofttranslator.com/translate".into(),
+            model: String::new(),
+            vision: false,
+            keys: default_keys(),
+        };
+        service.validate().unwrap();
+        assert!(service.supports_translation() && !service.supports_ocr());
+        service.model = "eastasia".into();
+        service.validate().unwrap();
+        service.model = "east asia".into();
+        assert!(service.validate().is_err());
+        service.model = "eastasia".into();
+        service.endpoint = "https://api-free.deepl.com/v2/translate".into();
+        assert!(service.validate().is_err());
+        assert_eq!(translation_provider("azure-translator"), "azure-translator");
+        assert_eq!(translation_provider("deepl"), "deepl");
+        assert_eq!(translation_provider("openai-compatible"), "online-llm");
     }
 }

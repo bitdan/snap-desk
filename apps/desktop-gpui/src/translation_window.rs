@@ -657,6 +657,7 @@ impl Translator {
         match &self.config {
             Err(_) => self.t("翻译服务"),
             Ok(c) if c.provider == "deepl" => "DeepL".into(),
+            Ok(c) if c.provider == "azure-translator" => "Microsoft Translator".into(),
             Ok(c) => PRESETS
                 .iter()
                 .find(|(_, endpoint)| *endpoint == c.endpoint)

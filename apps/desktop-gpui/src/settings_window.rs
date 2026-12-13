@@ -250,7 +250,7 @@ impl Page {
             }
             Page::Shortcuts => "按键 冲突 检测 shortcut hotkey",
             Page::Recognition => {
-                "ocr 文字识别 翻译 服务 模型 语言包 密钥 deepl openai deepseek groq paddle translate service"
+                "ocr 文字识别 翻译 服务 模型 语言包 密钥 deepl azure microsoft openai deepseek groq paddle translate service"
             }
             Page::Logs => "记录级别 诊断 排错 logs diagnostics",
             Page::About => "版本 更新 测试版 引导 帮助 许可 about help update version",

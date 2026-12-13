@@ -1,6 +1,6 @@
 //! 翻译配置模型与地址校验；网络请求与凭据在各前端外壳。
 //!
-//! 翻译只走服务管理里的在线服务（OpenAI 兼容接口或 DeepL）。旧版本的本地 CTranslate2 引擎已移除
+//! 翻译只走服务管理里的在线服务（OpenAI 兼容接口、DeepL 或 Azure Translator）。旧版本的本地 CTranslate2 引擎已移除
 //! （最后一版见标签 `archive/offline-translation`）：旧配置里的 `local-ctranslate2` 读取时转为
 //! 未绑定服务的在线翻译，翻译时提示先添加服务；`localIdleSeconds` 只接受不再保存。
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,34 @@ pub fn deepl_endpoint(value: &str) -> Result<url::Url, String> {
     url::Url::parse(value).map_err(|_| "服务地址无效。".into())
 }
 
+/// Azure Translator 只接受微软官方的 v3 翻译地址：全局 / 地理区域 / Azure 中国，
+/// 或资源自定义域名 `https://<名称>.cognitiveservices.azure.com/translator/text/v3.0/translate`。
+pub fn azure_endpoint(value: &str) -> Result<url::Url, String> {
+    const ERROR: &str = "Azure Translator 仅支持微软官方的翻译接口地址。";
+    let url = endpoint_url(value).map_err(|_| ERROR)?;
+    let host = url.host_str().unwrap_or_default();
+    let official = matches!(
+        host,
+        "api.cognitive.microsofttranslator.com"
+            | "api-apc.cognitive.microsofttranslator.com"
+            | "api-eur.cognitive.microsofttranslator.com"
+            | "api-nam.cognitive.microsofttranslator.com"
+            | "api.translator.azure.cn"
+    ) && url.path() == "/translate";
+    let custom = host.strip_suffix(".cognitiveservices.azure.com").is_some_and(|name| {
+        (2..=64).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) && url.path() == "/translator/text/v3.0/translate";
+    if url.scheme() != "https" || url.port().is_some() || !(official || custom) {
+        return Err(ERROR.into());
+    }
+    Ok(url)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "AiSettingsWire")]
 pub struct AiSettings {
-    /// `online-llm` 或 `deepl`；由所选服务决定（见 `services::translation_config`）。
+    /// `online-llm`、`deepl` 或 `azure-translator`；由所选服务决定（见 `services::translation_config`）。
     pub provider: String,
     /// 服务管理连接；空字符串兼容旧的地址配置和凭据。
     pub service_id: String,
@@ -108,15 +132,15 @@ impl Default for AiSettings {
 }
 impl AiSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if !["online-llm", "deepl"].contains(&self.provider.as_str()) {
+        if !["online-llm", "deepl", "azure-translator"].contains(&self.provider.as_str()) {
             return Err("不支持此翻译引擎。".into());
         }
         if !self.endpoint.is_empty() {
-            if self.provider == "deepl" {
-                deepl_endpoint(&self.endpoint)?;
-            } else {
-                endpoint_url(&self.endpoint)?;
-            }
+            let _ = match self.provider.as_str() {
+                "deepl" => deepl_endpoint(&self.endpoint)?,
+                "azure-translator" => azure_endpoint(&self.endpoint)?,
+                _ => endpoint_url(&self.endpoint)?,
+            };
         }
         if self.model.len() > 200 || self.model.chars().any(char::is_control) {
             return Err("模型名称无效。".into());

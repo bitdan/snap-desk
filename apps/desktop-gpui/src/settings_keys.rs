@@ -101,7 +101,11 @@ impl SettingsView {
         editor.keys.new.iter().any(|state| !value(state).is_empty())
             || value(&editor.name) != saved.name
             || value(&editor.endpoint) != saved.endpoint
-            || value(&editor.model) != saved.model
+            || if editor.protocol == "azure-translator" {
+                !value(&editor.model).eq_ignore_ascii_case(&saved.model)
+            } else {
+                value(&editor.model) != saved.model
+            }
             || (editor.protocol == "openai-compatible" && editor.vision != saved.vision)
     }
 
@@ -241,7 +245,12 @@ impl SettingsView {
             name: read(&editor.name),
             protocol: editor.protocol.into(),
             endpoint: read(&editor.endpoint),
-            model: read(&editor.model),
+            // Azure 区域不区分大小写，统一按小写保存。
+            model: if editor.protocol == "azure-translator" {
+                read(&editor.model).to_ascii_lowercase()
+            } else {
+                read(&editor.model)
+            },
             vision: editor.vision || matches!(editor.protocol, "ocr-space" | "paddle-ocr"),
             keys,
         };
