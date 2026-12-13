@@ -135,7 +135,7 @@ Rust 原生实现，不内置浏览器内核。以下为 release 构建的实测
 | :---: | :---: |
 | ![截图翻译：译文覆盖原文位置](docs/assets/screenshots/translate.png) | ![独立翻译窗口：检测语言、中英自动互译与 DeepL 译文](docs/assets/screenshots/translation-window.png) |
 
-- ✅ 在线：DeepL、Groq、DeepSeek、OpenAI、自定义文本服务
+- ✅ 在线：DeepL、Microsoft Translator、Groq、DeepSeek、OpenAI、自定义文本服务
 - ✅ 本机：Ollama 等兼容服务
 - ✅ 划词翻译、截图翻译、贴图翻译、独立翻译窗口
 - ✅ 截图翻译原地完成：译文按原图配色画回原文位置，作为标注继续编辑
@@ -147,7 +147,7 @@ Rust 原生实现，不内置浏览器内核。以下为 release 构建的实测
 ![服务管理：本地引擎与在线服务列表](docs/assets/screenshots/services.png)
 
 - ✅ 多账号 / 多模型连接，多密钥逐个测试
-- ✅ 内置 DeepSeek、Groq、OCR.space、PaddleOCR、DeepL 预设，兼容 Chat Completions 接口
+- ✅ 内置 DeepSeek、Groq、OCR.space、PaddleOCR、DeepL、Microsoft Translator 预设，兼容 Chat Completions 接口
 - ✅ 密钥存入 Windows 凭据库 / macOS 钥匙串 / Linux Secret Service
 - ✅ 本地 OCR 模型按需安装、校验、空闲回收
 

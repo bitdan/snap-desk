@@ -58,6 +58,7 @@ fn brand_for(preset: &str, endpoint: &str) -> Option<Brand> {
         "deepseek" => return Some(Brand::Deepseek),
         "groq" | "groq-vision" => return Some(Brand::Groq),
         "deepl" => return Some(Brand::Deepl),
+        "azure-translator" => return Some(Brand::Microsoft),
         "paddle-ocr" => return Some(Brand::Baidu),
         _ => {}
     }
@@ -211,7 +212,7 @@ fn preset_ocr(p: &Preset) -> bool {
         || (p.protocol == "openai-compatible" && p.vision)
 }
 fn preset_translation(p: &Preset) -> bool {
-    matches!(p.protocol, "openai-compatible" | "deepl")
+    matches!(p.protocol, "openai-compatible" | "deepl" | "azure-translator")
 }
 
 /// 目录中的一行：图标、名称与说明、状态点与状态文字、右侧“管理”。
@@ -623,6 +624,7 @@ impl SettingsView {
                     "custom" => t("自定义"),
                     "paddle-ocr" => "Paddle API".into(),
                     "deepl" => "DeepL".into(),
+                    "azure-translator" => "Microsoft".into(),
                     _ => preset.name.into(),
                 };
                 let (mono, color) = monogram(preset.id, preset.name);
@@ -759,6 +761,7 @@ mod tests {
     #[test]
     fn brands_follow_preset_then_host() {
         assert_eq!(brand_for("deepl", ""), Some(Brand::Deepl));
+        assert_eq!(brand_for("azure-translator", ""), Some(Brand::Microsoft));
         assert_eq!(brand_for("paddle-ocr", ""), Some(Brand::Baidu));
         assert_eq!(
             brand_for("custom", "https://api.openai.com/v1/chat/completions"),

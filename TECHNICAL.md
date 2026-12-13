@@ -34,6 +34,7 @@ Paddle API 地址下拉框提供 **官方异步接口（推荐）** 与 **同步
 | 状态 | 引擎 / 服务 | 类型 | 当前接入范围 |
 | --- | --- | --- | --- |
 | ✅ | DeepL API Free / Pro | 在线 API | 官方 `/v2/translate`；使用 API Key |
+| ✅ | Microsoft Azure Translator | 在线 API | 官方 Translator v3 `/translate`（全局、`api-apc/eur/nam` 地理区域、Azure 中国或资源自定义域名）；`Ocp-Apim-Subscription-Key` 鉴权，区域资源加 `Ocp-Apim-Subscription-Region`；区域保存在服务的 `model` 字段 |
 | ✅ | Groq | 在线 API | 兼容 Chat Completions 的文本模型，内置地址预设 |
 | ✅ | [DeepSeek](https://api-docs.deepseek.com/zh-cn/) | 在线 API | 内置 `https://api.deepseek.com/chat/completions` 与 `deepseek-flash`，复用兼容协议的批量文本翻译 |
 | ✅ | OpenAI | 在线 API | 兼容 Chat Completions 的文本翻译，模型 ID 自行配置 |

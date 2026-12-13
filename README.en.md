@@ -136,7 +136,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 | :---: | :---: |
 | ![Screenshot translation with the result placed over the original text](docs/assets/screenshots/translate.png) | ![Translation window: language detection, auto Chinese–English, and a DeepL result](docs/assets/screenshots/translation-window.png) |
 
-- ✅ Online: DeepL, Groq, DeepSeek, OpenAI, custom text services
+- ✅ Online: DeepL, Microsoft Translator, Groq, DeepSeek, OpenAI, custom text services
 - ✅ Local: Ollama and other compatible services
 - ✅ Selected-text, screenshot, and pinned-image translation, plus a standalone window
 - ✅ Screenshot translation happens in place: translations are drawn over the original text in its colors and stay editable as annotations
@@ -148,7 +148,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 ![Service management: local engines and online services](docs/assets/screenshots/services.png)
 
 - ✅ Multiple account/model connections, several keys each tested individually
-- ✅ DeepSeek, Groq, OCR.space, PaddleOCR, DeepL presets, plus Chat Completions–compatible services
+- ✅ DeepSeek, Groq, OCR.space, PaddleOCR, DeepL, Microsoft Translator presets, plus Chat Completions–compatible services
 - ✅ Keys stored in Windows Credential Manager / macOS Keychain / Linux Secret Service
 - ✅ Local OCR models installed on demand, verified, unloaded when idle
 

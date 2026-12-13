@@ -48,7 +48,9 @@ lead: 选中一段文字按一下快捷键就能看到译文；看不懂的截�
 | 类型 | 服务 | 说明 |
 | --- | --- | --- |
 | 本机 | Ollama 等兼容服务 | 在你自己电脑上运行的模型 |
-| 在线 | DeepL、Groq、DeepSeek、OpenAI、自定义文本服务 | 在“服务管理”中填写你自己的 API Key |
+| 在线 | DeepL、Microsoft Translator、Groq、DeepSeek、OpenAI、自定义文本服务 | 在“服务管理”中填写你自己的 API Key |
+
+添加 Microsoft Translator（Azure 翻译）时，填写 Azure 门户里翻译资源的密钥；资源不是“全局”区域时，还要在“区域”里填资源所在区域，例如 `eastasia`。使用自定义域名的资源，把接口地址改成 `https://<资源名>.cognitiveservices.azure.com/translator/text/v3.0/translate`。
 
 服务管理支持多个账号、多个模型，密钥保存在系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）里。
 

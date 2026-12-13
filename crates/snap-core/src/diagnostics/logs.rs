@@ -392,7 +392,7 @@ pub fn sanitize(line: &str, commands: &[&str]) -> Option<Entry> {
             ]
             .contains(&value),
             "engine" if module == Module::Translation => {
-                ["local-ctranslate2", "online-llm", "deepl"].contains(&value)
+                ["local-ctranslate2", "online-llm", "deepl", "azure-translator"].contains(&value)
             }
             "queued" | "queue_dropped" | "throttled" | "rejected_capture" | "stale"
                 if event == "recording.finished" =>
@@ -521,7 +521,7 @@ mod tests {
                 format!("event=ocr.finished op=ocr-1 engine={engine}")
             );
         }
-        for engine in ["local-ctranslate2", "online-llm", "deepl"] {
+        for engine in ["local-ctranslate2", "online-llm", "deepl", "azure-translator"] {
             for event in [
                 "translation.started",
                 "translation.finished",

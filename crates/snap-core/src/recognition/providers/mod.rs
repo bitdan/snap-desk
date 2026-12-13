@@ -1,4 +1,5 @@
 //! 在线文本 Provider；只接收识别文字，不接收图片或文件路径。
+pub mod azure;
 pub mod deepl;
 mod openai_compatible;
 mod terminology;
@@ -83,6 +84,7 @@ pub async fn translate(
     for (index, secret) in secrets.iter().enumerate() {
         result = match settings.provider.as_str() {
             "deepl" => deepl::translate(&client, settings, request, secret).await,
+            "azure-translator" => azure::translate(&client, settings, request, secret).await,
             "online-llm" => openai_compatible::translate(&client, settings, request, secret).await,
             _ => return Err("不支持此翻译引擎。".into()),
         };
