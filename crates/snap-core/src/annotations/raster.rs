@@ -213,7 +213,9 @@ pub struct TextLayout {
     pub height: f64,
 }
 
-/// 按字换行（中英文一致），保留空行；宽度上限 2048，规则与前端 `annotationTextLayout` 相同。
+/// 换行排版，保留空行；宽度上限 2048。中日韩文字可在任意两字之间断开，连续的字母、数字和符号
+/// （`145°C`、`0.1μF`、`v3.0`）作为一个整体不拆开，空格处断开；`，。）` 等收尾标点不放在行首，
+/// `（「` 等开头标点不留在行尾。一串字符比整行还宽时才逐字断开。
 /// `inset` 为四周留白（见 [`text_inset`]），无装饰文字为 2 像素；`spacing` 为每个字额外的字距（粗体用）。
 pub fn text_layout(
     text: &str,
@@ -226,20 +228,59 @@ pub fn text_layout(
 ) -> Result<TextLayout, String> {
     let stack = fonts.stack(family)?;
     let max_width = available_width.floor().clamp(1.0, 2048.0);
+    let limit = max_width - inset.0 * 2.0;
+    let width_of = |unit: &str| -> Result<f64, String> {
+        unit.chars().map(|c| Ok(advance(&stack, c, size)? + spacing)).sum()
+    };
     let mut lines = Vec::new();
     let mut widest = 0.0_f64;
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     for paragraph in text.split('\n') {
-        let (mut line, mut used) = (String::new(), 0.0);
-        for c in paragraph.chars() {
-            let width = advance(&stack, c, size)? + spacing;
-            if !line.is_empty() && used + width > max_width - inset.0 * 2.0 {
+        // `filled`：本行已有文字（段首缩进的空格不算）。`gap`：行内待定的空格，后面接上文字才计入，
+        // 换行处的空格直接丢掉。
+        let (mut line, mut used, mut filled) = (String::new(), 0.0, false);
+        let (mut gap, mut gap_width) = (String::new(), 0.0);
+        let mut first = true;
+        for unit in break_units(paragraph) {
+            let width = width_of(&unit)?;
+            if unit.starts_with(char::is_whitespace) {
+                if filled {
+                    gap.push_str(&unit);
+                    gap_width += width;
+                } else if first {
+                    line.push_str(&unit);
+                    used += width;
+                }
+                continue;
+            }
+            if filled && used + gap_width + width > limit {
                 widest = widest.max(used);
                 lines.push(std::mem::take(&mut line));
-                used = 0.0;
+                (used, filled, first) = (0.0, false, false);
+            } else {
+                line.push_str(&gap);
+                used += gap_width;
             }
-            line.push(c);
-            used += width;
+            gap.clear();
+            gap_width = 0.0;
+            if used + width <= limit {
+                line.push_str(&unit);
+                used += width;
+            } else {
+                // 一整串放不下一行：逐字断开。
+                for c in unit.chars() {
+                    let w = advance(&stack, c, size)? + spacing;
+                    if filled && used + w > limit {
+                        widest = widest.max(used);
+                        lines.push(std::mem::take(&mut line));
+                        used = 0.0;
+                    }
+                    line.push(c);
+                    used += w;
+                    filled = true;
+                }
+            }
+            filled = true;
         }
         widest = widest.max(used);
         lines.push(line);
@@ -251,6 +292,40 @@ pub fn text_layout(
             .max(1.0),
         lines,
     })
+}
+
+/// 不放在行首的收尾标点（含半角，半角在中文后面时同样适用）。
+fn closing(c: char) -> bool {
+    "，。、；：！？）」』》〉】〕”’…％,.;:!?)]}%".contains(c)
+}
+
+/// 不留在行尾的开头标点。
+fn opening(c: char) -> bool {
+    "（「『《〈【〔“‘([{".contains(c)
+}
+
+/// 段落切成换行单位：每段连续空白一个单位；中日韩文字每字一个单位；其他连续字符合成一个单位。
+/// 收尾标点并入前一个单位，开头标点之后的字并入同一单位。
+fn break_units(paragraph: &str) -> Vec<String> {
+    let mut units: Vec<String> = Vec::new();
+    for c in paragraph.chars() {
+        let space = c.is_whitespace();
+        let joined = units.last().is_some_and(|last| {
+            let tail = last.chars().last().unwrap_or(' ');
+            if space || tail.is_whitespace() {
+                space && tail.is_whitespace()
+            } else {
+                closing(c)
+                    || opening(tail)
+                    || (!crate::recognition::ocr::cjk(c) && !crate::recognition::ocr::cjk(tail))
+            }
+        });
+        match units.last_mut() {
+            Some(last) if joined => last.push(c),
+            _ => units.push(c.to_string()),
+        }
+    }
+    units
 }
 
 /// 文字按 `crop` 宽度换行后高过 `crop` 时，只保留从头放得下的整行，换行连接后连同新的排版高度返回；
@@ -980,6 +1055,30 @@ mod tests {
         assert!(rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts, false).is_err());
         s.text = Some("\u{10ffff}".into());
         assert!(rasterize(&s, &RgbaImage::new(1, 1), CROP, &fonts, false).is_err());
+    }
+
+    #[test]
+    fn wrapping_keeps_numbers_units_and_words_together() {
+        assert_eq!(
+            break_units("高于145°C时，关断（0.1 μF）。"),
+            ["高", "于", "145°C", "时，", "关", "断", "（0.1", " ", "μF）。"]
+        );
+        let fonts = fonts();
+        let layout = |text: &str, width: f64| {
+            text_layout(text, 16.0, width, &fonts, "sans", (PADDING, PADDING), 0.0).unwrap().lines
+        };
+        assert_eq!(break_units("温度过高。"), ["温", "度", "过", "高。"]);
+        // 数字串不拆开：放不下时整串移到下一行。
+        let lines = layout("ab 1234567890", 16.0 * 6.0);
+        assert_eq!(lines, ["ab", "1234567890"]);
+        // 英文在空格处断开，换行处的空格丢掉。
+        let lines = layout(&"word ".repeat(40), 120.0);
+        assert!(lines.iter().all(|l| l.split(' ').all(|w| w.is_empty() || w == "word")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.starts_with(' ') && !l.ends_with(' ')), "{lines:?}");
+        // 比整行还宽的一串仍然逐字断开；空行与段首缩进保留。
+        let lines = layout(&"x".repeat(80), 120.0);
+        assert!(lines.len() > 1 && lines.iter().all(|l| !l.is_empty()));
+        assert_eq!(layout("  a\n\nb", 400.0), ["  a", "", "b"]);
     }
 
     #[test]
