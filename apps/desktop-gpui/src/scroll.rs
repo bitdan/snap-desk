@@ -7,7 +7,7 @@
 //!    （状态、完成/保存已确认部分/重试、取消），三者置顶且不进入采集（Windows 用 WDA_EXCLUDEFROMCAPTURE）；
 //! 3. 采集线程通过 [`GpuiHost`] 写入共享状态，控制条每 100 ms 读取并执行窗口操作；
 //!    完成后采集用的窗口立即收起（结果已复制并保存），再打开结果窗口（`scroll_result.rs`），
-//!    可裁掉两端、贴图、识别文字或另存。
+//!    可裁掉两端、贴图、识别文字或另存；按 Ctrl+C 或贴图键完成时直接复制 / 贴图，不开结果窗口。
 //!
 //! 结果 PNG 存在数据目录 `scroll-results`（不经导出暂存记录）；预览/控制条遮挡选区时
 //! 只在 Windows 上由捕获排除保证不进入画面；macOS/Linux 的截屏会带上这些窗口，因此摆放时
@@ -48,6 +48,18 @@ const GAP: f32 = 8.0;
 /// 会带上所有窗口，预览窗盖住选区时，后续帧与冻结的首帧对不上，拼接在第二帧就失败。
 const HELPERS_CAPTURED: bool = !cfg!(windows);
 
+/// 输出完成后的去向，由结束采集的方式决定；后按的键为准。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Then {
+    /// “完成”按钮或再按截图键：打开结果窗口。
+    #[default]
+    Result,
+    /// Ctrl+C：只复制。
+    Copy,
+    /// 贴图键：直接贴到桌面。
+    Pin,
+}
+
 /// 采集线程写入、界面轮询读取的共享状态。
 #[derive(Default)]
 struct Shared {
@@ -65,6 +77,7 @@ struct Shared {
     error: Option<String>,
     /// 输出完成后的成图（[`Host::output`] 移交），完成时交给结果窗口。
     output: Option<RgbaImage>,
+    then: Then,
 }
 
 #[derive(Default)]
@@ -97,6 +110,23 @@ pub fn active(cx: &App) -> bool {
 pub fn stop(cx: &App) -> bool {
     cx.try_global::<Scroller>()
         .is_some_and(|s| core::stop(&s.state))
+}
+
+/// 采集或输出中按贴图键：结束采集，拼接完成后直接贴出长图。没有滚动截图或已取消时返回 false。
+pub fn pin(cx: &App) -> bool {
+    let Some(scroller) = cx.try_global::<Scroller>() else {
+        return false;
+    };
+    // `host` 到窗口收起才清空：会话刚结束、控制条还没取走成图的间隙里按键同样有效。
+    if scroller.host.is_none() || scroller.state.cancel.load(Ordering::SeqCst) {
+        return false;
+    }
+    if let Ok(mut shared) = scroller.shared.lock() {
+        shared.then = Then::Pin;
+    }
+    // 与 Ctrl+C 相同：恢复状态下只输出已确认部分。会话已结束时返回错误，成图由控制条贴出。
+    let _ = core::finish(&scroller.state, scroller.next_id, None);
+    true
 }
 
 pub struct Request {
@@ -412,6 +442,27 @@ fn close_windows(cx: &mut App, all: bool) {
     }
 }
 
+/// 按完成方式处理成图；直接复制或贴图失败时改为打开结果窗口，用户可以在那里重试。
+fn deliver(cx: &mut App, image: Arc<RgbaImage>, then: Then, copied: bool, horizontal: bool, language: Language) {
+    let done = match then {
+        Then::Result => false,
+        // Windows 的采集线程已经复制；其他平台，或当时剪贴板被占用，在界面线程补写一次。
+        Then::Copy => {
+            copied
+                || crate::capture::png(&image)
+                    .and_then(|png| crate::capture::write_clipboard(cx, 0, &image, png))
+                    .inspect_err(|error| crate::logging::event("gpui.scroll_copy_failed").message(error).error())
+                    .is_ok()
+        }
+        Then::Pin => crate::pins::create(cx, (*image).clone(), Vec::new(), crate::pins::Placement::Centered, None)
+            .inspect_err(|error| crate::logging::event("gpui.scroll_pin_failed").message(error).warn())
+            .is_ok(),
+    };
+    if !done {
+        result::open(cx, image, horizontal, language);
+    }
+}
+
 /// 隐藏或重新显示全部滚动截图窗口（不销毁，输出失败后还要用）。
 fn set_visible(cx: &mut App, visible: bool) {
     let Some(scroller) = cx.try_global::<Scroller>() else {
@@ -598,7 +649,7 @@ impl Controls {
             return;
         };
         let cancelled = scroller.state.cancel.load(Ordering::SeqCst);
-        let (view, hide, show, closed, result, error, output) = {
+        let (view, hide, show, closed, result, error, output, then) = {
             let Ok(mut shared) = scroller.shared.lock() else {
                 return;
             };
@@ -612,6 +663,7 @@ impl Controls {
                 shared.result.take(),
                 shared.error.take(),
                 output,
+                shared.then,
             )
         };
         if let Some(next) = view.filter(|v| v.id == self.id) {
@@ -643,7 +695,7 @@ impl Controls {
                 // 结果窗口是普通窗口，没有这个问题。
                 Some((path, copied)) => {
                     log::info!(
-                        "event=gpui.scroll_finished id={} saved={} copied={copied}",
+                        "event=gpui.scroll_finished id={} saved={} copied={copied} then={then:?}",
                         self.id,
                         path.is_some()
                     );
@@ -655,7 +707,7 @@ impl Controls {
                             .view
                             .as_ref()
                             .is_some_and(|v| matches!(v.direction, "left" | "right"));
-                        result::open(cx, image, horizontal, self.language.clone());
+                        deliver(cx, image, then, copied, horizontal, self.language.clone());
                     }
                 }
                 // 取消，或完成通知迟迟不来（不应发生）：直接收起。
@@ -909,6 +961,9 @@ impl Host for GpuiHost {
     }
     fn output(&self, image: RgbaImage) {
         self.with(|s| s.output = Some(image));
+    }
+    fn copy_requested(&self) {
+        self.with(|s| s.then = Then::Copy);
     }
     fn finished(&self, _result: &ScrollView, _message: String) {
         self.with(|s| s.result = Some((s.saved.take(), s.copied)));

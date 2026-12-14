@@ -611,9 +611,11 @@ pub fn run_action(cx: &mut App, action: ShortcutAction, source: &str) {
         }
         ShortcutAction::Pin => {
             log::info!("event=gpui.action action=pin source={source}");
-            // 截图中贴当前选区；否则先恢复穿透中的贴图，没有时才贴剪贴板。
+            // 截图中贴当前选区，滚动截图中结束采集并贴出长图；否则先恢复穿透中的贴图，没有时才贴剪贴板。
             if crate::capture::active(cx) {
                 crate::capture::pin(cx);
+            } else if crate::scroll::pin(cx) {
+                log::info!("event=gpui.scroll_pin_requested");
             } else if !crate::pins::restore_click_through(cx) {
                 crate::pins::from_clipboard(cx);
             }

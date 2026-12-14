@@ -170,6 +170,9 @@ pub trait Host: Send + Sync + 'static {
     /// 保存与复制之后交出成图本身（移交所有权，不再复制一份最多 3200 万像素的画布），
     /// 外壳可据此打开结果窗口继续裁剪、贴图或识别；在 [`Host::finished`] 之前调用，默认丢弃。
     fn output(&self, _image: RgbaImage) {}
+    /// 用户按 Ctrl+C 完成（而不是点“完成”）：只要复制结果，外壳可据此不打开结果窗口。
+    /// 在结束采集之前调用，默认忽略。
+    fn copy_requested(&self) {}
     /// 输出完成：`message` 含保存位置与复制结果。
     fn finished(&self, result: &ScrollView, message: String);
 }
@@ -825,7 +828,11 @@ pub fn launch(host: Arc<dyn Host>, id: u64, first_delay: u64) -> Result<(), Stri
             direction,
             (x, y, x + i64::from(rect.width), y + i64::from(rect.height)),
             move || cancel(cancel_host.as_ref(), id, "escape"),
-            move || finish(finish_host.state(), id, None).is_ok(),
+            move || {
+                // 先记下意图再结束采集，采集线程很快完成输出时也不会漏掉。
+                finish_host.copy_requested();
+                finish(finish_host.state(), id, None).is_ok()
+            },
         )?
     };
     std::thread::Builder::new()
