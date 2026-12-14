@@ -14,6 +14,7 @@ pub mod providers;
 pub mod codes;
 pub mod selected_text;
 pub mod services;
+pub mod text_lines;
 pub mod text_layer;
 pub mod translation;
 #[cfg(target_os = "macos")]
