@@ -1,39 +1,22 @@
 //! Windows.Media.Ocr：直接从内存灰度像素识别，不写 PNG、不加载 Paddle/ONNX 模型。
 use super::{ocr::{OcrLine, OcrResult, PolygonPoint}, ocr_config::OcrLanguage};
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use crate::winrt::Runtime;
+use std::time::Instant;
 use windows::{
     core::HSTRING,
     Globalization::Language,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
-    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
 };
 
-/// 阻塞工作线程按次初始化 MTA，并在同一线程释放；标记阻止跨线程移动清理器。
-struct Runtime(PhantomData<Rc<()>>);
-impl Runtime {
-    fn enter() -> Result<Self, String> {
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED).map_err(failure)?;
-        }
-        Ok(Self(PhantomData))
-    }
-}
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        unsafe {
-            RoUninitialize();
-        }
-    }
-}
 fn failure(error: windows::core::Error) -> String {
     format!("Windows OCR 调用失败（{}）。", error.code())
 }
 
 /// 每次查询系统实际安装的语言，安装语言包后刷新即可看到，不缓存失败状态。
 pub fn languages() -> Result<Vec<OcrLanguage>, String> {
-    let _runtime = Runtime::enter()?;
+    let _runtime = Runtime::enter().map_err(failure)?;
     OcrEngine::AvailableRecognizerLanguages()
         .map_err(failure)?
         .into_iter()
@@ -76,7 +59,7 @@ fn recognize_inner(
     request_id: String,
 ) -> Result<OcrResult, String> {
     super::ocr::validate_image(image)?;
-    let _runtime = Runtime::enter()?;
+    let _runtime = Runtime::enter().map_err(failure)?;
     let engine = if language == "auto" {
         OcrEngine::TryCreateFromUserProfileLanguages()
             .map_err(|_| "无法创建 Windows OCR 引擎，请检查系统首选语言的 OCR 语言包。")?
@@ -187,4 +170,24 @@ fn recognize_inner(
         auto_copy: false,
         merge_lines: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// 每次调用都会退出本线程的 MTA；没有其他线程持有 MTA 时，缓存的激活工厂不能随套间失效。
+    /// 依赖系统 OCR 语言包与系统字体，且必须单独运行（其他测试可能持有 MTA 而掩盖问题），CI 不跑：
+    /// `cargo test -p snap-core repeated_calls_survive_mta_teardown -- --ignored --nocapture`。
+    /// 回归时表现为测试进程以 0xc0000005 退出，而不是断言失败。
+    #[test]
+    #[ignore]
+    fn repeated_calls_survive_mta_teardown() {
+        let font = crate::pins::text::font_bytes(None).unwrap();
+        let image = crate::text_image::render("Snap Desk 2026", &font, 640, 16_000_000).unwrap();
+        assert!(!super::languages().unwrap().is_empty(), "未安装系统 OCR 语言包");
+        for round in 1..=9 {
+            let result = super::recognize(&image, "auto").unwrap();
+            eprintln!("{round}: {:?} ({} ms)", result.full_text, result.elapsed_ms);
+            assert!(result.full_text.contains("2026"));
+        }
+    }
 }

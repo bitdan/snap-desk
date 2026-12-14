@@ -175,7 +175,7 @@ crates/snap-core/      # 与界面无关的业务核心
   src/export.rs · annotations.rs · text_image.rs  # 导出、标注渲染与文字转图片
   src/auto_save.rs · history_store.rs · save_dialog.rs · trash.rs · drag.rs  # 自动保存与清理、截图 / 贴图历史存储、保存对话框、回收站、拖出到其他应用
   src/paths.rs · resources.rs · autostart.rs · i18n.rs  # 数据目录、下载资源（OCR 模型、运行库、字体）、开机启动与界面文案
-  src/platform.rs · desktop_support.rs · x11.rs · wayland_probe.rs · macos.rs  # 平台设施
+  src/platform.rs · desktop_support.rs · winrt.rs · x11.rs · wayland_probe.rs · macos.rs  # 平台设施
   i18n/                # 界面与原生文案的英文词典
   tests/fixtures/      # 测试字体
 resources/             # 图标、随附许可证、macOS Entitlements / Info.plist、下载与模型目录（assets/）
