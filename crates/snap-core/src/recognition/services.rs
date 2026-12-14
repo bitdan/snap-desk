@@ -265,6 +265,7 @@ impl ServiceTest {
                 texts: vec!["Hello".into()],
                 source_language: Some("en".into()),
                 target_language: "zh-CN".into(),
+                from_ocr: false,
             },
             keys: service.keys,
         })
