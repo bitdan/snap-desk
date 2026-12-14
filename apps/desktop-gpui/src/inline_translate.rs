@@ -1,7 +1,8 @@
 //! 原地翻译：截图浮层与贴图共用。识别原图（标注不参与）→ 按段落布局（`overlay::layout`，缺定位框时
 //! 按行序铺满整张图）→ 分批翻译 → 取色、拟合字号，得到一组覆盖块交给标注编辑器
 //! （`Editor::translation_overlay`）。译文就是普通标注，可撤销、移动、双击改字。
-//! 开启“由大模型直接识别截图”时，识别、分段和翻译都由大模型完成，不启动 OCR 引擎。
+//! 开启“由大模型直接识别截图”时，识别、分段和翻译都由大模型完成，不启动 OCR 引擎；
+//! 模型给的位置只当线索，再按原图的文字像素校准（`text_lines::align`）。
 use crate::annotate::OverlayBlock;
 use gpui_kit::AsyncApp;
 use image::RgbaImage;
@@ -10,6 +11,7 @@ use snap_core::{
     recognition::{
         overlay::{self, Paragraph},
         providers::{self, TranslationRequest},
+        text_lines,
         translation::AiSettings,
     },
     settings::Settings,
@@ -71,7 +73,7 @@ async fn image_blocks(
         .background_executor()
         .spawn(async move {
             let size = image.dimensions();
-            let (paragraphs, texts) = image_paragraphs(found, size);
+            let (paragraphs, texts) = image_paragraphs(found, &image);
             translation_blocks(&image, size, &paragraphs, texts, origin)
         })
         .await?;
@@ -79,18 +81,29 @@ async fn image_blocks(
     Ok(blocks)
 }
 
-/// 大模型返回的相对位置换算为原图像素；行高由段落高度和原文行数得出。
-fn image_paragraphs(found: Vec<providers::image::ImageBlock>, size: (u32, u32)) -> (Vec<Paragraph>, Vec<String>) {
-    let (width, height) = (size.0 as f32, size.1 as f32);
-    found
+/// 大模型返回的相对位置换算为原图像素，再贴到图中真实的文字行上；
+/// 配不上文字行的段落（如照片里的字）沿用模型的位置，行高由段落高度和原文行数得出。
+fn image_paragraphs(found: Vec<providers::image::ImageBlock>, image: &RgbaImage) -> (Vec<Paragraph>, Vec<String>) {
+    let (width, height) = (image.width() as f32, image.height() as f32);
+    let (places, texts): (Vec<_>, Vec<_>) = found
         .into_iter()
         .map(|block| {
             let r = block.rect;
             let rect = overlay::Rect { x: r.x * width, y: r.y * height, width: r.width * width, height: r.height * height };
-            let line_height = rect.height / block.lines.max(1) as f32;
-            (Paragraph { text: String::new(), rect, line_height }, block.text)
+            ((rect, block.lines.max(1)), block.text)
         })
-        .unzip()
+        .unzip();
+    let aligned = text_lines::align(image, &places);
+    log::info!("event=gpui.image_translate_aligned blocks={} matched={}", places.len(), aligned.iter().flatten().count());
+    let paragraphs = places
+        .into_iter()
+        .zip(aligned)
+        .map(|((rect, lines), aligned)| {
+            let (rect, line_height) = aligned.map_or((rect, rect.height / lines as f32), |a| (a.rect, a.line_height));
+            Paragraph { text: String::new(), rect, line_height }
+        })
+        .collect();
+    (paragraphs, texts)
 }
 
 /// 段落按请求上限分批、依次翻译，译文顺序与原文一致。
@@ -278,7 +291,7 @@ mod translation_tests {
             lines: 2,
             text: "你好".into(),
         }];
-        let (paragraphs, texts) = super::image_paragraphs(found, (400, 200));
+        let (paragraphs, texts) = super::image_paragraphs(found, &RgbaImage::from_pixel(400, 200, image::Rgba([255; 4])));
         let r = paragraphs[0].rect;
         assert_eq!((r.x, r.y, r.width, r.height), (20.0, 20.0, 200.0, 40.0));
         assert_eq!(paragraphs[0].line_height, 20.0);
