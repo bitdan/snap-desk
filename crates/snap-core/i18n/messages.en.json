@@ -1366,7 +1366,6 @@
   "把同一段落的多行拼成一行，空行仍分段；可在结果里还原。": "Joins the lines of a paragraph into one; blank lines still separate paragraphs. You can restore the original in the result.",
   "翻译后自动复制译文": "Copy the translation automatically",
   "由大模型直接识别截图": "Let the model read the image",
-  "截图和贴图翻译时把图片发送给所选服务，不再使用 OCR 引擎": "Sends screenshots and pinned images to the selected service for translation instead of using the OCR engine",
   "关闭 Esc": "Close · Esc",
   "框选完成后": "After selecting a region",
   "直接执行时不显示工具栏；按住 Ctrl 框选可临时保留工具栏。录屏和截图翻译不受影响。": "Direct actions skip the toolbar; hold Ctrl while selecting to keep it once. Recording and capture translation are not affected.",
@@ -1588,7 +1587,7 @@
   "清除裁剪": "Clear trim",
   "导出时长": "Export length",
   "播放": "Play",
-  "Azure 资源所在区域，例如 eastasia；全局资源留空。": "Region of the Azure resource, such as eastasia. Leave empty for a global resource.",
+  "例如 eastasia，全局资源留空": "e.g. eastasia; empty for a global resource",
   "服务拒绝认证，请检查密钥与区域。": "Service rejected authentication. Check the API key and region.",
   "Azure 区域只能包含字母和数字，例如 eastasia。": "The Azure region may contain only letters and digits, such as eastasia.",
   "Azure Translator 仅支持微软官方的翻译接口地址。": "Azure Translator requires an official Microsoft translation endpoint."

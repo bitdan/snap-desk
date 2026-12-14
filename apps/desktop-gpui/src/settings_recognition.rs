@@ -288,13 +288,18 @@ impl SettingsView {
             ),
             (None, None) => return,
         };
+        let model = input(model, false, window, cx);
+        if protocol == "azure-translator" {
+            let placeholder = snap_core::i18n::for_language(&language, "例如 eastasia，全局资源留空").to_owned();
+            model.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+        }
         self.service_editor = Some(ServiceEditor {
             existing: existing.map(|s| s.id.clone()),
             protocol,
             vision,
             name: input(name, false, window, cx),
             endpoint: input(endpoint, false, window, cx),
-            model: input(model, false, window, cx),
+            model,
             keys: keys::Keys::new(existing, window, cx),
         });
         // 编辑器在“服务管理”页签。
@@ -551,7 +556,7 @@ impl SettingsView {
         if sees_images {
             translation_rows.push(row(
                 t("由大模型直接识别截图"),
-                Some(t("截图和贴图翻译时把图片发送给所选服务，不再使用 OCR 引擎")),
+                None,
                 self.toggle("tr-direct-image", s.ai.direct_image, cx, |s, v| {
                     s.ai.direct_image = v
                 }),
@@ -696,19 +701,7 @@ impl SettingsView {
         match editor.protocol {
             "deepl" => {}
             // Azure 没有模型，同一字段保存资源区域；全局资源留空。
-            "azure-translator" => rows.push(
-                row(
-                    t("区域"),
-                    Some(t("Azure 资源所在区域，例如 eastasia；全局资源留空。")),
-                    div()
-                        .w(px(300.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(col::border()))
-                        .bg(rgb(col::surface()))
-                        .child(Input::new(&editor.model)),
-                ),
-            ),
+            "azure-translator" => rows.push(field(t("区域"), &editor.model)),
             _ => rows.push(field(t("模型"), &editor.model)),
         }
         if editor.protocol == "openai-compatible" {
