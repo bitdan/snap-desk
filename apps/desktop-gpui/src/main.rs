@@ -63,7 +63,7 @@ fn main() {
     };
     log::info!(
         "event=gpui.start version={} log={}",
-        env!("CARGO_PKG_VERSION"),
+        updater::VERSION,
         log_path.map(|p| p.display().to_string()).unwrap_or_default()
     );
     logging::log_environment();

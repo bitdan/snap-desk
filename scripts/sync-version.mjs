@@ -1,4 +1,5 @@
-// package.json 是唯一版本来源（应用运行时也直接内嵌它），Cargo/npm 必需的字面量由此生成。
+// package.json 的版本决定当前系列（主版本.次版本），只在换系列时修改；Cargo/npm 必需的字面量由此生成。
+// 发布与打包使用的完整版本由 version.mjs 按提交数计算。
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,18 +9,22 @@ const defaultRoot = fileURLToPath(new URL('../', import.meta.url))
 export const APP_PACKAGE = 'snap-desk-gpui'
 export const APP_MANIFEST = 'apps/desktop-gpui/Cargo.toml'
 
-/** 读取并校验版本，支持正式版及 alpha.1 / beta.1 / rc.1 等预发布版本。 */
-export function readVersion(root = defaultRoot) {
-  const { version } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
+/** 校验版本，支持正式版及 alpha.1 / beta / rc.1 等预发布版本；source 用于错误提示。 */
+export function parseVersion(version, source) {
   const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/
   if (typeof version !== 'string' || !semver.test(version)) {
-    throw new Error('package.json version 必须符合 主版本.次版本.修订版本[-预发布版本] 格式。')
+    throw new Error(`${source} 必须符合 主版本.次版本.修订版本[-预发布版本] 格式。`)
   }
   return version
 }
 
+/** 读取 package.json 中的版本。 */
+export function readVersion(root = defaultRoot) {
+  return parseVersion(JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version, 'package.json version')
+}
+
 /**
- * 开发、打包和 CI 发布前调用，只更新本项目版本，保留依赖版本和锁定信息。
+ * 换系列后调用（npm run version:sync），只更新本项目版本，保留依赖版本和锁定信息。
  * 先计算并检查所有文件，再写入变化，避免结构异常时只同步了一部分文件。
  * root 可指定临时目录，供定向测试使用，不需要 Rust 编译。
  */

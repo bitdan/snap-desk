@@ -3,7 +3,7 @@
 import { copyFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readVersion } from './sync-version.mjs'
+import { appVersion } from './version.mjs'
 
 /**
  * platform/arch：产出该附件的 Node 平台与架构；format：cargo-packager 打包格式（app 的更新压缩包由打包脚本生成）。
@@ -65,7 +65,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(JSON.stringify(RELEASE_ASSETS.map(({ suffix, label, target }) => ({ suffix, label, update: Boolean(target) }))))
   } else if (command === 'collect' && output) {
     const root = fileURLToPath(new URL('../', import.meta.url))
-    const files = collectReleaseAssets({ platform: process.platform, arch: process.arch, version: readVersion(),
+    const files = collectReleaseAssets({ platform: process.platform, arch: process.arch, version: appVersion(),
       releaseDirectory: resolve(root, 'target', 'release'), output: resolve(output) })
     for (const file of files) console.log(`已收集：${file}`)
   } else {

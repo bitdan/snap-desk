@@ -145,20 +145,27 @@ npx.cmd -y modern-web-guidance@latest retrieve "<id>"
 
 **版本号**
 
-- `package.json` 是版本唯一来源。修改后运行 `npm run version:sync`，同一提交内包含 `package.json`、`package-lock.json`、`apps/desktop-gpui/Cargo.toml`、`Cargo.lock`。
-- 发版准备提交只改版本号，信息为 `chore(release): prepare <version>`。CI 按此前缀跳过测试、改由标签触发的发布流水线验证，所以这类提交或 PR 里不得夹带代码改动。
+- 版本为 `主版本.次版本.提交数`，由 `scripts/version.mjs` 计算：末位是进入当前系列后 `master` 上的提交数（不算合并提交）。平时和发版都不手动改版本号，也不提发版 PR。
+- `package.json` 只决定系列，固定写 `X.Y.0`。只有用户要求进入新系列（如 `0.5`）时才改：改为 `0.5.0` 后运行 `npm run version:sync`，同一提交内包含 `package.json`、`package-lock.json`、`apps/desktop-gpui/Cargo.toml`、`Cargo.lock`；合并后末位从 0 重新计数。
 
-**发版流程（按顺序）**
+| 渠道 | 版本示例 | 来源 |
+| --- | --- | --- |
+| 正式版 | `0.4.12` | “发版”工作流 |
+| 测试版 | `0.4.12-beta` | “发版”工作流 |
+| 分支测试包 | `0.4.12-alpha.57`（末尾为运行编号） | `test-build.yml` |
+| 本机打包 | `0.4.12-dev` | `npm run desktop:package` / `desktop:standalone` |
 
-1. 建分支 `release/<version>`，提交 `chore(release): prepare <version>`。
-2. 提 PR，标题与提交信息相同。
-3. 用合并提交方式合并（`gh pr merge --merge`），保持提交哈希不变；不用 rebase / squash。
-4. 合并后在该提交上创建附注标签 `git tag -a v<version>`，标签名与应用版本完全一致。
-5. 单独推送标签并核对结果（不要与 `master` 在同一命令里推送）。
+**发版流程**
+
+1. 确认要发布的改动都已合并到 `master`。
+2. 运行 Actions 的“发版”工作流（`publish.yml`），选测试版或正式版并填写更新内容；命令行为 `gh workflow run publish.yml -f channel=正式版 -f notes=<更新内容>`。
+3. 工作流在 `master` 最新提交上创建附注标签并启动 `release.yml`，核对 Release、应用内更新说明与官网索引。
+
+同一提交可先发测试版再发正式版；已发布且没有新提交时会拒绝重复发版。标签由工作流创建，不手动打标签。
 
 **更新内容**
 
-- 标签注释写面向用户的中文更新内容：相对上一已发布版本的功能变化、问题修复、必要的升级注意事项。不能只写版本号、提交哈希或固定资源说明。
+- 发版时填写面向用户的中文更新内容（网页输入框只有一行，多条用 `；` 分隔；经 `gh` 可传多行 Markdown），由工作流写入标签注释：相对上一已发布版本的功能变化、问题修复、必要的升级注意事项。不能只写版本号、提交哈希或固定资源说明。
 - 标签注释是更新内容唯一来源：`scripts/release-notes.mjs` 由它生成 Releases 正文，再同步到 `updater.json` 的应用内更新说明。发布时核对三处一致，不能只在聊天中说明。
 - Releases 正文只展示“更新内容”，不附固定下载与资源说明；自动生成的提交比较链接只作补充。缺少更新内容时在构建前停止发布。
 
@@ -170,7 +177,7 @@ npx.cmd -y modern-web-guidance@latest retrieve "<id>"
 
 **发布后修正**
 
-- 已推送的标签不移动、不覆盖；需要修代码时递增版本、创建新标签。
+- 已推送的标签不移动、不覆盖；需要修代码时合并修复后重新发版，版本号随提交数递增。
 - 只补充已发布版本的说明时，编辑对应 Release 正文，不重新构建、不改标签，并核对应用内说明是否需要同步。
 
 ## TODO 与交付

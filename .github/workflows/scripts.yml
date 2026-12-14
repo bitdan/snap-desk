@@ -10,6 +10,7 @@ on:
     paths:
       - 'scripts/*.mjs'
       - 'tools/**'
+      - 'resources/updater.pub'
       - 'package.json'
       - 'package-lock.json'
       - 'Cargo.lock'
@@ -18,6 +19,7 @@ on:
     paths:
       - 'scripts/*.mjs'
       - 'tools/**'
+      - 'resources/updater.pub'
       - 'package.json'
       - 'package-lock.json'
       - 'Cargo.lock'

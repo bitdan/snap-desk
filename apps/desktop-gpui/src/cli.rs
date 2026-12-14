@@ -24,7 +24,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         let settings_path = crate::shell::settings_path();
         let context = Context {
             settings_path: settings_path.as_deref(),
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::updater::VERSION,
         };
         cli::run(&command, &context, &mut std::io::stdout().lock(), &mut std::io::stderr().lock())
     });

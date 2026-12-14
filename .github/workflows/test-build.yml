@@ -58,6 +58,8 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+          # 版本号按提交数计算，需要完整历史。
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -93,7 +95,10 @@ jobs:
           certificate: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           password: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
 
-      # 不注入更新公钥：测试包不能检查更新。
+      # 版本按提交数和运行编号生成（如 0.4.12-alpha.57）：与正式版区分开，发布新版本后测试包也能在线更新过去。
+      - name: Set test version
+        run: node scripts/version.mjs test
+
       - name: Build application and installers
         run: npm run desktop:package
 

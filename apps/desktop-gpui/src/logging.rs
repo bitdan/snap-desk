@@ -152,7 +152,7 @@ impl log::Log for FileLogger {
             // 枚举显示器可能较慢，也可能再次写日志：放到独立线程，不在日志锁内进行。
             let _ = std::thread::Builder::new()
                 .name("log-environment".into())
-                .spawn(|| environment::log_snapshot("first_error", env!("CARGO_PKG_VERSION")));
+                .spawn(|| environment::log_snapshot("first_error", crate::updater::VERSION));
         }
     }
 
@@ -224,7 +224,7 @@ fn log_panic(info: &std::panic::PanicHookInfo) {
         .text("location", &location)
         .text("thread", thread.name().unwrap_or("<unnamed>"))
         .field("sessions", report::active_sessions())
-        .field("version", env!("CARGO_PKG_VERSION"))
+        .field("version", crate::updater::VERSION)
         .field("base", format!("{:#x}", image_base()))
         // `location` 已是 panic 的位置；`at` 只会指向这里。
         .without_location()
@@ -317,7 +317,7 @@ pub fn log_gpu_once(window: &gpui_kit::Window) {
 
 /// 记录启动时的运行环境（主线程调用）。
 pub fn log_environment() {
-    environment::log_snapshot("startup", env!("CARGO_PKG_VERSION"));
+    environment::log_snapshot("startup", crate::updater::VERSION);
 }
 
 /// 诊断自测：故意触发的 panic 发生在哪里。

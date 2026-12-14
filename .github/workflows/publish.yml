@@ -1,0 +1,63 @@
+name: 发版
+run-name: 发版 · ${{ inputs.channel }}
+
+# 发版唯一入口：选渠道、填更新内容。版本号按提交数自动计算（scripts/version.mjs），不需要发版 PR。
+# 创建附注标签后启动 release.yml，由它测试、构建、签名并公开 Release。
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 发布渠道
+        type: choice
+        options: [测试版, 正式版]
+        default: 测试版
+      notes:
+        description: 更新内容，多条用分号（；）分隔
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  actions: write
+
+# 逐个处理，后一次运行能看到前一次创建的标签。
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Create release tag
+    # 只发布已合并到 master 的代码。
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # 计算提交数和检查已有标签都需要完整历史；推送标签使用 checkout 保存的凭据。
+      - name: Checkout master
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Create and push tag
+        id: tag
+        env:
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node scripts/create-release-tag.mjs
+
+      # GITHUB_TOKEN 推送的标签不会触发其他工作流，workflow_dispatch 是例外，因此显式启动。
+      - name: Start release pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh workflow run release.yml --ref "refs/tags/$TAG"

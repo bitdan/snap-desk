@@ -1,6 +1,6 @@
 //! 应用内更新：启动 10 秒后检查一次，之后按设置的间隔复查（每分钟重读间隔，
 //! 失败 10 分钟后重试）。发现新版本后读取发布自带的固定清单，下载（镜像优先、断点续传）
-//! 并用编译时注入的公钥校验 minisign 签名，通过后才允许安装。发现新版本后总是在
+//! 并用内嵌的公钥校验 minisign 签名，通过后才允许安装。发现新版本后总是在
 //! 后台静默下载并校验，完成后设置窗口显示“重启并更新”，一键安装；后台下载失败不打扰，回到“发现新版本”
 //! 等下次复查重试。校验通过的包缓存在临时目录，重启应用后再次发现同一版本时直接复用（仍重新校验签名）。
 //!
@@ -23,10 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PUBLIC_KEY: &str = match option_env!("SNAP_DESK_UPDATER_PUBLIC_KEY") {
-    Some(key) => key,
-    None => "",
-};
+/// 更新签名公钥（minisign）。公钥不是机密，随仓库提交，正式版、测试包和本机打包用同一把；
+/// 私钥只在发布流水线的 Secret 中，发布前会检查两者是否成对。
+const PUBLIC_KEY: &str = include_str!("../../../resources/updater.pub");
 /// 启动后首次检查前的等待。
 const FIRST_CHECK: Duration = Duration::from_secs(10);
 /// 等待期间每分钟重读一次间隔：在设置页改短后不必等旧周期走完。
@@ -44,12 +43,15 @@ const PLATFORM: Option<&str> = if cfg!(all(target_os = "windows", target_arch = 
     None
 };
 
-/// 产品版本（来自 package.json，发版脚本以它为唯一来源）。
+/// 产品版本。打包和发布时由 `scripts/version.mjs` 按提交数算出，经环境变量 `SNAP_DESK_VERSION` 编译进来；
+/// 直接 `cargo run` 时没有该变量，使用清单里的 X.Y.0。
+pub const VERSION: &str = match option_env!("SNAP_DESK_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub fn current_version() -> String {
-    serde_json::from_str::<serde_json::Value>(include_str!("../../../package.json"))
-        .ok()
-        .and_then(|value| value.get("version")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "0.0.0".into())
+    VERSION.to_owned()
 }
 
 fn current() -> Version {
@@ -102,19 +104,12 @@ pub fn supported() -> bool {
     PLATFORM.is_some() && !cfg!(debug_assertions) && package_kind() != "unsupported"
 }
 
-pub fn configured() -> bool {
-    !PUBLIC_KEY.trim().is_empty()
-}
-
 fn ready() -> Result<(), String> {
     if package_kind() == "unsupported" {
         return Err("当前安装方式不支持在线更新，请从发布页下载新版本。".into());
     }
     if !supported() {
         return Err("在线更新仅支持已发布平台的正式构建。".into());
-    }
-    if !configured() {
-        return Err("此版本未配置更新签名公钥。".into());
     }
     Ok(())
 }
@@ -151,7 +146,6 @@ pub struct View {
     pub notes: Option<String>,
     pub kind: &'static str,
     pub supported: bool,
-    pub configured: bool,
     pub phase: Phase,
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -167,7 +161,7 @@ impl View {
     }
     /// 顶部“有更新”与导航红点。
     pub fn has_update(&self) -> bool {
-        self.version.is_some() && self.supported && self.configured
+        self.version.is_some() && self.supported
     }
     /// 更新包已下载并校验，可一键重启安装。
     pub fn ready_to_install(&self) -> bool {
@@ -197,7 +191,6 @@ pub fn view(cx: &App) -> View {
         notes: None,
         kind: package_kind(),
         supported: supported(),
-        configured: configured(),
         phase: Phase::Idle,
         downloaded: 0,
         total: None,

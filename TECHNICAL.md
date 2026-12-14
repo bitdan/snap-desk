@@ -114,9 +114,9 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 
 - 附件清单集中在 `scripts/release-assets.mjs`：打包格式、统一文件名、签名范围和更新清单都由它派生；增删平台或分发形式时同步 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式与文件后缀。
 - 安装包由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 生成（`scripts/package-gpui.mjs`，需先 `cargo install cargo-packager --version 0.11.8 --locked`），产物在 `target/release/packages/`；macOS 的 `.app.tar.gz` 由该脚本压缩 `.app` 得到。Windows 安装包默认装到当前用户目录，不需要管理员权限，也不再检查 WebView2。
-- 更新签名由 `tools/release-sign`（minisign）生成，可信注释写入 `version:<版本>`，客户端据此拒绝版本不符的包；私钥经 `SNAP_DESK_SIGNING_PRIVATE_KEY`（及可选的 `SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD`）传入，CI 中取自 `TAURI_SIGNING_PRIVATE_KEY` Secret，公钥为 `SNAP_DESK_UPDATER_PUBLIC_KEY` Variable，编译时嵌入程序。
+- 更新签名由 `tools/release-sign`（minisign）生成，可信注释写入 `version:<版本>`，客户端据此拒绝版本不符的包；私钥经 `SNAP_DESK_SIGNING_PRIVATE_KEY`（及可选的 `SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD`）传入，CI 中取自 `TAURI_SIGNING_PRIVATE_KEY` Secret，公钥为随仓库提交的 `resources/updater.pub`，所有构建编译时内嵌；发布流水线在构建前检查公私钥是否成对。
 - 发布流水线分三段：校验标签 / 更新说明 / 签名配置 → 三个平台各自测试、打包并上传附件 → 汇总签名、生成 `updater.json` 并公开。任一平台失败都不会创建 Release。
-- 检查更新不依赖 GitHub API 限额（未认证每个 IP 每小时 60 次）：Pages 部署时 `scripts/update-channels.mjs` 按全部已公开的应用发布生成 `updates/stable.json` 与 `updates/preview.json`（测试版渠道取全部版本中最新的一个），发布流水线结束后（正式版与测试版）都会重新部署。客户端（`crates/snap-core/src/updates.rs`）依次读取官网索引、正式版的 `releases/latest/download/updater.json` 及其镜像，全部失败才回退到 API 发布列表。索引只给版本号，清单地址按版本固定拼出，签名照常校验。
+- 检查更新不依赖 GitHub API 限额（未认证每个 IP 每小时 60 次）：Pages 部署时 `scripts/update-channels.mjs` 按全部已公开的应用发布生成 `updates/stable.json` 与 `updates/preview.json`（测试版渠道取全部版本中最新的一个），正式版与测试版公开后都会重新部署。客户端（`crates/snap-core/src/updates.rs`）依次读取官网索引、正式版的 `releases/latest/download/updater.json` 及其镜像，全部失败才回退到 API 发布列表。索引只给版本号，清单地址按版本固定拼出，签名照常校验。
 - macOS 使用固定的自签名证书签名（`.github/actions/macos-signing`，证书由 `scripts/macos-signing-cert.sh` 生成一次：公钥 `resources/macos-signing.pem` 随仓库提交，`.p12` 与密码存入 `MACOS_SIGNING_CERTIFICATE` / `MACOS_SIGNING_CERTIFICATE_PASSWORD` secrets），签名身份跨版本不变，“屏幕录制”等系统授权在更新后仍然有效；未经公证，首次打开仍需在系统设置中放行。未配置 secrets 时回退到临时签名（ad-hoc），每次构建签名都会变化，更新后需重新授权。ONNX Runtime 不提供 Intel Mac 预编译库，因此不构建 macOS x64。
 - Linux 在 Ubuntu 22.04 上构建，生成的程序与 AppImage 内置库最高要求 glibc 2.35（发布流水线用 `scripts/ci/check-glibc.sh` 检查），可在 Ubuntu 22.04 及同期以后的发行版运行；截图依赖 X11，Wayland 会话会给出提示。
 
@@ -130,12 +130,14 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 ### 持续集成
 
 - `ci.yml`：推送到 `master` 和 PR 时，在 Windows、macOS、Linux 三个平台运行 snap-core 边界与内嵌资源检查（`check:architecture`）和 `cargo test --workspace`；非 Windows 的平台分支只在这里被编译。只改 `*.md`、`docs/`、`LICENSE` 或打包脚本（`scripts/*.mjs`、`package.json`、`package-lock.json`）的提交不触发它；`legal/` 下的许可文本由校验脚本按字节审核，不在跳过范围内。
-- `scripts.yml`：只在 `scripts/*.mjs`、`tools/`、`package.json`、`package-lock.json`、`Cargo.lock` 变化时运行 `npm test` 中的脚本测试；纯 Rust 改动不触发。
-- 手动工作流：`check-secrets.yml` 实际验证发布用 secrets 是否可用（配置或轮换令牌后运行一次）；`recover-release.yml` 按标签恢复已有的 Release 草稿。
-- 提交信息以 `chore(release):` 开头的发版准备提交跳过测试，随后推送的标签会在发布流水线里运行同一套测试。
-- 测试包（`test-build.yml`）为任意分支构建安装包，不发布 Release、不签名、不生成更新清单：在 Actions 中手动运行并选择平台（`gh workflow run test-build.yml --ref <分支> -f platform=windows|macos|linux|all`），或给 PR 加 `test-build`（全部平台）/ `mac-build`（仅 macOS）标签。安装包作为 Actions 附件保留 7 天；测试包没有内置更新公钥，不能检查更新；macOS 与正式版使用同一张自签名证书。
+- `scripts.yml`：只在 `scripts/*.mjs`、`tools/`、`resources/updater.pub`、`package.json`、`package-lock.json`、`Cargo.lock` 变化时运行 `npm test` 中的脚本测试；纯 Rust 改动不触发。
+- 手动工作流：`check-secrets.yml` 实际验证发布用 secrets 是否可用（配置或轮换令牌后运行一次）；`recover-release.yml` 按标签恢复已有的 Release 草稿，恢复后需手动运行一次 `pages.yml` 更新官网索引。
+- 提交信息以 `chore(release):` 开头、只改系列版本号的提交跳过测试，随后推送的标签会在发布流水线里运行同一套测试。
+- 测试包（`test-build.yml`）为任意分支构建安装包，不发布 Release、不签名、不生成更新清单：在 Actions 中手动运行并选择平台（`gh workflow run test-build.yml --ref <分支> -f platform=windows|macos|linux|all`），或给 PR 加 `test-build`（全部平台）/ `mac-build`（仅 macOS）标签。安装包作为 Actions 附件保留 7 天；版本号为 `X.Y.<提交数>-alpha.<运行编号>`，低于同一提交的测试版和正式版，因此测试包能在线更新到之后发布的版本；macOS 与正式版使用同一张自签名证书。
 
-发布以 `package.json` 为版本来源，修改后运行 `npm run version:sync`。使用同版本附注标签 `v<version>`，标签注释填写中文更新内容；流水线同步到 Releases 和更新清单，缺少内容时停止发布。
+版本号由 `scripts/version.mjs` 按提交数计算，`package.json` 只决定“主版本.次版本”；算出的版本经环境变量 `SNAP_DESK_VERSION` 编译进程序并写入安装包，不改写仓库文件。直接 `cargo run` 或自行 `cargo build` 时没有该变量，显示 `X.Y.0`。计算需要完整的 Git 历史，浅克隆会报错；从源码压缩包打包时需自行设置 `SNAP_DESK_VERSION`。
+
+发版在 Actions 运行“发版”工作流（`publish.yml`）：选择渠道、填写更新内容，`scripts/create-release-tag.mjs` 在 `master` 上创建附注标签并启动 `release.yml`。标签注释同步到 Releases 和更新清单，缺少内容时停止发布。规则见 [AGENTS.md](AGENTS.md#发版与更新说明)。
 
 ## 代码组织
 
