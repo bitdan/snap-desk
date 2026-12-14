@@ -29,6 +29,10 @@ impl RecognitionService {
     pub fn supports_translation(&self) -> bool {
         matches!(self.protocol.as_str(), "openai-compatible" | "deepl" | "azure-translator")
     }
+    /// 能否直接看图翻译：只有标记了支持图片的大模型服务可以。
+    pub fn supports_image_translation(&self) -> bool {
+        self.protocol == "openai-compatible" && self.vision
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.id.is_empty()
             || self.id.len() > 80
@@ -94,6 +98,7 @@ pub fn find<'a>(settings: &'a Settings, id: &str) -> Result<&'a RecognitionServi
 /// 服务和功能偏好分别保存；运行时合并为原有翻译契约，保留单次上传确认。
 pub fn translation_config(settings: &Settings) -> Result<super::translation::AiSettings, String> {
     let mut value = settings.ai.clone();
+    let mut images = false;
     if !value.service_id.is_empty() {
         let service = find(settings, &value.service_id)?;
         if !service.supports_translation() {
@@ -102,7 +107,10 @@ pub fn translation_config(settings: &Settings) -> Result<super::translation::AiS
         value.provider = translation_provider(&service.protocol).into();
         value.endpoint = service.endpoint.clone();
         value.model = service.model.clone();
+        images = service.supports_image_translation();
     }
+    // 换成不支持图片的服务后，已保存的开关不生效，也不会上传截图。
+    value.direct_image &= images;
     value.validate()?;
     Ok(value)
 }
@@ -313,6 +321,29 @@ mod key_tests {
         service.validate().unwrap();
         assert!(validate_secret("a\nb").is_err());
         assert!(validate_secret("sk-ok").is_ok());
+    }
+
+    #[test]
+    fn direct_image_needs_a_service_that_accepts_images() {
+        let mut settings = Settings::default();
+        settings.ai.direct_image = true;
+        assert!(!translation_config(&settings).unwrap().direct_image, "未选服务");
+        settings.recognition_services = vec![RecognitionService {
+            id: "llm".into(),
+            name: "LLM".into(),
+            protocol: "openai-compatible".into(),
+            endpoint: "https://example.com/v1".into(),
+            model: "m".into(),
+            vision: true,
+            keys: default_keys(),
+        }];
+        settings.ai.service_id = "llm".into();
+        assert!(translation_config(&settings).unwrap().direct_image);
+        settings.ai.direct_image = false;
+        assert!(!translation_config(&settings).unwrap().direct_image);
+        settings.ai.direct_image = true;
+        settings.recognition_services[0].vision = false;
+        assert!(!translation_config(&settings).unwrap().direct_image);
     }
 
     #[test]

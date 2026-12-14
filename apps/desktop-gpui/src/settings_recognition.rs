@@ -531,6 +531,7 @@ impl SettingsView {
             },
         );
         let translators = div().pl(px(12.0)).child(row(t("翻译引擎"), translator_hint, translator_select).border_b_0());
+        let sees_images = engines_tr.get(current_tr).is_some_and(|engine| engine.3.supports_image_translation());
         let targets = self.segmented(
             "tr-target",
             TARGETS
@@ -545,7 +546,18 @@ impl SettingsView {
             cx,
             |s, v| s.ai.target_language = TARGETS[v].0.into(),
         );
-        let translation_rows = vec![
+        let mut translation_rows = Vec::new();
+        // 只有支持图片的大模型才能直接看图翻译，其他服务不显示此项。
+        if sees_images {
+            translation_rows.push(row(
+                t("由大模型直接识别截图"),
+                Some(t("截图和贴图翻译时把图片发送给所选服务，不再使用 OCR 引擎")),
+                self.toggle("tr-direct-image", s.ai.direct_image, cx, |s, v| {
+                    s.ai.direct_image = v
+                }),
+            ));
+        }
+        translation_rows.extend([
             row(t("默认目标语言"), None, targets),
             row(
                 t("超时"),
@@ -559,7 +571,7 @@ impl SettingsView {
                     s.ai.auto_copy = v
                 }),
             ),
-        ];
+        ]);
         // 页签：文字识别 / 翻译 / 服务管理，居中的分段控件。
         let tab = self.recognition_tab;
         let mut tabs = div()

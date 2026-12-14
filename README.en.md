@@ -140,6 +140,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 - ✅ Local: Ollama and other compatible services
 - ✅ Selected-text, screenshot, and pinned-image translation, plus a standalone window
 - ✅ Screenshot translation happens in place: translations are drawn over the original text in its colors and stay editable as annotations
+- ✅ Optionally let a vision-capable model read and translate the screenshot directly, without OCR
 - ✅ Automatic Chinese ↔ English, plus Japanese, Korean, French, German
 - ✅ Translate back, swap languages, keep on top
 
