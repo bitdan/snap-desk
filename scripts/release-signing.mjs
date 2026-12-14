@@ -7,9 +7,16 @@ import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { rustEnvironment } from './rust-env.mjs'
-import { readVersion } from './sync-version.mjs'
+import { appVersion } from './version.mjs'
 
 const workspace = fileURLToPath(new URL('../', import.meta.url))
+
+/** 应用内嵌的更新公钥（apps/desktop-gpui/src/updater.rs 编译时读取同一个文件）。 */
+export const PUBLIC_KEY_FILE = 'resources/updater.pub'
+
+export function readPublicKey(root = workspace) {
+  return readFileSync(resolve(root, PUBLIC_KEY_FILE), 'utf8').trim()
+}
 
 /**
  * 运行签名工具；私钥与密码只经环境变量传入，不出现在命令行。
@@ -32,7 +39,7 @@ function signingEnvironment(source) {
 }
 
 /** 为每个文件写出 `<文件>.sig`，可信注释绑定应用版本。 */
-export function signFiles(files, source = process.env, version = readVersion()) {
+export function signFiles(files, source = process.env, version = appVersion()) {
   const result = runSigner(['sign', '--app-version', version, ...files], signingEnvironment(source))
   if (result.error || result.status !== 0) throw new Error('安装包签名失败：私钥内容或密码不匹配。')
 }
@@ -47,7 +54,7 @@ export function verifyUpdaterSignature(payload, encodedSignature, encodedPublicK
   if (key.length !== 42 || signature.length !== 74 || globalSignature.length !== 64
     || key.subarray(0, 2).toString() !== 'Ed' || signature.subarray(0, 2).toString() !== 'ED'
     || !signature.subarray(2, 10).equals(key.subarray(2, 10)) || !lines[2]?.startsWith('trusted comment: ')) {
-    throw new Error('签名公钥不匹配或密钥格式无效，请核对 SNAP_DESK_UPDATER_PUBLIC_KEY。')
+    throw new Error(`签名公钥不匹配或密钥格式无效，请核对 ${PUBLIC_KEY_FILE}。`)
   }
   const trusted = lines[2].slice('trusted comment: '.length)
   if (!trusted.split('\t').includes(`version:${version}`)) throw new Error('更新签名未绑定当前应用版本。')
@@ -59,9 +66,8 @@ export function verifyUpdaterSignature(payload, encodedSignature, encodedPublicK
   }
 }
 
-export function checkReleaseSigning(source = process.env, version = readVersion()) {
-  const publicKey = source.SNAP_DESK_UPDATER_PUBLIC_KEY?.trim()
-  if (!source.SNAP_DESK_SIGNING_PRIVATE_KEY?.trim() || !publicKey) throw new Error('请配置 TAURI_SIGNING_PRIVATE_KEY Secret 和 SNAP_DESK_UPDATER_PUBLIC_KEY Variable。')
+/** 用私钥试签并以仓库内的公钥验签：两者不成对时，已安装的应用会拒绝更新，必须在构建前停止。 */
+export function checkReleaseSigning(source = process.env, version = appVersion(), publicKey = readPublicKey()) {
   const env = signingEnvironment(source)
   const directory = mkdtempSync(join(tmpdir(), 'snap-signing-check-'))
   try {

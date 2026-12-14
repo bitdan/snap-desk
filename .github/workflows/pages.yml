@@ -1,21 +1,18 @@
 name: Pages
-run-name: 官网 · ${{ github.event_name == 'workflow_run' && format('发布 {0} 后更新', github.event.workflow_run.head_branch) || github.event_name }}
+run-name: 官网 · ${{ github.event_name }}
 
 # 官网（docs/）由 Actions 构建部署（仓库设置 Pages 来源为 GitHub Actions）。构建前按最新正式版 Release 生成
 # docs/_data/downloads.json（scripts/site-downloads.mjs），终端安装脚本读取的 install/downloads.tsv 因此随发版更新；
 # 同时按全部应用发布生成 docs/updates/{stable,preview}.json（scripts/update-channels.mjs），应用内检查更新先读它们。
 # - docs 或生成脚本改动推送到 master 时部署；PR 中只构建，检查清单生成与 Jekyll 能通过。
-# - 正式版与测试版发布流水线结束后都重新部署（测试版只会改变 preview.json）。workflow_run 总在默认分支上运行：github-pages 环境只允许 master 部署，
-#   由标签触发的发布流水线不能直接部署。流水线失败也照常运行，数据只取已公开的最新正式版。
+# - 正式版与测试版公开后由 release.yml 在 master 上启动本工作流（测试版只会改变 preview.json）：github-pages 环境只允许 master 部署，
+#   由标签触发的发布流水线不能直接部署。经 recover-release.yml 恢复发布后需手动运行一次。
 on:
   push:
     branches: [master]
     paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/update-channels.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
   pull_request:
     paths: ['docs/**', 'scripts/site-downloads.mjs', 'scripts/update-channels.mjs', 'scripts/distribution.mjs', 'scripts/release-assets.mjs', '.github/workflows/pages.yml']
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
   workflow_dispatch:
 
 permissions:

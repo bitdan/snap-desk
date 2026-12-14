@@ -204,7 +204,7 @@ impl SettingsView {
                     let (_, recent) = snapshot(None, None)?;
                     let metadata = serde_json::json!({
                         "schemaVersion": 1,
-                        "app": "Snap Desk", "shell": "gpui", "appVersion": env!("CARGO_PKG_VERSION"),
+                        "app": "Snap Desk", "shell": "gpui", "appVersion": crate::updater::VERSION,
                         "buildChannel": "gpui-preview",
                         "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
                         "collectedAt": chrono::Local::now().to_rfc3339(),

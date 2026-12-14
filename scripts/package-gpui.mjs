@@ -12,7 +12,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PACKAGES_DIRECTORY, packageFormats } from './release-assets.mjs'
 import { rustEnvironment } from './rust-env.mjs'
-import { readVersion, syncVersion } from './sync-version.mjs'
+import { appVersion, channelVersion } from './version.mjs'
 
 export const PACKAGER_VERSION = '0.11.8'
 
@@ -174,9 +174,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const target = resolve(root, 'target')
   const { debug, standalone: standaloneOnly } = parseOptions(process.argv.slice(2))
   const releaseDirectory = resolve(target, debug ? 'debug' : 'release')
-  syncVersion(root)
-  const version = readVersion()
-  const env = { ...rustEnvironment(), CARGO_TARGET_DIR: target }
+  // CI 传入 SNAP_DESK_VERSION；本机打包没有指定时按当前提交算出 -dev 版本，同一版本编译进程序并写入安装包。
+  const version = process.env.SNAP_DESK_VERSION ? appVersion() : channelVersion('dev', { root })
+  const env = { ...rustEnvironment(), CARGO_TARGET_DIR: target, SNAP_DESK_VERSION: version }
+  console.log(`版本：${version}`)
   console.log(`构建输出：${target}`)
   if (process.platform === 'win32') console.log('请先从托盘退出 Snap Desk，避免 Windows 阻止覆盖正在运行的 EXE。')
   const launcher = consoleLauncherNames(process.platform)

@@ -38,11 +38,13 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      # 签名、附件和更新清单使用标签对应的版本；格式由脚本校验。
+      - name: Set version from tag
+        run: ('SNAP_DESK_VERSION=' + ($env:RELEASE_TAG -replace '^v', '')) >> $env:GITHUB_ENV
       - name: Verify updater signing configuration
         env:
           SNAP_DESK_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          SNAP_DESK_UPDATER_PUBLIC_KEY: ${{ vars.SNAP_DESK_UPDATER_PUBLIC_KEY }}
         run: node scripts/release-signing.mjs
       # 从草稿取回全部平台的附件，重新签名并生成更新清单后公开。
       - name: Restore signed update assets and publish

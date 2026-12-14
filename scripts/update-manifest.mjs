@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { RELEASE_ASSETS, findAsset } from './release-assets.mjs'
-import { readVersion } from './sync-version.mjs'
+import { appVersion } from './version.mjs'
 
 /** directory 为汇总后的发布附件目录；任一平台缺少更新包或签名都停止，不发布残缺清单。 */
 export function createUpdateManifest({ version, repository, directory, notes = '', date = new Date().toISOString(), assets }) {
@@ -45,7 +45,7 @@ export function createUpdateManifest({ version, repository, directory, notes = '
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [directory, notesFile, output, assetsFile] = process.argv.slice(2)
   if (!output) throw new Error('用法：node scripts/update-manifest.mjs <assets-directory> <notes> <output> [assets-json]')
-  const manifest = createUpdateManifest({ version: readVersion(), repository: process.env.GITHUB_REPOSITORY,
+  const manifest = createUpdateManifest({ version: appVersion(), repository: process.env.GITHUB_REPOSITORY,
     directory, notes: readFileSync(notesFile, 'utf8'),
     assets: assetsFile ? JSON.parse(readFileSync(assetsFile, 'utf8').replace(/^﻿/, '')) : undefined })
   writeFileSync(output, `${JSON.stringify(manifest, null, 2)}\n`)

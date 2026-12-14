@@ -174,7 +174,7 @@ impl SettingsView {
         let language = s.appearance.language.clone();
         let outline = |id: &'static str, label: String| super::button(id, label, super::ButtonKind::Outline, true);
         let view = updater::view(cx);
-        let enabled = view.supported && view.configured;
+        let enabled = view.supported;
         let has_update = view.has_update();
         let prerelease_build = view.current.contains('-');
         // 版本行状态：只在检查中、已是最新、失败时显示。
@@ -193,13 +193,11 @@ impl SettingsView {
                     _ => "更新失败，可重试",
                 }))
         });
-        // 不能在线更新时（开发构建、未配置公钥、不支持的安装方式），版本行的按钮换成“打开发布页”，原因写在版本号下方。
+        // 不能在线更新时（开发构建、不支持的安装方式），版本行的按钮换成“打开发布页”，原因写在版本号下方。
         let unavailable = if view.kind == "unsupported" {
             Some(t("当前安装方式不支持在线更新，请从发布页下载新版本。"))
         } else if !view.supported {
             Some(t("在线更新仅支持已发布平台的正式构建。"))
-        } else if !view.configured {
-            Some(t("此版本未配置更新签名公钥。"))
         } else {
             None
         };
