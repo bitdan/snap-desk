@@ -1,15 +1,11 @@
 //! WGC 自由线程帧池 + D3D11 区域复制。没有 UI 回调执行编码或等待队列。
 //! 先复制到独立 CPU 内存再 Close 帧，避免归还帧池后继续访问其表面。
 use super::{CaptureBackend, NativeSource, RecorderConfig, VideoFrame};
-use crate::capture::Rect;
-use std::{
-    marker::PhantomData,
-    rc::Rc,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-        Arc,
-    },
+use crate::{capture::Rect, winrt::Runtime};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
 };
 use windows::{
     core::{factory, Interface, HSTRING},
@@ -29,10 +25,7 @@ use windows::{
         },
         System::{
             Performance::*,
-            WinRT::{
-                Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop, RoInitialize,
-                RoUninitialize, RO_INIT_MULTITHREADED,
-            },
+            WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
         },
         UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow},
     },
@@ -93,7 +86,7 @@ fn capture_item(source: NativeSource) -> Result<GraphicsCaptureItem, String> {
 /// 实际帧 `ContentSize` 只有可见部分（1235×628），编码器与区域复制必须按帧尺寸。
 pub fn source_dimensions(source: NativeSource) -> Result<(u32, u32), String> {
     let _dpi = crate::capture::PhysicalDpi::enter()?;
-    let _runtime = Runtime::new()?;
+    let _runtime = Runtime::enter().map_err(error)?;
     let item = capture_item(source)?.Size().map_err(error)?;
     let size = match source {
         NativeSource::Window { id, .. } => visible_size(id)?,
@@ -114,38 +107,6 @@ fn visible_size(id: u32) -> Result<(u32, u32), String> {
     ))
 }
 
-struct Runtime(PhantomData<Rc<()>>);
-impl Runtime {
-    fn new() -> Result<Self, String> {
-        keep_multithreaded_apartment();
-        unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED).map_err(error)?;
-        }
-        Ok(Self(PhantomData))
-    }
-}
-
-/// windows-rs 在进程级缓存 WinRT 激活工厂；最后一个 MTA 线程 RoUninitialize 后套间被拆除，
-/// 缓存的工厂指针随之失效，下一次调用（如另一线程上的 `IsSupported`）会访问违例。
-/// 带 WebView2 的进程里有线程一直持有 MTA，不会暴露该问题；GPUI 与测试进程没有，
-/// 因此首次使用时让 MTA 在进程内常驻（只增加一次引用，不随录屏结束释放）。
-fn keep_multithreaded_apartment() {
-    static KEEP: std::sync::Once = std::sync::Once::new();
-    KEEP.call_once(|| {
-        // SAFETY: 只增加进程 MTA 引用计数，返回的 cookie 有意不释放。
-        if let Err(e) = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
-            log::warn!("event=recording.mta_keep_failed module=recording error={e}");
-        }
-    });
-}
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        unsafe {
-            RoUninitialize();
-        }
-    }
-}
-
 /// QPC 与 WGC SystemRelativeTime 同源，整数换算避免长时间运行后的浮点精度损失。
 pub fn now() -> i64 {
     unsafe {
@@ -158,7 +119,7 @@ pub fn now() -> i64 {
 }
 
 pub fn supported() -> Result<(), String> {
-    let _runtime = Runtime::new()?;
+    let _runtime = Runtime::enter().map_err(error)?;
     if !GraphicsCaptureSession::IsSupported().map_err(error)? {
         return Err("当前设备不支持 Windows Graphics Capture。".into());
     }
@@ -210,7 +171,7 @@ impl Capture {
         // 编码准备线程与实际采集线程都显式使用物理像素，避免跨 DPI 上下文比较尺寸。
         let _dpi = crate::capture::PhysicalDpi::enter()?;
         supported()?;
-        let runtime = Runtime::new()?;
+        let runtime = Runtime::enter().map_err(error)?;
         unsafe {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(

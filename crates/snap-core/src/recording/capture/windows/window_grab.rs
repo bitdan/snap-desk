@@ -5,7 +5,7 @@
 //!   贴图窗口自己设为不进入采集（WDA_EXCLUDEFROMCAPTURE），否则会把自己一层层套进画面里。
 //!
 //! 会话可以长期保留，也可以只取一帧；不录光标，调用方需要时自己画。
-use super::{capture_item, error, keep_multithreaded_apartment, NativeSource, Runtime};
+use super::{capture_item, error, NativeSource, Runtime};
 use image::RgbaImage;
 use std::time::{Duration, Instant};
 use windows::{
@@ -68,8 +68,7 @@ impl WindowGrabber {
     }
 
     fn start(source: NativeSource, crop: Option<(u32, u32, u32, u32)>) -> Result<Self, String> {
-        keep_multithreaded_apartment();
-        let _runtime = Runtime::new()?;
+        let _runtime = Runtime::enter().map_err(error)?;
         unsafe {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
@@ -103,7 +102,7 @@ impl WindowGrabber {
 
     /// 取最新画面（窗口可见部分，RGBA 不透明）。首帧最多等 `wait`；之后没有新帧时返回上一帧。
     pub fn frame(&mut self, wait: Duration) -> Result<RgbaImage, String> {
-        let _runtime = Runtime::new()?;
+        let _runtime = Runtime::enter().map_err(error)?;
         let deadline = Instant::now() + wait;
         loop {
             match self.pool.TryGetNextFrame() {

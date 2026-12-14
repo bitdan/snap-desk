@@ -32,5 +32,7 @@ pub mod trash;
 pub mod updates;
 #[cfg(target_os = "linux")]
 pub mod wayland_probe;
+#[cfg(windows)]
+mod winrt;
 #[cfg(target_os = "linux")]
 pub mod x11;
