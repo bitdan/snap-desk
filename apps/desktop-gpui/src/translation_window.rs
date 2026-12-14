@@ -2,9 +2,9 @@
 //!
 //! 无边框窗口（860×620，最小 640×460）：顶栏为置顶按钮、可拖动的“文字翻译”标题与关闭；
 //! 下方为语言条（原文语言、交换、目标语言）与“中英自动互译”，再下是左右并排、填满剩余高度的原文卡片（可编辑，复制/读取剪贴板/合并换行/清空/截图翻译，检测到的语言，翻译按钮）、
-//! 与译文卡片（服务名、状态、重新读取配置；复制/回译/重新翻译，取消或目标语言）。
+//! 与译文卡片（切换服务、状态、重新读取配置；复制/回译/重新翻译，取消或目标语言）。
 //! 回车翻译、Shift+回车换行，Ctrl+回车也翻译，Esc 关闭。中英自动互译按原文主体语言选择方向，
-//! 不改写默认目标语言。
+//! 不改写默认目标语言。切换服务后立即重新翻译，同样只影响当前窗口，不改写设置里的翻译引擎。
 use crate::theme;
 use gpui_kit::{
     component::{
@@ -185,6 +185,7 @@ fn label_of(code: &str) -> &'static str {
 enum Select {
     Source,
     Target,
+    Service,
 }
 
 pub struct Translator {
@@ -313,6 +314,25 @@ impl Translator {
             Err(error) => self.error = Some(error),
         }
         cx.notify();
+    }
+
+    /// 换用另一个翻译服务并立即翻译；正在进行的请求作废。语言方向保持不变。
+    fn use_service(&mut self, id: String, cx: &mut Context<Self>) {
+        self.cancel(cx);
+        let mut settings = crate::shell::settings(cx);
+        self.settings = settings.clone();
+        // 只在副本上换服务，得到本窗口的配置，不保存。
+        settings.ai.service_id = id;
+        let recovered = self.config.is_err();
+        self.config = recognition::services::translation_config(&settings);
+        self.invalidate(cx);
+        match &self.config {
+            // 之前的配置无效时还没有读到默认目标语言。
+            Ok(config) if recovered => self.target = config.target_language.clone(),
+            Ok(_) => {}
+            Err(error) => self.error = Some(error.clone()),
+        }
+        self.translate(cx);
     }
 
     fn apply_direction(&mut self, cx: &App) {
@@ -545,19 +565,35 @@ impl Translator {
                     .map(|(code, label)| (code.to_string(), self.t(label)))
                     .collect(),
             ),
+            Select::Service => (
+                self.config.as_ref().map(|c| c.service_id.clone()).unwrap_or_default(),
+                self.settings
+                    .recognition_services
+                    .iter()
+                    .filter(|service| service.supports_translation())
+                    .map(|service| (service.id.clone(), service.name.clone()))
+                    .collect(),
+            ),
         };
-        let label = options
-            .iter()
-            .find(|(code, _)| *code == value)
-            .map(|(_, l)| l.clone())
-            .unwrap_or_default();
+        let service = which == Select::Service;
+        let label = if service {
+            self.provider_label()
+        } else {
+            options
+                .iter()
+                .find(|(code, _)| *code == value)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_default()
+        };
         let open = self.open_select == Some(which);
-        let enabled = !self.busy && self.config.is_ok();
+        // 翻译中或当前服务无效时也能换服务。
+        let enabled = service || (!self.busy && self.config.is_ok());
         let right = which == Select::Target;
         let mut trigger = div()
             .id(match which {
                 Select::Source => "translate-source-language",
                 Select::Target => "translate-target-language",
+                Select::Service => "translate-service",
             })
             .h(px(32.0))
             .px(px(8.0))
@@ -577,26 +613,38 @@ impl Translator {
             trigger = trigger.justify_end();
         }
         if enabled {
-            trigger = trigger.cursor_pointer().on_click(cx.listener(
-                move |view, _: &ClickEvent, _, cx| {
+            // 按下事件不传给窗口：窗口会先收起列表，随后的点击又把它打开。
+            trigger = trigger
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    if service {
+                        // 窗口打开后可能在设置里增删过服务。
+                        view.settings = crate::shell::settings(cx);
+                    }
                     view.open_select = if view.open_select == Some(which) {
                         None
                     } else {
                         Some(which)
                     };
                     cx.notify();
-                },
-            ));
+                }));
         } else {
             trigger = trigger.opacity(0.5);
         }
-        let mut container = div().relative().min_w_0().flex_1().child(trigger);
-        if open {
+        let mut container = div().relative().min_w_0().child(trigger);
+        if !service {
+            container = container.flex_1();
+        }
+        if open && !options.is_empty() {
             let mut list = div()
                 .id("translate-select-list")
                 .absolute()
                 .top(px(36.0))
                 .min_w(px(140.0))
+                .max_w(px(280.0))
+                .max_h(px(248.0))
+                .overflow_y_scroll()
                 .p(px(4.0))
                 .flex()
                 .flex_col()
@@ -614,6 +662,7 @@ impl Translator {
                     div()
                         .id(("translate-select-option", index))
                         .h(px(30.0))
+                        .flex_none()
                         .px(px(8.0))
                         .flex()
                         .items_center()
@@ -623,7 +672,7 @@ impl Translator {
                         .cursor_pointer()
                         .text_color(rgb(if chosen { BLUE } else { c.fg }))
                         .hover(move |s| s.bg(rgb(bar)))
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label))
                         .children(chosen.then(|| {
                             Icon::default()
                                 .data(icons::CHECK)
@@ -643,6 +692,14 @@ impl Translator {
                                     view.target = code.clone();
                                     view.auto_direction = false;
                                 }
+                                Select::Service => {
+                                    if chosen {
+                                        cx.notify();
+                                    } else {
+                                        view.use_service(code.clone(), cx);
+                                    }
+                                    return;
+                                }
                             }
                             view.invalidate(cx);
                             cx.notify();
@@ -654,9 +711,12 @@ impl Translator {
         container
     }
 
+    /// 当前服务的名称，与“服务管理”一致；旧配置没有服务标识时按协议和地址显示。
     fn provider_label(&self) -> String {
         match &self.config {
             Err(_) => self.t("翻译服务"),
+            Ok(c) if !c.service_id.is_empty() => recognition::services::find(&self.settings, &c.service_id)
+                .map_or_else(|_| self.t("翻译服务"), |service| service.name.clone()),
             Ok(c) if c.provider == "deepl" => "DeepL".into(),
             Ok(c) if c.provider == "azure-translator" => "Microsoft Translator".into(),
             Ok(c) => PRESETS
@@ -1043,6 +1103,7 @@ impl Render for Translator {
             None
         };
         let online = self.config.is_ok();
+        let service_select = self.select(Select::Service, cx);
         let heading = card_heading()
             .child(
                 Icon::default()
@@ -1050,7 +1111,8 @@ impl Render for Translator {
                     .size(px(15.0))
                     .text_color(rgb(BLUE)),
             )
-            .child(self.provider_label())
+            // 抵消下拉自带的左内边距，名称仍紧跟图标。
+            .child(service_select.ml(px(-8.0)))
             .children(online.then(|| {
                 div()
                     .id("translate-online-tip")
@@ -1071,7 +1133,8 @@ impl Render for Translator {
                     })
             }))
             .child(div().flex_1())
-            .children(status)
+            // 服务名很长时由名称截断，状态保持完整。
+            .children(status.map(|status| div().flex_none().child(status)))
             .child(
                 self.icon_button("translate-reload", icons::REFRESH, 14.0, c.muted, idle)
                     .tooltip({
