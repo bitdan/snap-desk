@@ -1,6 +1,7 @@
-//! 在线文本 Provider；只接收识别文字，不接收图片或文件路径。
+//! 在线翻译 Provider。文本翻译只接收文字；[`image`] 由用户单独开启，把截图交给支持图片的大模型。
 pub mod azure;
 pub mod deepl;
+pub mod image;
 mod openai_compatible;
 mod terminology;
 
@@ -72,6 +73,23 @@ pub async fn translate(
     keys: &[String],
 ) -> Result<Vec<String>, String> {
     request.validate()?;
+    with_keys(settings, keys, |client, secret| async move {
+        match settings.provider.as_str() {
+            "deepl" => deepl::translate(&client, settings, request, &secret).await,
+            "azure-translator" => azure::translate(&client, settings, request, &secret).await,
+            "online-llm" => openai_compatible::translate(&client, settings, request, &secret).await,
+            _ => Err("不支持此翻译引擎。".into()),
+        }
+    })
+    .await
+}
+
+/// 文本与图片翻译共用：读取密钥、准备客户端，密钥被拒绝时换下一个。
+async fn with_keys<T, F: Future<Output = Result<T, String>>>(
+    settings: &AiSettings,
+    keys: &[String],
+    call: impl Fn(reqwest::Client, String) -> F,
+) -> Result<T, String> {
     let endpoint = super::translation::endpoint_url(&settings.endpoint)?;
     let local = matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     let mut secrets = super::services::secrets(&settings.service_id, &settings.endpoint, keys)?;
@@ -83,22 +101,15 @@ pub async fn translate(
     }
     let client = client(settings.timeout_seconds)?;
     let count = secrets.len();
-    let mut result = Err("不支持此翻译引擎。".to_string());
-    for (index, secret) in secrets.iter().enumerate() {
-        result = match settings.provider.as_str() {
-            "deepl" => deepl::translate(&client, settings, request, secret).await,
-            "azure-translator" => azure::translate(&client, settings, request, secret).await,
-            "online-llm" => openai_compatible::translate(&client, settings, request, secret).await,
-            _ => return Err("不支持此翻译引擎。".into()),
-        };
-        match &result {
-            Err(error) if index + 1 < count && super::services::key_rejected(error) => {
+    for (index, secret) in secrets.into_iter().enumerate() {
+        match call(client.clone(), secret).await {
+            Err(error) if index + 1 < count && super::services::key_rejected(&error) => {
                 log::warn!("event=translation.key_fallback module=translation key_index={index}");
             }
-            _ => break,
+            result => return result,
         }
     }
-    result
+    unreachable!("最后一个密钥的结果总会返回")
 }
 
 /// 在共享网络线程上翻译，可在任何执行器中等待（GPUI 执行器不是 tokio）。
@@ -108,7 +119,22 @@ pub fn spawn_translate(
     request: TranslationRequest,
     keys: Vec<String>,
 ) -> impl Future<Output = Result<Vec<String>, String>> + Send + 'static {
-    let task = runtime().map(|handle| handle.spawn(async move { translate(&settings, &request, &keys).await }));
+    spawn(async move { translate(&settings, &request, &keys).await })
+}
+
+/// 同 [`spawn_translate`]，把整张图片交给大模型识别并翻译。
+pub fn spawn_translate_image(
+    settings: AiSettings,
+    image: image::EncodedImage,
+    keys: Vec<String>,
+) -> impl Future<Output = Result<Vec<image::ImageBlock>, String>> + Send + 'static {
+    spawn(async move { image::translate(&settings, &image, &keys).await })
+}
+
+fn spawn<T: Send + 'static>(
+    work: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> impl Future<Output = Result<T, String>> + Send + 'static {
+    let task = runtime().map(|handle| handle.spawn(work));
     async move {
         task?
             .await

@@ -59,6 +59,9 @@ pub struct AiSettings {
     pub timeout_seconds: u64,
     /// 翻译完成后自动复制译文；由翻译界面执行。
     pub auto_copy: bool,
+    /// 原地翻译时把图片直接交给大模型识别并翻译，不经过 OCR 引擎。默认关闭（会上传截图）；
+    /// 运行时只在所选服务支持图片时生效，见 `services::translation_config`。
+    pub direct_image: bool,
 }
 /// 读取时兼容旧字段，继续拒绝未知字段。
 #[derive(Deserialize)]
@@ -74,6 +77,7 @@ struct AiSettingsWire {
     #[serde(rename = "localIdleSeconds")]
     _local_idle_seconds: u64,
     auto_copy: bool,
+    direct_image: bool,
     /// 兼容旧配置：截图翻译已固定原地覆盖原文，不再保存此开关。
     #[serde(rename = "overlay")]
     _overlay: bool,
@@ -93,6 +97,7 @@ impl Default for AiSettingsWire {
             timeout_seconds: value.timeout_seconds,
             _local_idle_seconds: 0,
             auto_copy: value.auto_copy,
+            direct_image: value.direct_image,
             _overlay: false,
             _selection_context_menu: false,
         }
@@ -114,6 +119,7 @@ impl From<AiSettingsWire> for AiSettings {
             target_language: wire.target_language,
             timeout_seconds: wire.timeout_seconds,
             auto_copy: wire.auto_copy,
+            direct_image: wire.direct_image,
         }
     }
 }
@@ -127,6 +133,7 @@ impl Default for AiSettings {
             target_language: "zh-CN".into(),
             timeout_seconds: 45,
             auto_copy: false,
+            direct_image: false,
         }
     }
 }

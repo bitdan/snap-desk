@@ -1,6 +1,7 @@
 //! 原地翻译：截图浮层与贴图共用。识别原图（标注不参与）→ 按段落布局（`overlay::layout`，缺定位框时
 //! 按行序铺满整张图）→ 分批翻译 → 取色、拟合字号，得到一组覆盖块交给标注编辑器
 //! （`Editor::translation_overlay`）。译文就是普通标注，可撤销、移动、双击改字。
+//! 开启“由大模型直接识别截图”时，识别、分段和翻译都由大模型完成，不启动 OCR 引擎。
 use crate::annotate::OverlayBlock;
 use gpui_kit::AsyncApp;
 use image::RgbaImage;
@@ -34,6 +35,9 @@ pub(crate) async fn blocks(
     keys: Vec<String>,
     origin: (f64, f64),
 ) -> Result<Vec<OverlayBlock>, String> {
+    if ai.direct_image {
+        return image_blocks(cx, image, ai, keys, origin).await;
+    }
     let ocr = cx.update(|cx| crate::recognition::recognize_text(cx, image.clone())).await?;
     let paragraphs = overlay::layout(&ocr.lines, ocr.image_width, ocr.image_height);
     if paragraphs.is_empty() {
@@ -49,6 +53,44 @@ pub(crate) async fn blocks(
     }
     log::info!("event=gpui.inline_translate_finished lines={} blocks={}", ocr.lines.len(), blocks.len());
     Ok(blocks)
+}
+
+/// 把图片直接交给大模型；失败时不改用 OCR 引擎，由用户决定重试或关闭开关。
+async fn image_blocks(
+    cx: &mut AsyncApp,
+    image: Arc<RgbaImage>,
+    ai: AiSettings,
+    keys: Vec<String>,
+    origin: (f64, f64),
+) -> Result<Vec<OverlayBlock>, String> {
+    let source = image.clone();
+    let encoded = cx.background_executor().spawn(async move { providers::image::encode(&source) }).await?;
+    let found = providers::spawn_translate_image(ai, encoded, keys).await?;
+    let count = found.len();
+    let blocks = cx
+        .background_executor()
+        .spawn(async move {
+            let size = image.dimensions();
+            let (paragraphs, texts) = image_paragraphs(found, size);
+            translation_blocks(&image, size, &paragraphs, texts, origin)
+        })
+        .await?;
+    log::info!("event=gpui.inline_translate_finished lines={count} blocks={}", blocks.len());
+    Ok(blocks)
+}
+
+/// 大模型返回的相对位置换算为原图像素；行高由段落高度和原文行数得出。
+fn image_paragraphs(found: Vec<providers::image::ImageBlock>, size: (u32, u32)) -> (Vec<Paragraph>, Vec<String>) {
+    let (width, height) = (size.0 as f32, size.1 as f32);
+    found
+        .into_iter()
+        .map(|block| {
+            let r = block.rect;
+            let rect = overlay::Rect { x: r.x * width, y: r.y * height, width: r.width * width, height: r.height * height };
+            let line_height = rect.height / block.lines.max(1) as f32;
+            (Paragraph { text: String::new(), rect, line_height }, block.text)
+        })
+        .unzip()
 }
 
 /// 段落按请求上限分批、依次翻译，译文顺序与原文一致。
@@ -227,6 +269,21 @@ mod translation_tests {
         }
         let last = blocks.last().unwrap();
         assert!(last.bounds.y + last.bounds.height >= 60.0 - 1e-6);
+    }
+
+    #[test]
+    fn model_positions_map_to_image_pixels() {
+        let found = vec![snap_core::recognition::providers::image::ImageBlock {
+            rect: OcrRect { x: 0.05, y: 0.1, width: 0.5, height: 0.2 },
+            lines: 2,
+            text: "你好".into(),
+        }];
+        let (paragraphs, texts) = super::image_paragraphs(found, (400, 200));
+        let r = paragraphs[0].rect;
+        assert_eq!((r.x, r.y, r.width, r.height), (20.0, 20.0, 200.0, 40.0));
+        assert_eq!(paragraphs[0].line_height, 20.0);
+        let blocks = translation_blocks(&page(), (400, 200), &paragraphs, texts, (1000.0, 500.0)).unwrap();
+        assert_eq!((blocks[0].bounds.x, blocks[0].bounds.y, blocks[0].text.as_str()), (1020.0, 520.0, "你好"));
     }
 
     #[test]

@@ -41,8 +41,19 @@ pub async fn translate(
             {"role": "user", "content": serde_json::to_string(&texts).map_err(|_| "请求无效。")?}
         ]
     });
-    let endpoint = chat_endpoint(&settings.endpoint)?;
     let body = super::json_body(&body)?;
+    complete(client, settings, secret, body, |bytes| parse_response(bytes, &protected)).await
+}
+
+/// 发送一次 Chat Completions 请求并解析；文本与图片翻译共用。
+pub(super) async fn complete<T>(
+    client: &reqwest::Client,
+    settings: &AiSettings,
+    secret: &str,
+    body: String,
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    let endpoint = chat_endpoint(&settings.endpoint)?;
     // 模型偶尔不按要求输出 JSON（同样的请求再发一次通常就正常），只对这种情况自动重试一次；
     // 网络、认证、额度等错误不重试。
     let mut attempt = 0;
@@ -56,7 +67,7 @@ pub async fn translate(
                 .body(body.clone()),
         )
         .await?;
-        match parse_response(&bytes, &protected) {
+        match parse(&bytes) {
             Err(error) if attempt == 1 && error == MODEL_OUTPUT_INVALID => {
                 log::warn!("event=translation.output_retry module=translation reason=invalid_model_json");
             }
@@ -67,7 +78,7 @@ pub async fn translate(
 
 /// 外层不是 Chat Completions 响应（地址或网关不兼容）与模型正文不是约定 JSON 分开提示。
 const RESPONSE_INCOMPATIBLE: &str = "翻译响应格式不兼容。";
-const MODEL_OUTPUT_INVALID: &str = "模型未按要求返回译文，请重试或换用其他模型。";
+pub(super) const MODEL_OUTPUT_INVALID: &str = "模型未按要求返回译文，请重试或换用其他模型。";
 
 #[derive(Deserialize)]
 struct ChatResponse {
@@ -94,7 +105,7 @@ struct Item {
 }
 
 /// 兼容常见的偏差：整段包在 ```json 代码块里，或 JSON 前后带说明文字时取最外层对象。
-fn model_json(content: &str) -> Option<Output> {
+fn model_json<T: serde::de::DeserializeOwned>(content: &str) -> Option<T> {
     let trimmed = content.trim();
     let unfenced = trimmed
         .strip_prefix("```")
@@ -108,7 +119,8 @@ fn model_json(content: &str) -> Option<Output> {
     })
 }
 
-fn parse_response(bytes: &[u8], protected: &[ProtectedText]) -> Result<Vec<String>, String> {
+/// 取出模型正文里约定的 JSON；输出不完整、为空或格式不符时返回对应提示。
+pub(super) fn parse_output<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     let response: ChatResponse =
         serde_json::from_slice(bytes).map_err(|_| RESPONSE_INCOMPATIBLE)?;
     let choice = response
@@ -124,7 +136,11 @@ fn parse_response(bytes: &[u8], protected: &[ProtectedText]) -> Result<Vec<Strin
         return Err("服务未完整生成译文，请缩小选区或检查模型限制。".into());
     }
     let content = choice.message.content.ok_or("服务返回空译文。")?;
-    let output = model_json(&content).ok_or(MODEL_OUTPUT_INVALID)?;
+    model_json(&content).ok_or_else(|| MODEL_OUTPUT_INVALID.into())
+}
+
+fn parse_response(bytes: &[u8], protected: &[ProtectedText]) -> Result<Vec<String>, String> {
+    let output: Output = parse_output(bytes)?;
     let mut texts = vec![None; protected.len()];
     if output.translations.len() != texts.len() {
         return Err("翻译结果数量不匹配或为空。".into());
