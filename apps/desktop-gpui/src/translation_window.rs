@@ -390,6 +390,7 @@ impl Translator {
             source_language: (!self.source_language.is_empty())
                 .then(|| self.source_language.clone()),
             target_language: self.target.clone(),
+            from_ocr: false,
         };
         if let Err(error) = request.validate() {
             self.error = Some(error);

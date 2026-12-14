@@ -52,7 +52,7 @@ const LAYOUT_CHARS: usize = 1200;
 
 /// 截图 / 贴图原地翻译的段落布局，总能给出可覆盖的结果（没有文字时为空）：
 /// - 每行都有定位框时把相邻行合段（行高相近、上下间距小且水平方向重叠，逐行翻译会把句子拆碎），
-///   倾斜或竖排的行用外接框，段数不设上限；
+///   章节编号标题与短标题单独成段，倾斜或竖排的行用外接框，段数不设上限；
 /// - 有行缺少定位框（引擎不返回坐标）时按阅读顺序把整张图从上到下切成几条，每条按行数分得高度。
 ///
 /// `width` / `height` 是识别坐标系的图片尺寸。
@@ -95,7 +95,82 @@ fn stacked(lines: &[&OcrLine], width: f32, height: f32) -> Vec<Paragraph> {
     out
 }
 
-/// 已按阅读顺序排好、带外接框的行合成段落；累计字数超过 `max_chars` 时另起一段。
+fn starts_lowercase(text: &str) -> bool {
+    text.trim_start().starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end().ends_with(['。', '！', '？', '；', '.', '!', '?', ';'])
+}
+
+/// 句子明显没写完：以逗号、顿号、连字符或左括号结尾。
+fn ends_open(text: &str) -> bool {
+    text.trim_end().ends_with(['，', '、', ',', '-', '(', '（'])
+}
+
+/// 以章节编号开头的标题，如 `8.3.3 Thermal Shutdown`、`8.3.3过温保护`、`7.2 Overview`。
+/// 两级编号和小数写法相同（`3.3 V supply`），要求后面是空格加一个真正的词，单位不算。
+fn numbered_heading(text: &str) -> bool {
+    let text = text.trim();
+    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let (number, rest) = text.split_at(end);
+    let levels: Vec<&str> = number.trim_end_matches('.').split('.').collect();
+    if !(2..=5).contains(&levels.len())
+        || levels[0].starts_with('0')
+        || levels.iter().any(|l| l.is_empty() || l.len() > 2)
+        || ends_sentence(text)
+        || ends_open(text)
+    {
+        return false;
+    }
+    let title = rest.trim_start();
+    let Some(first) = title.chars().next() else {
+        return false;
+    };
+    if levels.len() > 2 {
+        return is_cjk(first) || first.is_ascii_uppercase();
+    }
+    if rest.len() == title.len() {
+        return false;
+    }
+    if is_cjk(first) {
+        return !"倍伏安瓦欧赫米秒度毫微千兆个年月％".contains(first);
+    }
+    let word: String = title.chars().take_while(char::is_ascii_alphabetic).collect();
+    first.is_ascii_uppercase() && word.len() >= 4 && !["Mbps", "Gbps", "Volt", "Volts", "Watt", "Watts"].contains(&word.as_str())
+}
+
+/// 一段的首行 `last` 是否为独立的短标题：左边缘对齐、明显比下一行短，而且下一行的第一个词本来放得下，
+/// 说明是主动换行而不是排满后折行。
+fn short_heading(last: (&str, Rect), next: (&str, Rect)) -> bool {
+    let ((text, a), (following, b)) = (last, next);
+    let height = a.height.min(b.height);
+    if a.width < a.height || b.width < b.height || ends_sentence(text) || ends_open(text) {
+        return false;
+    }
+    let first = tokens(following).into_iter().next().unwrap_or_default();
+    let word = b.width * estimate_width(first.trim_end()) / estimate_width(following.trim()).max(0.1);
+    let room = (b.x + b.width) - (a.x + a.width);
+    (a.x - b.x).abs() <= height * 1.2 && a.width <= b.width * 0.72 && room >= word + height * 0.5
+}
+
+/// 行距相近的相邻两行是否仍应分段。`first` 表示 `last` 是当前段落的首行。
+fn heading_break(first: bool, last: (&str, Rect), next: (&str, Rect)) -> bool {
+    // 小写字母开头是上一行的延续。
+    if starts_lowercase(next.0) {
+        return false;
+    }
+    if first && (numbered_heading(last.0) || short_heading(last, next)) {
+        return true;
+    }
+    // 正文折行也可能以编号开头（“see section / 8.3.3 Thermal…”）：上一行排满且句子没完时不算标题。
+    let height = last.1.height.min(next.1.height);
+    let unfinished = !ends_sentence(last.0) && last.1.x + last.1.width >= next.1.x + next.1.width - height;
+    numbered_heading(next.0) && !unfinished
+}
+
+/// 已按阅读顺序排好、带外接框的行合成段落；标题单独成段（见 [`heading_break`]），
+/// 累计字数超过 `max_chars` 时另起一段。
 /// 行高取外接框较短的一边，竖排文字按列宽估计字号。
 fn group(lines: Vec<(&OcrLine, Rect)>, max_chars: usize) -> Vec<Paragraph> {
     let mut groups: Vec<Vec<(&OcrLine, Rect)>> = Vec::new();
@@ -103,7 +178,8 @@ fn group(lines: Vec<(&OcrLine, Rect)>, max_chars: usize) -> Vec<Paragraph> {
     for (line, rect) in lines {
         let count = line.text.chars().count();
         if let Some(group) = groups.last_mut() {
-            let last = group.last().map(|(_, r)| *r).unwrap_or(rect);
+            let first = group.len() == 1;
+            let (last_text, last) = group.last().map_or(("", rect), |(l, r)| (l.text.as_str(), *r));
             let small = last.height.min(rect.height);
             let large = last.height.max(rect.height);
             let gap = rect.y - (last.y + last.height);
@@ -113,6 +189,7 @@ fn group(lines: Vec<(&OcrLine, Rect)>, max_chars: usize) -> Vec<Paragraph> {
                 && gap >= -small * 0.5
                 && overlap > -small
                 && chars + count <= max_chars
+                && !heading_break(first, (last_text, last), (&line.text, rect))
             {
                 group.push((line, rect));
                 chars += count;
@@ -343,6 +420,55 @@ mod tests {
         assert_eq!(result[0].text, "Hello world");
         assert_eq!(result[0].rect, Rect { x: 10.0, y: 10.0, width: 100.0, height: 44.0 });
         assert_eq!(result[1].text, "Footer");
+    }
+
+    #[test]
+    fn headings_stay_apart_from_body_text() {
+        let texts = |rows: &[(&str, f32)]| -> Vec<String> {
+            let lines: Vec<OcrLine> =
+                rows.iter().enumerate().map(|(i, (t, w))| line(i, t, 10.0, 10.0 + i as f32 * 24.0, *w, 20.0)).collect();
+            layout(&lines, 800, 800).into_iter().map(|p| p.text).collect()
+        };
+        // 编号标题夹在两段正文之间。
+        assert_eq!(
+            texts(&[
+                ("The output is disabled until the supply recovers.", 480.0),
+                ("8.3.3 Thermal Shutdown", 220.0),
+                ("The device shuts down when the junction temperature", 500.0),
+                ("exceeds 145°C.", 130.0),
+            ]),
+            [
+                "The output is disabled until the supply recovers.",
+                "8.3.3 Thermal Shutdown",
+                "The device shuts down when the junction temperature exceeds 145°C.",
+            ]
+        );
+        assert_eq!(texts(&[("8.3.3过温保护", 120.0), ("结温超过阈值时关断", 180.0)]).len(), 2);
+        // 没有编号的短标题。
+        assert_eq!(
+            texts(&[("Thermal Shutdown", 160.0), ("The device shuts down when the junction", 400.0)]).len(),
+            2
+        );
+        // 正文折行：电压值、章节引用、小写续行、放不下的长词都不拆。
+        for rows in [
+            [("The regulator generates an internal", 340.0), ("3.3 V supply for the logic", 260.0)],
+            [("For more information see section", 340.0), ("8.3.3 Thermal Shutdown on page", 300.0)],
+            [("The device", 100.0), ("shuts down when the junction is hot", 350.0)],
+            [("Refer to", 80.0), ("Electromagnetic-compatibility", 290.0)],
+            [("短句，", 60.0), ("后面接着写完这一整句话", 220.0)],
+        ] {
+            assert_eq!(texts(&rows).len(), 1, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn section_numbers_are_told_apart_from_values() {
+        for text in ["8.3.3 Thermal Shutdown", "8.3.3过温保护", "7.2 Overview", "7.2 概述", "10.1.2. Layout"] {
+            assert!(numbered_heading(text), "{text}");
+        }
+        for text in ["3.3 V supply", "3.3V", "0.1 μF", "1.5 MHz", "2.5 倍", "2026.12.13 Release", "8.3.3", "5 Volts", "1.8 Volts"] {
+            assert!(!numbered_heading(text), "{text}");
+        }
     }
 
     /// 缺少定位框时按行序把整张图切成几条：条带上下相接、占满高度，字数超出上限另起一条。

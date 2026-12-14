@@ -59,6 +59,7 @@ async fn translate_all(ai: AiSettings, texts: Vec<String>, keys: Vec<String>) ->
             texts: batch.to_vec(),
             source_language: None,
             target_language: ai.target_language.clone(),
+            from_ocr: true,
         };
         request.validate()?;
         let translated = providers::spawn_translate(ai.clone(), request, keys.clone()).await?;

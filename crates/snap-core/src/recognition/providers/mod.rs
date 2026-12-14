@@ -21,6 +21,9 @@ pub struct TranslationRequest {
     /// 空值表示由所选服务自动检测。
     pub source_language: Option<String>,
     pub target_language: String,
+    /// 原文直接来自文字识别、未经用户核对：大模型按上下文修正认错的字符，其他服务忽略。
+    #[serde(default)]
+    pub from_ocr: bool,
 }
 
 /// JSON 转义与术语标记可能扩大请求；实际线上正文也必须满足 DeepL 的 128 KiB 上限。
@@ -191,6 +194,7 @@ mod tests {
             texts: vec!["hello".into()],
             source_language: None,
             target_language: "zh-CN".into(),
+            from_ocr: false,
         };
         assert!(request.validate().is_ok());
         request.texts = vec!["中".repeat(10_667)];

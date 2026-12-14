@@ -5,6 +5,13 @@ pub struct ProtectedText {
 }
 impl ProtectedText {
     pub fn new(source: &str) -> Self {
+        Self::build(source, false)
+    }
+    /// 识别得到的原文：数字后的短单位（`0.1 uF`、`10kO`）留给模型按上下文修正，不换成占位符。
+    pub fn from_ocr(source: &str) -> Self {
+        Self::build(source, true)
+    }
+    fn build(source: &str, ocr: bool) -> Self {
         let prefix = format!("SDKEEP{}", &blake3::hash(source.as_bytes()).to_hex()[..16]);
         let mut value = Self {
             text: String::new(),
@@ -36,7 +43,9 @@ impl ProtectedText {
                     .map(char::len_utf8)
                     .sum::<usize>();
                 let word = &rest[..length];
+                let before = &source[..source.len() - rest.len()];
                 if length > 1
+                    && !(ocr && is_unit(before, word))
                     && (word.contains('_')
                         || word.chars().skip(1).any(|c| c.is_ascii_uppercase())
                             && word.chars().any(|c| c.is_ascii_lowercase()))
@@ -69,6 +78,15 @@ impl ProtectedText {
     }
 }
 
+/// `word` 是否为紧跟数字（可隔一个空格）、以字母开头的 1～3 个字符（`kS2` 是认错的 kΩ）；
+/// 数字也可能连在 `word` 开头。
+fn is_unit(before: &str, word: &str) -> bool {
+    let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let after_number = unit.len() < word.len()
+        || before.strip_suffix(' ').unwrap_or(before).ends_with(|c: char| c.is_ascii_digit());
+    after_number && (1..=3).contains(&unit.len()) && !unit.contains('_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +97,14 @@ mod tests {
         assert!(!protected.text.contains("example.com"));
         assert_eq!(protected.restore(protected.text.clone()).unwrap(), source);
         assert!(protected.restore("lost".into()).is_err());
+    }
+    #[test]
+    fn recognized_units_stay_visible_to_the_model() {
+        let source = "a 0.1uF cap, 10 kS2 and 5 mV on userId, uF";
+        assert!(!ProtectedText::new(source).text.contains("kS2"));
+        let protected = ProtectedText::from_ocr(source);
+        assert!(protected.text.starts_with("a 0.1uF cap, 10 kS2 and 5 mV on SDKEEP"));
+        assert!(!protected.text.contains("userId"));
+        assert_eq!(protected.restore(protected.text.clone()).unwrap(), source);
     }
 }
