@@ -57,6 +57,35 @@ mod platform {
         static COPY_HELD: Cell<bool> = const { Cell::new(false) };
         // 被滚动应用的进程；0 表示没找到，此时不按前台窗口过滤。
         static TARGET_PID: Cell<u32> = const { Cell::new(0) };
+        // 截图浮层收起后系统切回的前台进程，见 `track_home`。
+        static HOME_PID: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// 用户已经离开过最初的前台应用，之后不再认它。
+    const HOME_LEFT: u32 = u32::MAX;
+
+    /// 记住开始滚动时的前台进程：悬停滚动不会激活窗口（例如被滚动的窗口在另一块屏幕上），此时前台仍是
+    /// 截图前的应用，Esc / Ctrl+C 也应当算长截图的。切到别的应用后就失效，不再占用它的按键。
+    fn track_home(home: u32, foreground: u32, own: u32) -> u32 {
+        if foreground == 0 || foreground == own {
+            home
+        } else if home == 0 || home == foreground {
+            foreground
+        } else {
+            HOME_LEFT
+        }
+    }
+
+    /// 前台窗口所属进程；没有前台窗口时为 0。
+    fn foreground_pid() -> u32 {
+        let mut pid = 0;
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_invalid() {
+                GetWindowThreadProcessId(foreground, Some(&mut pid));
+            }
+        }
+        pid
     }
 
     /// 选区中心处最上层的外部窗口所属进程（跳过本程序的边框、预览和控制条）。
@@ -98,22 +127,15 @@ mod platform {
         0
     }
 
-    /// Esc / Ctrl+C 只在前台是本程序或被滚动的应用时才算长截图的：其他截图工具的浮层
-    /// 或别的应用在前台时原样放行，不吞键，也不取消或结束滚动截图。
+    /// Esc / Ctrl+C 只在前台是本程序、被滚动的应用或开始时的前台应用时才算长截图的：
+    /// 其他截图工具的浮层或别的应用在前台时原样放行，不吞键，也不取消或结束滚动截图。
     fn foreground_is_ours() -> bool {
         let target = TARGET_PID.with(Cell::get);
         if target == 0 {
             return true;
         }
-        let mut pid = 0;
-        unsafe {
-            let foreground = GetForegroundWindow();
-            if foreground.is_invalid() {
-                return true;
-            }
-            GetWindowThreadProcessId(foreground, Some(&mut pid));
-        }
-        pid == target || pid == std::process::id()
+        let pid = foreground_pid();
+        pid == 0 || pid == target || pid == std::process::id() || pid == HOME_PID.with(Cell::get)
     }
     unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && matches!(wparam.0 as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
@@ -280,6 +302,9 @@ mod platform {
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                             DispatchMessageW(&msg);
                         }
+                        HOME_PID.with(|home| {
+                            home.set(track_home(home.get(), foreground_pid(), std::process::id()));
+                        });
                         let down = GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0;
                         let hooked = ESCAPE_REQUESTED.with(|requested| requested.replace(false));
                         // 轮询兜底同样只认前台属于本程序或被滚动应用时的按键。
@@ -299,6 +324,7 @@ mod platform {
                             && (copy_hooked || polled(copy_pressed, copying))
                             && finish()
                         {
+                            log::info!("event=scroll.copy_key module=scroll hook={copy_hooked}");
                             // 完成只停止采集；Esc 仍可中断末帧等待或导出。
                             COPY_ACTIVE.with(|active| active.set(false));
                         }
@@ -355,6 +381,20 @@ mod platform {
             COPY_ACTIVE.with(|active| active.set(false));
             assert!(!copy_key(WM_KEYDOWN, c, true, false, false));
             COPY_ACTIVE.with(|active| active.set(true));
+        }
+
+        #[test]
+        fn first_foreground_app_counts_until_the_user_leaves_it() {
+            let own = 1;
+            // 浮层还在前台时继续等待，收起后记住切回的应用。
+            assert_eq!(track_home(0, own, own), 0);
+            assert_eq!(track_home(0, 0, own), 0);
+            assert_eq!(track_home(0, 7, own), 7);
+            assert_eq!(track_home(7, 7, own), 7);
+            // 点控制条不算离开；切到别的应用后不再恢复。
+            assert_eq!(track_home(7, own, own), 7);
+            assert_eq!(track_home(7, 8, own), HOME_LEFT);
+            assert_eq!(track_home(HOME_LEFT, 7, own), HOME_LEFT);
         }
 
         #[test]

@@ -66,7 +66,7 @@ Native Rust, no embedded browser engine. Measured on a release build; full data 
 ![Scrolling capture with the live stitching preview on the right](docs/assets/screenshots/scroll-capture.png)
 
 - ✅ Vertical or horizontal scrolling: the first scroll inside the selection sets the direction; scroll horizontally with a touchpad or tilt wheel, or hold Shift while scrolling
-- ✅ Keeps up with continuous scrolling; automatic stitching, with back-and-forth scrolling along the same axis; press Ctrl+C or the screenshot shortcut again to finish, Esc to cancel
+- ✅ Keeps up with continuous scrolling; automatic stitching, with back-and-forth scrolling along the same axis; press Ctrl+C to finish and copy, the pin shortcut to finish and pin, or the screenshot shortcut again to crop the result first; Esc cancels
 - ✅ Live preview and failure recovery
 - ✅ PNG export with a white or transparent background
 - ✅ Afterwards, blank ends are cropped automatically and can be adjusted; then copy, save, pin, or recognize text
