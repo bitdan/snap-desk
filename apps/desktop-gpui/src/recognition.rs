@@ -1,6 +1,6 @@
 //! 识别结果窗口：文字识别（可编辑草稿）、二维码与条形码。截图与贴图共用。
 //!
-//! - 识别出内容后截图浮层即关闭，结果窗口独立存活，直到用户关闭；
+//! - 识别出内容后截图浮层即关闭；用底栏按钮复制文字或打开翻译窗口后，文字识别窗口也会关闭；
 //! - OCR 严格使用设置中所选引擎（本地 PP-OCR、系统 OCR、WeChat OCR（实验性，仅 Windows x64）、在线服务），
 //!   设置“自动复制”“自动合并换行”；
 //! - “翻译文字”把当前草稿交给文字翻译窗口（`translation_window.rs`）；图片翻译在截图浮层与贴图上
@@ -88,8 +88,8 @@ pub fn translate_selection(cx: &mut App) {
 }
 
 /// 打开文字翻译窗口（`translation_window.rs`）；带原文时立即发送翻译（快捷键划词即视为确认）。
-pub fn open_text(cx: &mut App, text: Option<String>) {
-    crate::translation_window::open(cx, text);
+pub fn open_text(cx: &mut App, text: Option<String>) -> bool {
+    crate::translation_window::open(cx, text)
 }
 
 /// 贴图“选择文字”：在后台用设置中所选引擎识别图片，与识别结果窗口共用常驻的本地引擎；
@@ -374,20 +374,32 @@ impl Panel {
         .detach();
     }
 
-    /// “翻译文字”：把当前草稿（含手动修正）交给文字翻译窗口并立即翻译。
-    fn open_translation(&mut self, cx: &mut Context<Self>) {
+    /// 底栏按钮置灰时仍可能收到点击，执行前再检查当前草稿。
+    fn ready_draft(&self, cx: &App) -> Option<String> {
         let text = self.draft.read(cx).value().to_string();
-        if !text.trim().is_empty() {
-            open_text(cx, Some(text));
+        (self.busy.is_none() && !text.trim().is_empty()).then_some(text)
+    }
+
+    /// 翻译窗口接收草稿后再关闭识别窗口，打开失败时保留手动修正的文字。
+    fn open_translation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.ready_draft(cx) else {
+            return;
+        };
+        if open_text(cx, Some(text)) {
+            window.remove_window();
+        } else {
+            self.message = None;
+            self.error = Some(self.t("无法打开翻译窗口。"));
+            cx.notify();
         }
     }
 
-    fn copy(&mut self, value: String, done: &'static str, cx: &mut Context<Self>) {
+    fn copy_code(&mut self, value: String, cx: &mut Context<Self>) {
         if value.trim().is_empty() {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(value));
-        self.message = Some(self.t(done));
+        self.message = Some(self.t("已复制"));
         self.error = None;
         cx.notify();
     }
