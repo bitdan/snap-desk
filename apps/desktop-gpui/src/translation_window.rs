@@ -1393,7 +1393,8 @@ pub fn merge_lines(text: &str) -> String {
 }
 
 /// 打开文字翻译窗口（860×620、原文与译文并排，最小 640×460，无边框）；带原文时立即翻译。
-pub fn open(cx: &mut App, text: Option<String>) {
+/// 返回窗口是否打开，翻译结果由新窗口异步处理。
+pub fn open(cx: &mut App, text: Option<String>) -> bool {
     let settings = crate::shell::settings(cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -1416,8 +1417,12 @@ pub fn open(cx: &mut App, text: Option<String>) {
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             log::info!("event=gpui.translation_window_opened");
+            true
         }
-        Err(error) => crate::logging::event("gpui.translation_window_failed").message(&error).error(),
+        Err(error) => {
+            crate::logging::event("gpui.translation_window_failed").message(&error).error();
+            false
+        }
     }
 }
 

@@ -520,7 +520,7 @@ impl Panel {
                                         .and_then(|items| items.get(index))
                                         .map(|i| i.text.clone())
                                 {
-                                    p.copy(text, "已复制", cx);
+                                    p.copy_code(text, cx);
                                 }
                             },
                         )),
@@ -852,7 +852,7 @@ impl Render for Panel {
                                 &c,
                             )
                             .on_click(cx.listener(
-                                |p, _: &ClickEvent, _, cx| p.open_translation(cx),
+                                |p, _: &ClickEvent, window, cx| p.open_translation(window, cx),
                             )),
                         )
                         .child(
@@ -865,9 +865,11 @@ impl Render for Panel {
                                 &c,
                             )
                             .on_click(cx.listener(
-                                |p, _: &ClickEvent, _, cx| {
-                                    let value = p.draft.read(cx).value().to_string();
-                                    p.copy(value, "文字已复制。", cx);
+                                |p, _: &ClickEvent, window, cx| {
+                                    if let Some(text) = p.ready_draft(cx) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        window.remove_window();
+                                    }
                                 },
                             )),
                         );

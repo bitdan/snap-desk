@@ -505,7 +505,7 @@
   "未识别到文字，可输入文字或重新框选。": "No text recognized. Enter text or select another region.",
   "翻译文字": "Translate text",
   "复制文字": "Copy text",
-  "文字已复制。": "Text copied.",
+  "无法打开翻译窗口。": "Unable to open the translation window.",
   "新手引导": "Welcome guide",
   "开始使用 Snap Desk": "Welcome to Snap Desk",
   "先完成一次截图": "Take your first screenshot",
