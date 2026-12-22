@@ -92,6 +92,8 @@ pub fn start(
         settings.shortcuts_enabled
     );
 
+    snap_core::network::set_proxy(&settings.update_network.proxy);
+
     // 回调可能在任意线程触发，只转发不处理；通道关闭（主线程退出）时发送失败可忽略。
     let tx = sender.clone();
     MenuEvent::set_event_handler(Some(move |event| {
@@ -220,6 +222,7 @@ impl Shell {
         }
         self.bindings = bindings(&next);
         self.settings = next;
+        snap_core::network::set_proxy(&self.settings.update_network.proxy);
         self.tray.set_checked(self.settings.shortcuts_enabled);
         log::info!("event=gpui.settings_saved registered={}", self.registered.len());
         Ok(self.settings.clone())
@@ -437,6 +440,7 @@ pub fn import_backup(cx: &mut App, mut backup: snap_core::settings::backup::Back
                 }
                 shell.bindings = bindings(&next);
                 shell.settings = next.clone();
+                snap_core::network::set_proxy(&next.update_network.proxy);
                 shell.tray.set_checked(next.shortcuts_enabled);
                 Ok(())
             }

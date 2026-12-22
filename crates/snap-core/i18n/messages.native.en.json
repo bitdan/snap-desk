@@ -822,7 +822,7 @@
   "请先下载更新。": "Download the update first.",
   "下载镜像需填写完整的 https:// 地址，如 https://mirror.example/，不能包含空格、查询参数或账号密码。": "Enter a full https:// mirror address, e.g. https://mirror.example/, without spaces, query parameters or credentials.",
   "代理地址格式应为 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。": "Use a proxy address like http://127.0.0.1:7890 or socks5://127.0.0.1:1080.",
-  "下载更新失败：{0}（{1}）。可稍后重试，在“设置 → 应用更新”中填写代理或下载镜像，或在浏览器中下载安装包。": "Update download failed: {0} ({1}). Try again later, set a proxy or download mirror in Settings → App updates, or download the package in a browser.",
+  "下载更新失败：{0}（{1}）。可稍后重试，在设置中填写网络代理或下载镜像，或在浏览器中下载安装包。": "Update download failed: {0} ({1}). Try again later, set a network proxy or download mirror in Settings, or download the package in a browser.",
   "长时间没有收到数据": "no data received for a long time",
   "无法连接到服务器": "could not connect to the server",
   "连接超时": "connection timed out",

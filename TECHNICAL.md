@@ -168,7 +168,8 @@ crates/snap-core/      # 与界面无关的业务核心
   src/diagnostics/     # 详细日志（脱敏）、运行环境快照与诊断包
   src/cli.rs           # 命令行子命令（capture / ocr）的解析与执行
   src/recognition/     # 服务目录、OCR、贴图文字层（选择文字）、翻译与凭据
-  src/clipboard/       # 历史模型、分类、SQLite 仓库与 Windows 图片剪贴板
+  src/clipboard/       # 历史模型、分类、SQLite 仓库与 Windows 图片剪贴板（copied_file 复制时附带的文件）
+  src/network.rs       # 在线 OCR、翻译、资源下载与更新共用的出站代理；本机与内网直连
   src/recording/       # 录屏采集、编码与输入事件；美化录制的光标轨道与美化导出（polish/：自动缩放、镜头、光标重画与外框合成）
   src/pins/            # 贴图布局、像素预算、缩放步进、变换、图片文件解码与文字贴图
   src/updates/         # 更新清单、下载与签名校验

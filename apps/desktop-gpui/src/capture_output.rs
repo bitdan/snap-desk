@@ -36,17 +36,22 @@ pub(super) fn copy(cx: &mut App, owner: isize) {
     let Some((session, image, rect, shapes, mask)) = begin_export(cx) else {
         return;
     };
+    // 附带文件只在 Windows 支持：文件名规则同保存，来源窗口在浮层关闭前取。
+    let export = crate::shell::settings(cx).export;
+    let named = (cfg!(windows) && export.copy_file).then(|| (export, session.read(cx).source_for(rect)));
     cx.spawn(async move |cx| {
         let encoded = cx
             .background_executor()
             .spawn(async move {
                 let image = snap_core::capture::compose_shaped(&image, rect, &shapes, mask.as_ref())?;
                 let png = png(&image)?;
-                Ok::<_, String>((image, png))
+                let file = named.and_then(|(export, source)| copied_file(&image, &png, export, source.as_ref()));
+                Ok::<_, String>((image, png, file))
             })
             .await;
         cx.update(|cx| {
-            let result = encoded.and_then(|(image, png)| write_clipboard(cx, owner, &image, png).map(|_| image));
+            let result =
+                encoded.and_then(|(image, png, file)| write_capture(cx, owner, &image, png, file).map(|_| image));
             match result {
                 Ok(image) => {
                     let (width, height) = image.dimensions();
@@ -63,6 +68,44 @@ pub(super) fn copy(cx: &mut App, owner: isize) {
         });
     })
     .detach();
+}
+
+/// 写出复制时附带的 PNG 文件；失败只记录，图片照常复制。
+fn copied_file(
+    image: &RgbaImage,
+    png: &[u8],
+    export: ExportSettings,
+    source: Option<&snap_core::export::Source>,
+) -> Option<std::path::PathBuf> {
+    let export = ExportSettings { format: snap_core::settings::ExportFormat::Png, ..export };
+    let stamp = snap_core::export::timestamp();
+    snap_core::export::filename_from(&export, &stamp, image.width(), image.height(), source)
+        .and_then(|name| snap_core::clipboard::copied_file::write(&name, png))
+        .inspect_err(|error| crate::logging::event("gpui.copied_file_failed").message(error).warn())
+        .ok()
+}
+
+#[cfg(windows)]
+fn write_capture(
+    _cx: &App,
+    owner: isize,
+    image: &RgbaImage,
+    png: Vec<u8>,
+    file: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    let file = file.as_deref().and_then(|path| path.to_str());
+    snap_core::clipboard::windows_image::copy_png_with_file(owner, image, &png, file)
+}
+
+#[cfg(not(windows))]
+fn write_capture(
+    cx: &App,
+    owner: isize,
+    image: &RgbaImage,
+    png: Vec<u8>,
+    _file: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    write_clipboard(cx, owner, image, png)
 }
 
 #[cfg(windows)]

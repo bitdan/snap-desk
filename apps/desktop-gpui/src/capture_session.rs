@@ -200,7 +200,7 @@ impl Session {
         let Some((_, x, y)) = self.picker.at else {
             return;
         };
-        if let Some(text) = magnifier::color_text(&self.image, x, y, self.picker.hex) {
+        if let Some(text) = magnifier::color_text(&self.image, x, y, self.picker.format) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.picker.copied = true;
             log::info!("event=gpui.capture_color_copied");

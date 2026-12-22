@@ -708,7 +708,13 @@ pub fn from_clipboard(cx: &mut App) {
     }
     // 顺序：文件路径 → 图片 → 富文本 → 纯文字。
     let item = cx.read_from_clipboard();
-    let entries = item.as_ref().map(|item| item.entries().to_vec()).unwrap_or_default();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut entries = item.as_ref().map(|item| item.entries().to_vec()).unwrap_or_default();
+    // 本应用附带了文件的截图仍贴图片，不贴文件路径。
+    #[cfg(windows)]
+    if snap_core::clipboard::windows_image::has_capture_with_file() {
+        entries.retain(|entry| !matches!(entry, ClipboardEntry::ExternalPaths(_)));
+    }
     let plain = entries.iter().find_map(|entry| match entry {
         ClipboardEntry::String(text) => Some(text.text().to_string()),
         _ => None,
