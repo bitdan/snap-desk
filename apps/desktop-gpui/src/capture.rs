@@ -49,6 +49,7 @@ mod output;
 mod size_panel;
 use grab::*;
 // 显式导入：与 `gpui_kit::Deferred` 同名，两个通配导入会产生歧义。
+#[cfg(windows)]
 use grab::Deferred;
 pub use output::*;
 use size_panel::*;
@@ -699,11 +700,6 @@ async fn complete_targets(cx: &mut AsyncApp, session: Entity<Session>, request: 
             cx.notify();
         });
     });
-}
-
-#[cfg(not(windows))]
-async fn complete_targets(_: &mut AsyncApp, _: Entity<Session>, request: Deferred) {
-    match request {}
 }
 
 /// 是否已有截图会话（准备中或浮层已显示）。

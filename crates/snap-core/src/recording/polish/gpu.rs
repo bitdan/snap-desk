@@ -5,6 +5,7 @@
 //! 适配器或设备不可用、任何一帧失败时由调用方改用 CPU 合成，导出不会因此失败。
 use super::{compose::Composer, KeyHints, Plan, PlanMark, SourceFrame};
 use crate::recording::decoder::{SharedFrame, SharedHandles};
+#[cfg(any(windows, target_os = "linux"))]
 use crate::recording::surface::SurfacePool;
 use crate::recording::{cursor_track::CursorShape, frame::BgraImage, stats::COPIES};
 use snap_gpu::{Context, ContextOptions, Output};
@@ -191,24 +192,12 @@ impl GpuFrames {
     }
 
     /// 导入编码器的纹理池（Windows 零拷贝编码）；之后可以用 [`Output::Surface`] 把合成结果直接交给编码器。
+    /// macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`）、Linux 的 DMA-BUF 由合成器导出，都不需要导入。
+    #[cfg(windows)]
     pub fn import_surfaces(&mut self, pool: &SurfacePool) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            self.compositor
-                .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
-                .map_err(|e| e.to_string())
-        }
-        // macOS 的 IOSurface 逐帧包装（见 `Output::IoSurface`）、Linux 的 DMA-BUF 由合成器导出
-        // （见 [`GpuFrames::export_dmabufs`]），都不需要导入。
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let _ = pool;
-            Err("这个平台不需要导入编码纹理池。".into())
-        }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        {
-            match *pool {}
-        }
+        self.compositor
+            .import_encode_surfaces(pool.ready_handle(), pool.released_handle(), pool.texture_handles(), pool.size())
+            .map_err(|e| e.to_string())
     }
 
     /// 导出编码器用的 NV12 DMA-BUF 池（Linux 零拷贝编码）；设备或画布不支持时返回错误。

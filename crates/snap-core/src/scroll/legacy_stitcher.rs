@@ -55,10 +55,6 @@ impl Stitch {
     pub fn last(&self) -> &RgbaImage {
         &self.segments[self.segments.len() - 1].image
     }
-    /// 存档与恢复共享不可变帧，不复制整张 RGBA 图片。
-    pub fn last_shared(&self) -> Arc<RgbaImage> {
-        self.segments[self.segments.len() - 1].image.clone()
-    }
 
     pub fn consider(&mut self, image: impl Into<Arc<RgbaImage>>) -> Result<Match, String> {
         let image = image.into();

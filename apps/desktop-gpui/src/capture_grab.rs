@@ -47,8 +47,6 @@ pub(super) fn window_parts(targets: &[snap_core::capture::Target], natives: &[sn
 
 #[cfg(windows)]
 pub(super) type Deferred = snap_core::capture::windows::AccessibilityRequest;
-#[cfg(not(windows))]
-pub(super) type Deferred = std::convert::Infallible;
 
 pub(super) fn snap_targets(targets: &[snap_core::capture::Target]) -> Vec<Snap> {
     targets

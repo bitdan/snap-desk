@@ -16,6 +16,8 @@ impl Direction {
             _ => ScrollMode::Auto,
         }
     }
+    /// 只有 Windows 监听滚轮并锁定方向，其他平台保持自动识别。
+    #[cfg(any(windows, test))]
     pub(super) fn lock(&self, horizontal: bool) {
         let _ = self.0.compare_exchange(
             0,

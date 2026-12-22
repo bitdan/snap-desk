@@ -307,7 +307,7 @@ struct WindowFrame {
 }
 
 fn window_frame(x11: &X11, window: &NativeWindow) -> Option<WindowFrame> {
-    let id = unsafe { x::Window::new(window.id().ok()?) };
+    let id = x::Window::new(window.id().ok()?);
     let client = (
         window.x().ok()?,
         window.y().ok()?,
@@ -470,7 +470,7 @@ fn snap_windows(x11: &X11, desktop: &mut Desktop, size: (u32, u32)) {
         let Ok(id) = window.id() else {
             continue;
         };
-        let xid = unsafe { x::Window::new(id) };
+        let xid = x::Window::new(id);
         let on_current = match (x11.cardinals(xid, wm_desktop, 1).first().copied(), current) {
             // 0xFFFFFFFF 表示“所有工作区”。
             (Some(desk), Some(current)) => desk == current || desk == u32::MAX,

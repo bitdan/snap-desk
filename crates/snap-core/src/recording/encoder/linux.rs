@@ -173,19 +173,7 @@ pub struct GStreamer {
 }
 
 impl GStreamer {
-    pub fn new(
-        path: &Path,
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate: u32,
-        preference: EncodingPreference,
-        audio: bool,
-    ) -> Result<Self, String> {
-        Self::build(path, width, height, fps, bitrate, preference, audio, false)
-    }
-
-    /// 同 [`GStreamer::new`]；有 `surfaces`（合成设备导出的 DMA-BUF）、自动编码且系统支持时直接编码 DMA-BUF，
+    /// 创建编码管线；有 `surfaces`（合成设备导出的 DMA-BUF）、自动编码且系统支持时直接编码 DMA-BUF，
     /// 管线搭不起来就用普通管线（之后 [`Encoder::push_surface`] 映射回读）。
     #[allow(clippy::too_many_arguments)]
     pub fn with_surfaces(
