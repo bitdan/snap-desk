@@ -118,7 +118,11 @@ pub fn initial_text(result: &OcrResult) -> String {
 
 /// 本地 PP-OCR：模型首次使用时加载；识别和回收共用锁，避免卸载正在推理的会话。
 #[derive(Default)]
-pub struct LocalOcr(Mutex<Option<CachedEngine>>);
+pub struct LocalOcr {
+    engine: Mutex<Option<CachedEngine>>,
+    /// 预热期间一直持有；识别先等它再取引擎锁，不会把预热误报成“已有文字识别正在进行”。
+    warming: Mutex<()>,
+}
 
 struct CachedEngine {
     engine: OAROCR,
@@ -129,7 +133,7 @@ struct CachedEngine {
 impl LocalOcr {
     /// 空闲五分钟后释放会话；运行库及分配器是否归还内存需通过实机采样判断。
     pub fn release_idle(&self) {
-        if let Ok(mut slot) = self.0.try_lock() {
+        if let Ok(mut slot) = self.engine.try_lock() {
             if slot
                 .as_ref()
                 .is_some_and(|cached| cached.last_used.elapsed() >= Duration::from_secs(300))
@@ -139,6 +143,32 @@ impl LocalOcr {
                 log::info!("event=ocr.engine_unloaded module=ocr engine=local-ppocr reason=idle");
             }
         }
+    }
+
+    /// 提前加载模型；已加载、正在识别或正在预热时直接返回。
+    pub fn prewarm(&self, models: impl FnOnce() -> Result<PathBuf, String>) -> Result<(), String> {
+        // 先声明的后释放：引擎锁先于 `warming` 放开，等在 `warming` 上的识别一定能取到引擎。
+        let Ok(_warming) = self.warming.try_lock() else {
+            return Ok(());
+        };
+        let Ok(mut engine) = self.engine.try_lock() else {
+            return Ok(());
+        };
+        if engine.is_none() {
+            let loading = Instant::now();
+            *engine = Some(CachedEngine {
+                engine: build_engine(&models()?)?,
+                last_used: Instant::now(),
+            });
+            log::info!(
+                "event=ocr.engine_ready module=ocr engine=local-ppocr reason=prewarm duration_ms={}",
+                loading.elapsed().as_millis()
+            );
+        } else if let Some(cached) = engine.as_mut() {
+            // 重新计时，避免框选途中恰好到了空闲时间被卸载。
+            cached.last_used = Instant::now();
+        }
+        Ok(())
     }
 
     /// `models` 只在需要加载模型时调用，返回已通过校验的资源目录。
@@ -153,7 +183,10 @@ impl LocalOcr {
         let result = (|| {
             validate_image(image)?;
             code = "OCR_BUSY";
-            let mut engine = self.0.try_lock().map_err(|_| "已有文字识别正在进行。")?;
+            // 等预热结束；取引擎锁时仍拿着 `warming`，期间不会有新的预热插进来。
+            let warming = self.warming.lock().unwrap_or_else(|e| e.into_inner());
+            let mut engine = self.engine.try_lock().map_err(|_| "已有文字识别正在进行。")?;
+            drop(warming);
             if engine.is_none() {
                 code = "OCR_RESOURCES_UNAVAILABLE";
                 let dir = models()?;
@@ -294,5 +327,28 @@ mod tests {
             .recognize(&image::RgbaImage::new(4, 4), || Err("缺少模型".into()))
             .unwrap_err();
         assert_eq!(error, "缺少模型");
+    }
+
+    /// 识别遇到进行中的预热时等它结束，而不是报“已有文字识别正在进行”。
+    #[test]
+    fn recognition_waits_for_a_running_prewarm() {
+        let local = super::LocalOcr::default();
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let local = &local;
+            scope.spawn(move || {
+                let result = local.prewarm(|| {
+                    started.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    Err("预热失败".into())
+                });
+                assert_eq!(result, Err("预热失败".into()));
+            });
+            wait.recv().unwrap();
+            let error = local
+                .recognize(&image::RgbaImage::new(4, 4), || Err("缺少模型".into()))
+                .unwrap_err();
+            assert_eq!(error, "缺少模型");
+        });
     }
 }
