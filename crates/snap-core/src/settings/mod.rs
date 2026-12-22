@@ -1265,6 +1265,7 @@ mod tests {
             remember_directory: false,
             auto_save: true,
             auto_clean_days: 30,
+            copy_file: true,
         };
         persist(&path, &value).unwrap();
         assert_eq!(load(&path), (value.clone(), None));
