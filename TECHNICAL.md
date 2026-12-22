@@ -96,7 +96,7 @@ cargo run -p snap-desk-gpui
 ```
 
 - `cargo test --workspace --locked`：snap-core、应用与签名工具的单元测试。
-- `npm test`：snap-core 边界与内嵌资源检查（`check:architecture`），以及打包、签名、版本同步等脚本测试。
+- `npm test`：snap-core 边界与内嵌资源检查（`check:architecture`），以及打包、签名、版本等脚本测试。
 - `npm run desktop:dev`：以调试模式运行应用，程序在 `target/debug/snap-desk-gpui`（Windows 为 `.exe`）。
 - `npm run desktop:package`：构建发布版并用 cargo-packager 生成安装包；构建前从托盘退出旧程序。
 - `npm run desktop:standalone`：只构建发布版并生成 Windows 独立 EXE（`target/release/snap-desk-v<版本>-windows-x64-standalone.exe`），不生成安装包，也不需要 cargo-packager；其他平台只构建主程序。构建前同样从托盘退出旧程序。
@@ -112,32 +112,32 @@ Linux 另需截图库的系统依赖，Debian / Ubuntu 可执行 `bash scripts/c
 | macOS Apple 芯片 | DMG、`.app.tar.gz` 更新包 | `darwin-aarch64-app` |
 | Linux x64 | AppImage、deb | `linux-x86_64-appimage`（deb 不在应用内更新） |
 
-- 附件清单集中在 `scripts/release-assets.mjs`：打包格式、统一文件名、签名范围和更新清单都由它派生；增删平台或分发形式时同步 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式与文件后缀。
-- 安装包由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 生成（`scripts/package-gpui.mjs`，需先 `cargo install cargo-packager --version 0.11.8 --locked`），产物在 `target/release/packages/`；macOS 的 `.app.tar.gz` 由该脚本压缩 `.app` 得到。Windows 安装包默认装到当前用户目录，不需要管理员权限，也不再检查 WebView2。
+- 附件清单集中在 `scripts/build/release-assets.mjs`：打包格式、统一文件名、签名范围和更新清单都由它派生；增删平台或分发形式时同步 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式与文件后缀。
+- 安装包由 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) 生成（`scripts/build/package-gpui.mjs`，需先 `cargo install cargo-packager --version 0.11.8 --locked`），产物在 `target/release/packages/`；macOS 的 `.app.tar.gz` 由该脚本压缩 `.app` 得到。Windows 安装包默认装到当前用户目录，不需要管理员权限，也不再检查 WebView2。
 - 更新签名由 `tools/release-sign`（minisign）生成，可信注释写入 `version:<版本>`，客户端据此拒绝版本不符的包；私钥经 `SNAP_DESK_SIGNING_PRIVATE_KEY`（及可选的 `SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD`）传入，CI 中取自 `TAURI_SIGNING_PRIVATE_KEY` Secret，公钥为随仓库提交的 `resources/updater.pub`，所有构建编译时内嵌；发布流水线在构建前检查公私钥是否成对。
 - 发布流水线分三段：校验标签 / 更新说明 / 签名配置 → 三个平台各自测试、打包并上传附件 → 汇总签名、生成 `updater.json` 并公开。任一平台失败都不会创建 Release。
-- 检查更新不依赖 GitHub API 限额（未认证每个 IP 每小时 60 次）：Pages 部署时 `scripts/update-channels.mjs` 按全部已公开的应用发布生成 `updates/stable.json` 与 `updates/preview.json`（测试版渠道取全部版本中最新的一个），正式版与测试版公开后都会重新部署。客户端（`crates/snap-core/src/updates.rs`）依次读取官网索引、正式版的 `releases/latest/download/updater.json` 及其镜像，全部失败才回退到 API 发布列表。索引只给版本号，清单地址按版本固定拼出，签名照常校验。
-- macOS 使用固定的自签名证书签名（`.github/actions/macos-signing`，证书由 `scripts/macos-signing-cert.sh` 生成一次：公钥 `resources/macos-signing.pem` 随仓库提交，`.p12` 与密码存入 `MACOS_SIGNING_CERTIFICATE` / `MACOS_SIGNING_CERTIFICATE_PASSWORD` secrets），签名身份跨版本不变，“屏幕录制”等系统授权在更新后仍然有效；未经公证，首次打开仍需在系统设置中放行。未配置 secrets 时回退到临时签名（ad-hoc），每次构建签名都会变化，更新后需重新授权。ONNX Runtime 不提供 Intel Mac 预编译库，因此不构建 macOS x64。
+- 检查更新不依赖 GitHub API 限额（未认证每个 IP 每小时 60 次）：Pages 部署时 `scripts/distribute/update-channels.mjs` 按全部已公开的应用发布生成 `updates/stable.json` 与 `updates/preview.json`（测试版渠道取全部版本中最新的一个），正式版与测试版公开后都会重新部署。客户端（`crates/snap-core/src/updates.rs`）依次读取官网索引、正式版的 `releases/latest/download/updater.json` 及其镜像，全部失败才回退到 API 发布列表。索引只给版本号，清单地址按版本固定拼出，签名照常校验。
+- macOS 使用固定的自签名证书签名（`.github/actions/macos-signing`，证书由 `scripts/release/macos-signing-cert.sh` 生成一次：公钥 `resources/macos-signing.pem` 随仓库提交，`.p12` 与密码存入 `MACOS_SIGNING_CERTIFICATE` / `MACOS_SIGNING_CERTIFICATE_PASSWORD` secrets），签名身份跨版本不变，“屏幕录制”等系统授权在更新后仍然有效；未经公证，首次打开仍需在系统设置中放行。未配置 secrets 时回退到临时签名（ad-hoc），每次构建签名都会变化，更新后需重新授权。ONNX Runtime 不提供 Intel Mac 预编译库，因此不构建 macOS x64。
 - Linux 在 Ubuntu 22.04 上构建，生成的程序与 AppImage 内置库最高要求 glibc 2.35（发布流水线用 `scripts/ci/check-glibc.sh` 检查），可在 Ubuntu 22.04 及同期以后的发行版运行；截图依赖 X11，Wayland 会话会给出提示。
 
 - AppImage 由 linuxdeploy 把主程序依赖的系统库一并打包；deb 依赖系统安装的库，因此小得多。
-- 正式版公开后，`distribute.yml` 把安装描述推送到包管理器（测试版不分发）；清单由 `scripts/distribution.mjs` 按附件实际哈希生成，也可 `gh workflow run distribute.yml -f tag=v<版本>` 补发。对应 secret 未配置的渠道会跳过：
-  - 终端安装脚本先读取官网的 `install/downloads.tsv`，失败时改读 tap 的副本。官网由 `pages.yml` 构建部署：构建前 `scripts/site-downloads.mjs` 按最新正式版 Release 附件的 SHA-256 生成 `docs/_data/downloads.json`（不提交到仓库），发布流水线结束后自动重新部署。tap 的 `downloads.tsv` / `downloads.json` 由分发流水线从实际发布附件生成，与 Scoop、Homebrew 清单一起推送。
+- 正式版公开后，`distribute.yml` 把安装描述推送到包管理器（测试版不分发）；清单由 `scripts/distribute/distribution.mjs` 按附件实际哈希生成，也可 `gh workflow run distribute.yml -f tag=v<版本>` 补发。对应 secret 未配置的渠道会跳过：
+  - 终端安装脚本先读取官网的 `install/downloads.tsv`，失败时改读 tap 的副本。官网由 `pages.yml` 构建部署：构建前 `scripts/distribute/site-downloads.mjs` 按最新正式版 Release 附件的 SHA-256 生成 `docs/_data/downloads.json`（不提交到仓库），发布流水线结束后自动重新部署。tap 的 `downloads.tsv` / `downloads.json` 由分发流水线从实际发布附件生成，与 Scoop、Homebrew 清单一起推送。
   - Scoop（独立 EXE）与 Homebrew Cask（DMG）共用 tap 仓库 `bitdan/homebrew-snap-desk`（`bucket/`、`Casks/`），需 `TAP_TOKEN`。安装：`scoop bucket add snap-desk https://github.com/bitdan/homebrew-snap-desk`、`brew install --cask bitdan/snap-desk/snap-desk`。
   - WinGet（NSIS 安装包，`bitdan.SnapDesk`）由 wingetcreate 向 `microsoft/winget-pkgs` 提 PR，需 `WINGET_TOKEN`（classic PAT，`public_repo`），合并要等社区审核。
   - AUR `snap-desk-bin`（解包 deb），需 `AUR_SSH_PRIVATE_KEY`，且包名需先在 AUR 网站登录账号后由首次推送创建。
 
 ### 持续集成
 
-- `ci.yml`：推送到 `master` 和 PR 时，在 Windows、macOS、Linux 三个平台运行 snap-core 边界与内嵌资源检查（`check:architecture`）和 `cargo test --workspace`；非 Windows 的平台分支只在这里被编译。只改 `*.md`、`docs/`、`LICENSE` 或打包脚本（`scripts/*.mjs`、`package.json`、`package-lock.json`）的提交不触发它；`legal/` 下的许可文本由校验脚本按字节审核，不在跳过范围内。
-- `scripts.yml`：只在 `scripts/*.mjs`、`tools/`、`resources/updater.pub`、`package.json`、`package-lock.json`、`Cargo.lock` 变化时运行 `npm test` 中的脚本测试；纯 Rust 改动不触发。
+- `ci.yml`：推送到 `master` 和 PR 时，在 Windows、macOS、Linux 三个平台运行 snap-core 边界与内嵌资源检查（`check:architecture`）和 `cargo test --workspace`；非 Windows 的平台分支只在这里被编译。只改 `*.md`、`docs/`、`LICENSE` 或打包脚本（`scripts/` 下的 `.mjs`、`package.json`、`package-lock.json`）或 `VERSION`的提交不触发它。
+- `scripts.yml`：只在 `scripts/` 下的 `.mjs`、`VERSION`、`tools/`、`resources/updater.pub`、`package.json`、`package-lock.json`、`Cargo.lock` 变化时运行 `npm test` 中的脚本测试；纯 Rust 改动不触发。
 - 手动工作流：`check-secrets.yml` 实际验证发布用 secrets 是否可用（配置或轮换令牌后运行一次）；`recover-release.yml` 按标签恢复已有的 Release 草稿，恢复后需手动运行一次 `pages.yml` 更新官网索引。
-- 提交信息以 `chore(release):` 开头、只改系列版本号的提交跳过测试，随后推送的标签会在发布流水线里运行同一套测试。
-- 测试包（`test-build.yml`）为任意分支构建安装包，不发布 Release、不签名、不生成更新清单：在 Actions 中手动运行并选择平台（`gh workflow run test-build.yml --ref <分支> -f platform=windows|macos|linux|all`），或给 PR 加 `test-build`（全部平台）/ `mac-build`（仅 macOS）标签。安装包作为 Actions 附件保留 7 天；版本号为 `X.Y.<提交数>-alpha.<运行编号>`，低于同一提交的测试版和正式版，因此测试包能在线更新到之后发布的版本；macOS 与正式版使用同一张自签名证书。
+- 提交信息以 `chore(release):` 开头、只改版本号的提交跳过测试，随后推送的标签会在发布流水线里运行同一套测试。
+- 测试包（`test-build.yml`）为任意分支构建安装包，不发布 Release、不签名、不生成更新清单：在 Actions 中手动运行并选择平台（`gh workflow run test-build.yml --ref <分支> -f platform=windows|macos|linux|all`），或给 PR 加 `test-build`（全部平台）/ `mac-build`（仅 macOS）标签。安装包作为 Actions 附件保留 7 天；版本号为 `<VERSION>-alpha.<运行编号>`，低于同一版本的测试版和正式版，因此测试包能在线更新到之后发布的版本；macOS 与正式版使用同一张自签名证书。
 
-版本号由 `scripts/version.mjs` 按提交数计算，`package.json` 只决定“主版本.次版本”；算出的版本经环境变量 `SNAP_DESK_VERSION` 编译进程序并写入安装包，不改写仓库文件。直接 `cargo run` 或自行 `cargo build` 时没有该变量，显示 `X.Y.0`。计算需要完整的 Git 历史，浅克隆会报错；从源码压缩包打包时需自行设置 `SNAP_DESK_VERSION`。
+版本号写在根目录的 `VERSION`（一行 `X.Y.Z`，表示下一个要发布的版本），应用编译时用 `include_str!` 内嵌，直接 `cargo run` 或 `cargo build` 就是这个版本。测试版、测试包和本机打包由 `scripts/build/version.mjs` 加上渠道后缀，经环境变量 `SNAP_DESK_VERSION` 编译进程序并写入安装包，不改写仓库文件。各 crate 的包版本固定为 `0.0.0`，调高版本不会改动 `Cargo.lock`。`npm run version:bump` 把修订号加一，也可传 `minor`、`major` 或 `X.Y.Z`。
 
-发版在 Actions 运行“发版”工作流（`publish.yml`）：选择渠道、填写更新内容，`scripts/create-release-tag.mjs` 在 `master` 上创建附注标签并启动 `release.yml`。标签注释同步到 Releases 和更新清单，缺少内容时停止发布。规则见 [AGENTS.md](AGENTS.md#发版与更新说明)。
+发版在 Actions 运行“发版”工作流（`publish.yml`）：选择渠道、填写更新内容，`scripts/release/create-release-tag.mjs` 在 `master` 上创建附注标签并启动 `release.yml`。标签注释同步到 Releases 和更新清单，缺少内容时停止发布。规则见 [AGENTS.md](AGENTS.md#发版与更新说明)。
 
 ## 代码组织
 
@@ -181,7 +181,12 @@ crates/snap-core/      # 与界面无关的业务核心
   tests/fixtures/      # 测试字体
 resources/             # 图标、随附许可证、macOS Entitlements / Info.plist、下载与模型目录（assets/）
 tools/release-sign/    # 发布工具：在线更新包的 minisign 签名
-scripts/               # 打包、发版、签名与版本同步脚本（scripts/ci/ 为 Linux 构建辅助脚本）
+VERSION                # 产品版本号（下一个要发布的版本）
+scripts/               # 脚本，测试与被测脚本同目录
+  build/               # 版本、打包、附件清单、Rust 环境与清理
+  release/             # 发版标签、更新说明、签名、更新清单与公开 Release；macOS 签名证书生成
+  distribute/          # 包管理器清单、官网下载清单与更新渠道索引
+  ci/                  # snap-core 边界与内嵌资源检查、Linux 构建辅助
 ```
 
 core 不依赖 GPUI（`check:architecture` 检查），需要外壳能力时由调用方以闭包或 trait 注入。设置文件沿用旧版的位置与格式；开发时可用环境变量 `SNAP_DESK_SETTINGS` 指向另一份设置，与已安装的版本同时运行。

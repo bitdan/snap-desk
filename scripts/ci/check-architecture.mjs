@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const projectRoot = fileURLToPath(new URL('../', import.meta.url))
+const projectRoot = fileURLToPath(new URL('../../', import.meta.url))
 const slash = value => value.replaceAll('\\', '/')
 /** 含 Rust 源码的 workspace 成员；内嵌资源（include_str! / include_bytes!）必须存在。 */
 const rustRoots = ['crates/snap-core', 'crates/snap-gpu', 'apps/desktop-gpui', 'apps/console-launcher', 'tools/release-sign']
@@ -28,12 +28,12 @@ export function checkArchitecture(root = projectRoot) {
       // 去掉 Rust `//` 与 TOML `#` 注释，说明文字里提到框架名不算；Rust 的 `#[...]` 属性保留。
       const code = source.replace(file.endsWith('.toml') ? /#[^\n]*/g : /\/\/[^\n]*/g, '')
       // snap-core 是与界面无关的业务核心，界面能力由调用方以闭包或 trait 注入。
-      if (base === 'crates/snap-core' && /\b(tauri|gpui)[\w-]*\s*(::|=)/.test(code)) {
-        report(name, 'snap-core 不得依赖 Tauri 或 GPUI，界面能力由调用方以闭包或 trait 注入')
+      if (base === 'crates/snap-core' && /\b(gpui)[\w-]*\s*(::|=)/.test(code)) {
+        report(name, 'snap-core 不得依赖 GPUI，界面能力由调用方以闭包或 trait 注入')
       }
       // snap-gpu 是独立的 GPU 合成引擎，供导出、预览与画中画复用，不反向依赖业务核心或界面框架。
-      if (base === 'crates/snap-gpu' && /\b(tauri|gpui|snap[-_]core)[\w-]*\s*(::|=)/.test(code)) {
-        report(name, 'snap-gpu 不得依赖 snap-core、Tauri 或 GPUI，只接收像素与绘制指令')
+      if (base === 'crates/snap-gpu' && /\b(gpui|snap[-_]core)[\w-]*\s*(::|=)/.test(code)) {
+        report(name, 'snap-gpu 不得依赖 snap-core 或 GPUI，只接收像素与绘制指令')
       }
       for (const match of source.matchAll(/include_(?:str|bytes)!\(\s*"([^"]+)"/g)) {
         if (!existsSync(resolve(dirname(file), match[1]))) report(name, `内嵌资源不存在 ${match[1]}`)

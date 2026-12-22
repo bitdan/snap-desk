@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
-const installer = readFileSync(new URL('../docs/install.sh', import.meta.url), 'utf8')
+const installer = readFileSync(new URL('../../docs/install.sh', import.meta.url), 'utf8')
 const fixture = 'AppImage fixture'
 const url = 'https://github.com/bitdan/snap-desk/releases/download/v3.12.2/snap-desk-v3.12.2-linux-x64.AppImage'
 const digest = createHash('sha256').update(fixture).digest('hex')

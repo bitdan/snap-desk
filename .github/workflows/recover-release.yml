@@ -45,7 +45,7 @@ jobs:
         env:
           SNAP_DESK_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node scripts/release-signing.mjs
+        run: node scripts/release/release-signing.mjs
       # 从草稿取回全部平台的附件，重新签名并生成更新清单后公开。
       - name: Restore signed update assets and publish
         env:
@@ -55,6 +55,6 @@ jobs:
           SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $notes = Join-Path $env:RUNNER_TEMP 'snap-desk-release-notes.md'
-          node scripts/release-notes.mjs $env:RELEASE_TAG $notes
+          node scripts/release/release-notes.mjs $env:RELEASE_TAG $notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/publish-release.ps1 -Tag $env:RELEASE_TAG -NotesFile $notes -Recover
+          ./scripts/release/publish-release.ps1 -Tag $env:RELEASE_TAG -NotesFile $notes -Recover

@@ -1,4 +1,4 @@
-// 发版入口（.github/workflows/publish.yml）：按渠道算出版本，创建带更新说明的附注标签并推送。
+// 发版入口（.github/workflows/publish.yml）：按渠道取 VERSION 中的版本（测试版加编号），创建带更新说明的附注标签并推送。
 // 标签注释是更新内容的唯一来源，Releases 正文和应用内更新说明都由它生成（release-notes.mjs）。
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createReleaseNotes } from './release-notes.mjs'
-import { channelVersion } from './version.mjs'
+import { channelVersion } from '../build/version.mjs'
+import { SEMVER, compare } from '../distribute/update-channels.mjs'
 
-const defaultRoot = fileURLToPath(new URL('../', import.meta.url))
+const defaultRoot = fileURLToPath(new URL('../../', import.meta.url))
 const CHANNELS = { 正式版: 'stable', 测试版: 'beta' }
 
 /** Actions 页面的输入框只有一行：用分号分隔多条，转成列表；经 gh 传入的多行内容原样保留。 */
@@ -18,20 +19,31 @@ export function formatNotes(text) {
   return notes.split(/[；;]/).map(item => item.trim().replace(/^[-*]\s+/, '')).filter(Boolean).map(item => `- ${item}`).join('\n')
 }
 
+/**
+ * 本次发布的标签：正式版直接用 VERSION；测试版的编号接着该版本已有的测试版递增。
+ * 必须高于全部已发布版本，否则没有人会收到更新——通常是上次正式版之后还没有调高 VERSION。
+ */
+export function nextReleaseTag(channel, tags, root = defaultRoot) {
+  const released = tags.filter(tag => SEMVER.test(tag))
+  const prefix = `v${channelVersion('stable', { root })}-beta.`
+  const build = 1 + Math.max(0, ...released.filter(tag => tag.startsWith(prefix)).map(tag => Number(tag.slice(prefix.length)) || 0))
+  const tag = `v${channelVersion(channel, { root, build })}`
+  const newer = released.find(existing => compare(existing, tag) >= 0)
+  if (newer) throw new Error(`${tag} 不高于已发布的 ${newer}，请运行 npm run version:bump 调高 VERSION，合并到 master 后再发版。`)
+  return tag
+}
+
 /** 在当前提交上创建标签，返回标签名；`push` 为 false 时只创建本地标签。 */
 export function createReleaseTag({ channel, notes, root = defaultRoot, push = true }) {
   if (!Object.hasOwn(CHANNELS, channel)) throw new Error('发版渠道必须是“正式版”或“测试版”。')
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true }).trim()
-  const version = channelVersion(CHANNELS[channel], { root })
-  const tag = `v${version}`
+  const tag = nextReleaseTag(CHANNELS[channel], git('tag', '--list', 'v*').split('\n'), root)
   const body = formatNotes(notes)
   // 与发布流水线用同一条规则检查，缺少更新内容时不留下标签。
   createReleaseNotes(tag, body)
-  // 同一提交可以先发测试版再转正式版；反过来测试版比已发布的正式版旧，没有人会收到。
-  const stable = `v${version.split('-')[0]}`
-  for (const existing of new Set([tag, stable])) {
-    if (git('tag', '--list', existing)) throw new Error(`${existing} 已发布，之后没有新的提交，无需再发版。`)
-  }
+  // 同一提交可以先发测试版再转正式版，但不重复发测试版。
+  const current = git('tag', '--points-at', 'HEAD', '--list', 'v*')
+  if (channel === '测试版' && current) throw new Error(`${current.split('\n')[0]} 已发布，之后没有新的提交，无需再发版。`)
   const directory = mkdtempSync(join(tmpdir(), 'snap-release-tag-'))
   try {
     const message = join(directory, 'message.txt')

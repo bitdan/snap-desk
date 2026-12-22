@@ -4,13 +4,14 @@
 // 测试版渠道取全部版本中最新的一个（正式版比同号测试版更新时也会收到正式版）。文件不提交到仓库。
 //
 // 用法：gh api repos/bitdan/snap-desk/releases --paginate --slurp > releases.json
-//       node scripts/update-channels.mjs releases.json docs/updates
+//       node scripts/distribute/update-channels.mjs releases.json docs/updates
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPOSITORY = 'bitdan/snap-desk'
-const SEMVER = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+/** 应用发布标签。 */
+export const SEMVER = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
 
 /** SemVer 比较（含预发布段规则）；只用于已通过 SEMVER 校验的标签。 */
 export function compare(a, b) {
@@ -50,7 +51,7 @@ export function updateChannels(releases) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [input, output] = process.argv.slice(2)
-  if (!input || !output) throw new Error('用法：node scripts/update-channels.mjs <releases.json> <输出目录>')
+  if (!input || !output) throw new Error('用法：node scripts/distribute/update-channels.mjs <releases.json> <输出目录>')
   const channels = updateChannels(JSON.parse(readFileSync(input, 'utf8')))
   mkdirSync(output, { recursive: true })
   for (const [name, entry] of Object.entries(channels)) {

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { rustEnvironment } from './rust-env.mjs'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
+const root = fileURLToPath(new URL('../../', import.meta.url))
 const target = resolve(root, 'target')
 const env = rustEnvironment()
 console.log(`清理构建目录：${target}`)

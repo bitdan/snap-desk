@@ -32,7 +32,7 @@ const FIRST_CHECK: Duration = Duration::from_secs(10);
 const INTERVAL_POLL: Duration = Duration::from_secs(60);
 /// 断网、限流等失败后较快重试。
 const RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// 发布流水线实际产出更新包的平台（与 `scripts/release-assets.mjs` 一致）。
+/// 发布流水线实际产出更新包的平台（与 `scripts/build/release-assets.mjs` 一致）。
 const PLATFORM: Option<&str> = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
     Some("windows-x86_64")
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -43,11 +43,11 @@ const PLATFORM: Option<&str> = if cfg!(all(target_os = "windows", target_arch = 
     None
 };
 
-/// 产品版本。打包和发布时由 `scripts/version.mjs` 按提交数算出，经环境变量 `SNAP_DESK_VERSION` 编译进来；
-/// 直接 `cargo run` 时没有该变量，使用清单里的 X.Y.0。
+/// 产品版本，写在仓库根目录的 `VERSION` 文件里。打包和发布时由 `scripts/build/version.mjs` 加上渠道后缀，
+/// 经环境变量 `SNAP_DESK_VERSION` 编译进来；直接 `cargo run` 时没有该变量，使用文件里的版本。
 pub const VERSION: &str = match option_env!("SNAP_DESK_VERSION") {
     Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
+    None => include_str!("../../../VERSION").trim_ascii(),
 };
 
 pub fn current_version() -> String {

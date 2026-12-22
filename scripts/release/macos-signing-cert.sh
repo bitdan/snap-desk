@@ -4,7 +4,7 @@
 # macOS 的“屏幕录制”等隐私授权按代码签名身份记录：ad-hoc 签名每次构建都会变，应用更新后授权就失效；
 # 固定的自签名证书让签名身份保持不变。它不能替代 Apple Developer ID：首次打开仍需在系统设置中放行。
 #
-# 用法：bash scripts/macos-signing-cert.sh <私钥输出目录>
+# 用法：bash scripts/release/macos-signing-cert.sh <私钥输出目录>
 # 产物：
 #   resources/macos-signing.pem      公钥证书，提交到仓库（CI 用它把证书设为代码签名可信）
 #   <目录>/macos-signing.p12         证书 + 私钥，base64 后存入 secrets.MACOS_SIGNING_CERTIFICATE，不要提交
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 out="${1:?请指定私钥输出目录（不要放在仓库里）}"
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$(dirname "$0")/../.." && pwd)"
 name='Snap Desk Self-Signed'
 mkdir -p "$out"
 work="$(mktemp -d)"

@@ -1,8 +1,9 @@
 [package]
 name = "snap-desk-gpui"
-version = "0.4.0"
+# 产品版本在仓库根目录的 VERSION，这里不随发布变化。
+version = "0.0.0"
 license = "GPL-3.0-only"
-description = "Snap Desk desktop app on GPUI (packaged by scripts/package-gpui.mjs with cargo-packager)"
+description = "Snap Desk desktop app on GPUI (packaged by scripts/build/package-gpui.mjs with cargo-packager)"
 # gpui-kit 与 gpui-pre 使用 2024 edition。
 edition = "2024"
 rust-version = "1.95"

@@ -39,14 +39,14 @@ jobs:
         with:
           node-version: '22'
 
-      # 按提交数重新计算并与标签核对，通过后把版本交给后续任务。
+      # 核对标签与 VERSION 一致，通过后把版本交给后续任务。
       - name: Check tag version
         id: version
-        run: node scripts/check-release-version.mjs
+        run: node scripts/release/check-release-version.mjs
 
       # 标签注释是更新内容的唯一来源，缺失时在构建前停止；正文同时用于应用内更新清单。
       - name: Prepare release notes from tag
-        run: node scripts/release-notes.mjs $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/snap-desk-release-notes.md"
+        run: node scripts/release/release-notes.mjs $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/snap-desk-release-notes.md"
 
       # 更新签名由 Rust 小工具 tools/release-sign 生成；runner 已安装 rustup。
       - name: Setup Rust for signing tool
@@ -59,7 +59,7 @@ jobs:
         env:
           SNAP_DESK_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node scripts/release-signing.mjs
+        run: node scripts/release/release-signing.mjs
 
       - name: Test scripts
         run: npm test
@@ -128,7 +128,7 @@ jobs:
       - name: Test workspace
         run: cargo test --locked --workspace
 
-      # 安装包由 cargo-packager 生成（版本与 scripts/package-gpui.mjs 的 PACKAGER_VERSION 一致）。
+      # 安装包由 cargo-packager 生成（版本与 scripts/build/package-gpui.mjs 的 PACKAGER_VERSION 一致）。
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked
 
@@ -139,7 +139,7 @@ jobs:
           certificate: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           password: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
 
-      # 构建 GPUI 主程序（更新公钥 resources/updater.pub 编译时内嵌），再用 cargo-packager 生成安装包（scripts/package-gpui.mjs）。
+      # 构建 GPUI 主程序（更新公钥 resources/updater.pub 编译时内嵌），再用 cargo-packager 生成安装包（scripts/build/package-gpui.mjs）。
       # 这里不做更新签名：发布任务对最终附件统一签名。
       - name: Build application and installers
         run: npm run desktop:package
@@ -151,7 +151,7 @@ jobs:
 
       # 统一文件名后交给发布任务；此处不签名，签名私钥只在构建和最终发布步骤使用。
       - name: Collect release assets
-        run: node scripts/release-assets.mjs collect release-assets
+        run: node scripts/build/release-assets.mjs collect release-assets
 
       - name: Upload release assets
         uses: actions/upload-artifact@v4
@@ -202,7 +202,7 @@ jobs:
           merge-multiple: true
 
       - name: Prepare release notes from tag
-        run: node scripts/release-notes.mjs $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/snap-desk-release-notes.md"
+        run: node scripts/release/release-notes.mjs $env:GITHUB_REF_NAME "$env:RUNNER_TEMP/snap-desk-release-notes.md"
 
       - name: Publish GitHub Release
         env:
@@ -210,7 +210,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SNAP_DESK_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SNAP_DESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: ./scripts/publish-release.ps1 -Tag $env:GITHUB_REF_NAME -NotesFile "$env:RUNNER_TEMP/snap-desk-release-notes.md"
+        run: ./scripts/release/publish-release.ps1 -Tag $env:GITHUB_REF_NAME -NotesFile "$env:RUNNER_TEMP/snap-desk-release-notes.md"
 
   # 官网下载清单和应用内更新索引随发布更新。github-pages 环境只允许 master 部署，因此在 master 上另行启动。
   pages:

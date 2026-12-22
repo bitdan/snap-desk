@@ -3,7 +3,7 @@ name: CI
 # 分支推送与 PR 跑检查；标签推送交给发布流水线，避免同一标签重复执行。
 # 只改文档、官网页面或许可文本的提交不影响构建和测试，整条流水线不触发；
 # 测试与构建都不读取这些文件，同时改了代码的提交仍会照常运行。
-# 只改发版脚本（scripts/*.mjs、package.json）也不需要编译 Rust，由 scripts.yml 负责测试。
+# 只改发版脚本（scripts/**/*.mjs、package.json）或版本号（VERSION）也不需要编译 Rust，由 scripts.yml 负责测试。
 on:
   push:
     branches: [master]
@@ -11,16 +11,18 @@ on:
       - '**/*.md'
       - 'docs/**'
       - 'LICENSE'
-      - 'scripts/*.mjs'
+      - 'scripts/**/*.mjs'
       - 'package.json'
+      - 'VERSION'
       - 'package-lock.json'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
       - 'LICENSE'
-      - 'scripts/*.mjs'
+      - 'scripts/**/*.mjs'
       - 'package.json'
+      - 'VERSION'
       - 'package-lock.json'
 
 permissions:
@@ -70,7 +72,7 @@ jobs:
       # 只读源码、不编译，放在最前面尽早失败；平台无关，Linux 跑一次即可。runner 自带 Node。
       - name: Check snap-core boundary and embedded resources
         if: runner.os == 'Linux'
-        run: node scripts/check-architecture.mjs
+        run: node scripts/ci/check-architecture.mjs
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps

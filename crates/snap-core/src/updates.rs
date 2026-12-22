@@ -1,7 +1,7 @@
 //! 应用版本发现：找出比当前版本新、且带固定更新清单的应用发布。
 //!
 //! 先读静态渠道索引，不消耗 GitHub API 限额（未认证时每个 IP 每小时 60 次，共用出口的网络很快用完）：
-//! 1. 官网（GitHub Pages）上的 `updates/{stable,preview}.json`，由 `scripts/update-channels.mjs` 在部署时生成；
+//! 1. 官网（GitHub Pages）上的 `updates/{stable,preview}.json`，由 `scripts/distribute/update-channels.mjs` 在部署时生成；
 //! 2. 正式版渠道再试 `releases/latest/download/updater.json`（github.com 的跳转，不走 API；设置了镜像时也经镜像）；
 //! 3. 都失败才回退到 GitHub API 的发布列表。
 //!
@@ -27,7 +27,7 @@ pub fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, String> 
 }
 
 pub const REPOSITORY: &str = "bitdan/snap-desk";
-/// 官网上的渠道索引目录（见 `scripts/update-channels.mjs`）。
+/// 官网上的渠道索引目录（见 `scripts/distribute/update-channels.mjs`）。
 pub const CHANNELS: &str = "https://bitdan.github.io/snap-desk/updates";
 /// 渠道索引只有几十字节；API 发布列表每页可达数 MiB。
 const MAX_INDEX: usize = 64 * 1024;
