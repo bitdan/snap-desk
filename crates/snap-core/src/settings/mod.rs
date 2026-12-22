@@ -44,7 +44,7 @@ pub struct ExportSettings {
     pub remember_directory: bool,
     /// 复制、贴图或滚动截图后，自动在截图保存目录另存一份（见 `auto_save`）。
     pub auto_save: bool,
-    /// 自动保存的截图保留天数，到期由 `auto_save::clean` 删除；0 为永久保留。只能取 [`AUTO_CLEAN_DAYS`] 中的值。
+    /// 自动保存的截图与滚动截图结果的保留天数，到期由 `auto_save` 删除；0 为永久保留。只能取 [`AUTO_CLEAN_DAYS`] 中的值。
     pub auto_clean_days: u16,
 }
 

@@ -40,6 +40,27 @@ impl Engines {
         self.local.release_idle();
         self.wechat.release_idle(wechat_ocr::IDLE);
     }
+
+    /// 截图识字开始框选时调用（阻塞，放在后台线程）：先加载所选离线引擎，框选的时间正好抵掉启动时间。
+    /// 系统 OCR 与在线服务没有需要常驻的部分，不处理。失败只记录日志，真正识别时会重试并向用户报告。
+    pub fn prewarm(&self, settings: &Settings) {
+        let Ok((ocr, None)) = ocr_config::snapshot(settings) else {
+            return;
+        };
+        let result = match ocr.provider.as_str() {
+            "local-ppocr" => self.local.prewarm(local_models),
+            "wechat-ocr" => self.wechat.prewarm(),
+            _ => return,
+        };
+        if let Err(error) = result {
+            log::info!("event=ocr.prewarm_failed module=ocr engine={} message={error}", ocr.provider);
+        }
+    }
+}
+
+/// 已下载并通过校验的本地 OCR 模型目录。
+fn local_models() -> Result<std::path::PathBuf, String> {
+    crate::resources::ocr_models(&crate::resources::directory().ok_or("无法定位资源目录。")?)
 }
 
 /// 系统 OCR：Windows 为 Windows.Media.Ocr，macOS 为 Apple Vision（沿用同一提供方标识）。
@@ -78,9 +99,7 @@ pub fn recognize(image: &image::RgbaImage, settings: &Settings, engines: &Engine
     let (ocr, service) = ocr_config::snapshot(settings)?;
     let mut result = match (service, ocr.provider.as_str()) {
         (Some(service), _) => online_ocr::recognize(image, &service)?,
-        (None, "local-ppocr") => engines.local.recognize(image, || {
-            crate::resources::ocr_models(&crate::resources::directory().ok_or("无法定位资源目录。")?)
-        })?,
+        (None, "local-ppocr") => engines.local.recognize(image, local_models)?,
         (None, "windows-media") => system_ocr(image, &ocr.language)?,
         (None, "wechat-ocr") => engines.wechat.recognize(image)?,
         _ => return Err("此 OCR 引擎尚未接入。".into()),

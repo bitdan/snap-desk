@@ -25,6 +25,9 @@ pub struct WechatOcr {
     /// 从最后一次识别结束计时；失败的识别也刷新。
     #[cfg(all(windows, target_arch = "x86_64"))]
     idle: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 预热期间一直持有；识别先等它再取引擎锁（与本地 OCR 相同）。
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    warming: std::sync::Mutex<()>,
 }
 
 impl WechatOcr {
@@ -50,6 +53,14 @@ impl WechatOcr {
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let _ = idle;
+    }
+
+    /// 提前连接微信 OCR 子进程；已连接、正在识别或正在预热时直接返回。
+    pub fn prewarm(&self) -> Result<(), String> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        return platform::prewarm(self);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        Ok(())
     }
 
     /// 截图、贴图和截图翻译复用此入口；失败交给用户处理，不切换引擎或上传图片。
@@ -240,6 +251,42 @@ mod platform {
         Ok((plugin, runtime))
     }
 
+    /// 启动微信 OCR 子进程并等它就绪，最长 10 秒。
+    fn connect(reason: &str) -> Result<wechat_ocr_core::WeChatOcr, String> {
+        let started = Instant::now();
+        let (plugin, runtime) = discover()?;
+        let engine = Config::new()
+            .ocr_dir(plugin)
+            .wechat_dir(runtime)
+            .connect_timeout(Duration::from_secs(10))
+            .request_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("WeChat OCR 初始化失败，请切换引擎或重启应用后重试：{e}"))?;
+        log::info!(
+            "event=ocr.engine_ready module=ocr engine=wechat-ocr reason={reason} duration_ms={}",
+            started.elapsed().as_millis()
+        );
+        Ok(engine)
+    }
+
+    pub(super) fn prewarm(state: &WechatOcr) -> Result<(), String> {
+        // 先声明的后释放：引擎锁先于 `warming` 放开，等在 `warming` 上的识别一定能取到引擎。
+        let Ok(_warming) = state.warming.try_lock() else {
+            return Ok(());
+        };
+        let Ok(mut engine) = state.engine.try_lock() else {
+            return Ok(());
+        };
+        if engine.is_none() {
+            *engine = Some(connect("prewarm")?);
+        }
+        // 从现在开始计空闲时间：用户取消框选时，预热的连接也会按时断开。
+        if let Ok(mut since) = state.idle.lock() {
+            *since = Some(Instant::now());
+        }
+        Ok(())
+    }
+
     pub(super) fn recognize(
         state: &WechatOcr,
         image: &image::RgbaImage,
@@ -261,23 +308,15 @@ mod platform {
     ) -> Result<OcrResult, String> {
         let started = Instant::now();
         // 串行请求让单次超时保持有界，且不与另一次初始化或销毁竞争。
+        // 等预热结束；取引擎锁时仍拿着 `warming`，期间不会有新的预热插进来。
+        let warming = state.warming.lock().unwrap_or_else(|e| e.into_inner());
         let mut engine = state
             .engine
             .try_lock()
             .map_err(|_| "已有 WeChat OCR 识别正在进行。")?;
+        drop(warming);
         if engine.is_none() {
-            let (plugin, runtime) = discover()?;
-            *engine = Some(
-                Config::new()
-                    .ocr_dir(plugin)
-                    .wechat_dir(runtime)
-                    .connect_timeout(Duration::from_secs(10))
-                    .request_timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(|e| {
-                        format!("WeChat OCR 初始化失败，请切换引擎或重启应用后重试：{e}")
-                    })?,
-            );
+            *engine = Some(connect("recognize")?);
         }
         // SDK 按路径读取图片；文件由后端持有，成功、失败或超时退出时均自动清理。
         let temporary = tempfile::Builder::new()

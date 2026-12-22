@@ -5,7 +5,6 @@
 //! 不引入额外框架绑定，所有 NSWindow 调用都必须在主线程执行。
 use objc2::{
     class,
-    encode::Encode,
     msg_send,
     runtime::{AnyObject, Bool},
 };
@@ -29,7 +28,7 @@ struct CGPoint {
 unsafe impl objc2::encode::Encode for CGPoint {
     const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
         "CGPoint",
-        &[f64::ENCODING, f64::ENCODING],
+        &[<f64 as objc2::encode::Encode>::ENCODING, <f64 as objc2::encode::Encode>::ENCODING],
     );
 }
 #[repr(C)]
@@ -41,7 +40,7 @@ struct CGSize {
 unsafe impl objc2::encode::Encode for CGSize {
     const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
         "CGSize",
-        &[f64::ENCODING, f64::ENCODING],
+        &[<f64 as objc2::encode::Encode>::ENCODING, <f64 as objc2::encode::Encode>::ENCODING],
     );
 }
 #[repr(C)]
@@ -53,7 +52,7 @@ struct CGRect {
 unsafe impl objc2::encode::Encode for CGRect {
     const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
         "CGRect",
-        &[CGPoint::ENCODING, CGSize::ENCODING],
+        &[<CGPoint as objc2::encode::Encode>::ENCODING, <CGSize as objc2::encode::Encode>::ENCODING],
     );
 }
 

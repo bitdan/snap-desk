@@ -46,12 +46,12 @@ tempfile = "3"
 base64 = "0.22"
 sha2 = "0.10"
 
-# macOS .app.tar.gz 与 Linux AppImage 更新包解压。
 [build-dependencies]
 # 程序图标资源。
 embed-resource = "3"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+# 解压 .app.tar.gz 更新包。
 tar = "0.4"
 flate2 = "1"
 

@@ -59,6 +59,13 @@ fn local_engine(cx: &mut App) -> Arc<Engines> {
     local
 }
 
+/// 框选后要识别文字的截图一开始就在后台加载所选离线引擎，不等框选完成。
+pub fn prewarm(cx: &mut App) {
+    let settings = crate::shell::settings(cx);
+    let engines = local_engine(cx);
+    cx.background_executor().spawn(async move { engines.prewarm(&settings) }).detach();
+}
+
 /// “翻译”快捷键：记下前台窗口，后台复制其中选中的文字后打开文字翻译窗口；同一时间只执行一次。
 pub fn translate_selection(cx: &mut App) {
     use std::sync::atomic::{AtomicBool, Ordering};

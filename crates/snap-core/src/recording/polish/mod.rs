@@ -930,10 +930,12 @@ impl Outbox {
     }
 }
 
-/// 导出使用的合成方式：自动（GPU 可用时用 GPU，否则 CPU）或强制 CPU（基准对比）。
+/// 导出使用的合成方式：自动（GPU 可用时用 GPU，否则 CPU）或强制 CPU。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
     Auto,
+    /// 只有测试与基准用它和 GPU 结果对比，正式构建不编译，避免“从未使用”警告。
+    #[cfg(test)]
     Cpu,
 }
 

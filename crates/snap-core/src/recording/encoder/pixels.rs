@@ -1,5 +1,7 @@
 //! BGRA 直接转换为 BT.601 有限范围 NV12；每个 2×2 块只读一次源像素。
+#[cfg(any(target_os = "windows", test))]
 use super::BgraImage;
+#[cfg(any(target_os = "windows", test))]
 use std::mem::MaybeUninit;
 
 /// NV12 使用偶数尺寸；返回精确字节数，拒绝空画面和长度溢出。

@@ -199,3 +199,163 @@ pub(super) fn size_panel(s: &Session, editor: &SizeEditor, panel: Size<Pixels>, 
         .child(ratios)
         .child(presets)
 }
+
+impl Overlay {
+    /// 打开位置与尺寸条：四个只收数字的输入框，焦点放在宽度上并全选，直接输入即可替换。
+    pub(super) fn open_size_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let values = {
+            let s = self.session.read(cx);
+            match s.selection {
+                Some(rect) if !s.busy && !s.selection_locked() && s.editor.text.is_none() => s.size_values(rect),
+                _ => return,
+            }
+        };
+        let fields = values.map(|value| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(value.to_string())
+                    .validate(|text, _| text.len() <= 6 && text.chars().all(|c| c.is_ascii_digit()))
+            })
+        });
+        fields[2].update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+        let owner = self.index;
+        self.session.update(cx, |s, cx| {
+            s.size_editor = Some(SizeEditor { owner, fields });
+            cx.notify();
+        });
+    }
+
+    /// 应用输入框里的数值；`close` 时随后关闭尺寸条，否则把输入框同步为应用后的数值。
+    pub(super) fn apply_size_editor(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.session.read(cx).size_editor.as_ref().map(|e| e.fields.clone()) else {
+            return;
+        };
+        let typed = fields.map(|field| field.read(cx).value().trim().parse::<i64>().ok());
+        self.session.update(cx, |s, cx| {
+            if s.apply_size(typed) {
+                s.sync();
+            }
+            if close {
+                s.size_editor = None;
+            }
+            cx.notify();
+        });
+        if close {
+            window.focus(&self.focus, cx);
+        } else {
+            self.sync_size_fields(window, cx);
+        }
+    }
+
+    pub(super) fn close_size_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self.session.update(cx, |s, cx| {
+            cx.notify();
+            s.size_editor.take().is_some()
+        });
+        if closed {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// 比例、预设或单位改动后，把输入框改成当前选区的数值。
+    pub(super) fn sync_size_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let synced = {
+            let s = self.session.read(cx);
+            match (s.size_editor.as_ref(), s.selection) {
+                (Some(editor), Some(rect)) => Some((editor.fields.clone(), s.size_values(rect))),
+                _ => None,
+            }
+        };
+        let Some((fields, values)) = synced else {
+            return;
+        };
+        for (field, value) in fields.iter().zip(values) {
+            field.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
+        }
+    }
+
+    /// Tab / Shift+Tab 在 X、Y、宽、高之间循环，进入的输入框全选。
+    pub(super) fn focus_size_field(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.session.read(cx).size_editor.as_ref().map(|e| e.fields.clone()) else {
+            return;
+        };
+        let current = fields.iter().position(|field| field.read(cx).focus_handle(cx).is_focused(window));
+        let next = current.map_or(0, |i| (i as i32 + delta).rem_euclid(fields.len() as i32) as usize);
+        fields[next].update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+    }
+
+    /// 锁定或解除比例。锁定时立即把选区改成该比例（保持左上角与宽度），之后拖动也保持它。
+    pub(super) fn set_ratio(&mut self, ratio: Option<Dimensions>, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.sizing.set_ratio(ratio);
+            s.save_sizing();
+            if let (Some(ratio), Some(rect)) = (s.ratio(), s.selection.filter(|_| !s.selection_locked())) {
+                s.selection = Some(selection::with_ratio(rect, ratio, s.area()));
+                s.sync();
+            }
+            cx.notify();
+        });
+        self.sync_size_fields(window, cx);
+    }
+
+    /// 套用尺寸预设：保持左上角，放不下时向内推、仍放不下时等比缩小。锁定了比例时改锁为预设的比例。
+    pub(super) fn apply_preset(&mut self, size: Dimensions, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            let Some(rect) = s.selection.filter(|_| !s.selection_locked() && !s.busy) else {
+                return;
+            };
+            if s.sizing.ratio.is_some() {
+                s.sizing.set_ratio(Some(size));
+                s.save_sizing();
+            }
+            let (width, height) = (i64::from(size.width), i64::from(size.height));
+            if let Some(next) = selection::placed(i64::from(rect.x), i64::from(rect.y), width, height, true, s.area()) {
+                s.selection = Some(next);
+                s.sync();
+            }
+            cx.notify();
+        });
+        self.sync_size_fields(window, cx);
+    }
+
+    /// 把当前选区尺寸存为预设（物理像素）。
+    pub(super) fn save_preset(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            let Some(rect) = s.selection else {
+                return;
+            };
+            if s.sizing.add_preset(Dimensions::new(rect.width, rect.height)) {
+                s.save_sizing();
+                cx.notify();
+            }
+        });
+    }
+
+    pub(super) fn remove_preset(&mut self, size: Dimensions, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            if s.sizing.remove_preset(size) {
+                s.save_sizing();
+                cx.notify();
+            }
+        });
+    }
+
+    /// 在 px（导出图片像素）与 dp（按显示器缩放换算）之间切换尺寸条的单位。
+    pub(super) fn toggle_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.sizing.unit = match s.sizing.unit {
+                Unit::Px => Unit::Dp,
+                Unit::Dp => Unit::Px,
+            };
+            s.save_sizing();
+            cx.notify();
+        });
+        self.sync_size_fields(window, cx);
+    }
+}

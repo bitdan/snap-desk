@@ -700,6 +700,11 @@ impl Controls {
                         path.is_some()
                     );
                     close_windows(cx, true);
+                    // 长图不依赖“自动保存”开关，每次都会存一份，所以完成后也清理一次到期的。
+                    let days = crate::shell::settings(cx).export.auto_clean_days;
+                    if days > 0 {
+                        cx.background_executor().spawn(async move { crate::capture::clean_expired(days) }).detach();
+                    }
                     if let Some(image) = output {
                         let image = Arc::new(image);
                         crate::capture::auto_save(cx, image.clone());
@@ -943,9 +948,7 @@ impl Host for GpuiHost {
         Ok(())
     }
     fn results_dir(&self) -> Result<PathBuf, String> {
-        Ok(snap_core::paths::local_data_dir()
-            .ok_or("无法定位数据目录。")?
-            .join("scroll-results"))
+        snap_core::auto_save::scroll_results_dir().ok_or_else(|| "无法定位数据目录。".into())
     }
     fn publish(&self, root: &Path, png: &[u8]) -> Result<PathBuf, String> {
         let path = core::write_png(root, png)?;

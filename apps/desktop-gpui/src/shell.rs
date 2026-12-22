@@ -132,7 +132,7 @@ pub fn start(
     crate::shelf::init(cx);
     crate::pins::init(cx, restore_pins);
     crate::capture::history::init(cx, persist_captures, capture_history_limit);
-    // 到期的自动保存截图在后台清理（保存时也会顺带清理）。
+    // 到期的自动保存截图与滚动截图结果在后台清理（保存时也会顺带清理）。
     if clean_days > 0 {
         cx.background_executor().spawn(async move { crate::capture::clean_expired(clean_days) }).detach();
     }
