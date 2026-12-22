@@ -525,6 +525,11 @@ impl WindowsWindow {
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
         let appearance = system_appearance().unwrap_or_default();
+        // Snap Desk patch: create the window on its target display, so it has that display's DPI
+        // from the start. With `CW_USEDEFAULT` it starts on a display Windows picks; moving it to one
+        // with another scale sends `WM_DPICHANGED`, which scales the already physical size again.
+        // The frame isn't known yet, so this is the client rect; the placement below adds the frame.
+        let initial_bounds = initial_device_bounds(display, params.bounds);
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -554,10 +559,10 @@ impl WindowsWindow {
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                initial_bounds.origin.x.0,
+                initial_bounds.origin.y.0,
+                initial_bounds.size.width.0,
+                initial_bounds.size.height.0,
                 parent_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -576,7 +581,7 @@ impl WindowsWindow {
         configure_dwm_dark_mode(hwnd, appearance);
         this.state.border_offset.update(hwnd)?;
         let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+            retrieve_window_placement(hwnd, initial_bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
             if !params.focus {
@@ -1592,10 +1597,22 @@ fn calculate_client_rect(
     }
 }
 
+/// The client bounds of a new window, in device pixels.
+fn initial_device_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<DevicePixels> {
+    // the bounds may be not inside the display
+    let bounds = if display.check_given_bounds(requested) {
+        requested
+    } else {
+        display.default_bounds()
+    };
+    // `bounds` is expressed in logical pixels for `display`, so it must be converted
+    // to device pixels using that display's own scale factor.
+    bounds.to_device_pixels(display.scale_factor())
+}
+
 fn retrieve_window_placement(
     hwnd: HWND,
-    display: WindowsDisplay,
-    initial_bounds: Bounds<Pixels>,
+    bounds: Bounds<DevicePixels>,
     border_offset: &WindowBorderOffset,
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
@@ -1603,20 +1620,6 @@ fn retrieve_window_placement(
         ..Default::default()
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
-    // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
-        initial_bounds
-    } else {
-        display.default_bounds()
-    };
-    // `bounds` is expressed in logical pixels for `display`, so it must be converted
-    // to device pixels using that display's own scale factor. The window's current
-    // scale factor can't be used here: `CreateWindowExW` was called with
-    // `CW_USEDEFAULT`, so at this point the window may still be sitting on whichever
-    // monitor Windows picked by default, which can have a different DPI than `display`
-    // and would otherwise throw off the physical position (e.g. leaving the window
-    // partially off-screen when moved to a monitor with a different scale factor).
-    let bounds = bounds.to_device_pixels(display.scale_factor());
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
 }
