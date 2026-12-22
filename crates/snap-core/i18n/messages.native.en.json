@@ -1188,7 +1188,6 @@
   "系统默认位置（保存对话框决定）": "System default (chosen by the save dialog)",
   "保存对话框的默认位置": "Default location of the save dialog",
   "更改…": "Change…",
-  "与 Tauri 版共用同一登录项；开启后登录时启动当前程序。": "Shares one login item with the Tauri build; when on, this program starts at login.",
   "密钥以明文写入导出文件，请妥善保管。": "Keys are written to the export file in plain text. Keep it safe.",
   "导入导出配置": "Import and export",
   "包含全部设置与保存目录，不含截图、录屏与剪贴板历史。": "Includes all settings and save folders, but not screenshots, recordings or clipboard history.",

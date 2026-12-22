@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
+const root = fileURLToPath(new URL('../../', import.meta.url))
 export function createReleaseNotes(tag, annotation) {
   if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag)) throw new Error('发布标签格式无效。')
   const lines = annotation.trim().split(/\r?\n/)
@@ -25,7 +25,7 @@ export function notesFromTag(tag, repository = root) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [tag, output] = process.argv.slice(2)
-  if (!tag || !output) throw new Error('用法：node scripts/release-notes.mjs <tag> <output>')
+  if (!tag || !output) throw new Error('用法：node scripts/release/release-notes.mjs <tag> <output>')
   writeFileSync(output, notesFromTag(tag), 'utf8')
   console.log(`已从 ${tag} 标签注释生成更新说明。`)
 }

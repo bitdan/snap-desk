@@ -38,7 +38,8 @@
 | `crates/snap-gpu/` | wgpu GPU 合成引擎，与录屏和界面无关 |
 | `resources/` | 应用与打包共用资源：`icons/`、`licenses/`、macOS `Entitlements.plist` / `Info.plist`、`assets/` 下的下载与模型目录 |
 | `tools/release-sign/` | 发布签名工具 |
-| `scripts/` | 版本同步、打包、发布清单、架构检查等 Node 脚本及其测试 |
+| `VERSION` | 产品版本号的唯一来源 |
+| `scripts/` | Node / Shell 脚本，测试与被测脚本同目录：`build/` 版本、打包与附件清单，`release/` 标签、签名与发布，`distribute/` 包管理器清单与官网数据，`ci/` 架构检查与 Linux 构建辅助 |
 | `vendor/gpui-pre-windows/` | GPUI Windows 平台层补丁副本，改动见其中 `SNAP_DESK_PATCH.md` |
 | `docs/` | 官网（GitHub Pages）；`docs/guide/` 是按功能分页的使用指南 |
 
@@ -145,39 +146,39 @@ npx.cmd -y modern-web-guidance@latest retrieve "<id>"
 
 **版本号**
 
-- 版本为 `主版本.次版本.提交数`，由 `scripts/version.mjs` 计算：末位是进入当前系列后 `master` 上的提交数（不算合并提交）。平时和发版都不手动改版本号，也不提发版 PR。
-- `package.json` 只决定系列，固定写 `X.Y.0`。只有用户要求进入新系列（如 `0.5`）时才改：改为 `0.5.0` 后运行 `npm run version:sync`，同一提交内包含 `package.json`、`package-lock.json`、`apps/desktop-gpui/Cargo.toml`、`Cargo.lock`；合并后末位从 0 重新计数。
+- 版本号只写在根目录 `VERSION`（一行 `X.Y.Z`，表示下一个要发布的版本），应用编译时内嵌，脚本与工作流都读它。`package.json` 与各 `Cargo.toml` 不记录产品版本。
+- 正式版发布后，在下一个 PR 里顺带运行 `npm run version:bump` 并提交 `VERSION`（修订号加一），不单独提发版 PR；`VERSION` 已高于最新正式版时不再重复调高。只有用户要求进入新系列时才用 `npm run version:bump -- minor`（或 `major`、`X.Y.Z`）。
 
 | 渠道 | 版本示例 | 来源 |
 | --- | --- | --- |
-| 正式版 | `0.4.12` | “发版”工作流 |
-| 测试版 | `0.4.12-beta` | “发版”工作流 |
-| 分支测试包 | `0.4.12-alpha.57`（末尾为运行编号） | `test-build.yml` |
-| 本机打包 | `0.4.12-dev` | `npm run desktop:package` / `desktop:standalone` |
+| 正式版 | `0.4.18` | “发版”工作流 |
+| 测试版 | `0.4.18-beta.2`（第几个测试版，自动递增） | “发版”工作流 |
+| 分支测试包 | `0.4.18-alpha.57`（末尾为运行编号） | `test-build.yml` |
+| 本机打包 | `0.4.18-dev` | `npm run desktop:package` / `desktop:standalone` |
 
 **发版流程**
 
-1. 确认要发布的改动都已合并到 `master`。
+1. 确认要发布的改动都已合并到 `master`，且 `VERSION` 高于最新正式版。
 2. 运行 Actions 的“发版”工作流（`publish.yml`），选测试版或正式版并填写更新内容；命令行为 `gh workflow run publish.yml -f channel=正式版 -f notes=<更新内容>`。
 3. 工作流在 `master` 最新提交上创建附注标签并启动 `release.yml`，核对 Release、应用内更新说明与官网索引。
 
-同一提交可先发测试版再发正式版；已发布且没有新提交时会拒绝重复发版。标签由工作流创建，不手动打标签。
+同一提交可先发测试版再发正式版；没有新提交时拒绝重复发测试版，`VERSION` 不高于已发布版本时拒绝发版。标签由工作流创建，不手动打标签。
 
 **更新内容**
 
 - 发版时填写面向用户的中文更新内容（网页输入框只有一行，多条用 `；` 分隔；经 `gh` 可传多行 Markdown），由工作流写入标签注释：相对上一已发布版本的功能变化、问题修复、必要的升级注意事项。不能只写版本号、提交哈希或固定资源说明。
-- 标签注释是更新内容唯一来源：`scripts/release-notes.mjs` 由它生成 Releases 正文，再同步到 `updater.json` 的应用内更新说明。发布时核对三处一致，不能只在聊天中说明。
+- 标签注释是更新内容唯一来源：`scripts/release/release-notes.mjs` 由它生成 Releases 正文，再同步到 `updater.json` 的应用内更新说明。发布时核对三处一致，不能只在聊天中说明。
 - Releases 正文只展示“更新内容”，不附固定下载与资源说明；自动生成的提交比较链接只作补充。缺少更新内容时在构建前停止发布。
 
 **产物**
 
 - Windows：NSIS 安装包 + 独立 EXE；macOS Apple 芯片：DMG + 应用更新包；Linux x64：AppImage + deb。
-- 附件清单以 `scripts/release-assets.mjs` 为唯一来源，须与 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式和后缀一致，各更新目标、签名和附件保持完整。
+- 附件清单以 `scripts/build/release-assets.mjs` 为唯一来源，须与 `apps/desktop-gpui/src/updater.rs` 的平台、分发形式和后缀一致，各更新目标、签名和附件保持完整。
 - 全部平台构建成功后才创建草稿；先上传全部产物与更新清单，再公开 Release。
 
 **发布后修正**
 
-- 已推送的标签不移动、不覆盖；需要修代码时合并修复后重新发版，版本号随提交数递增。
+- 已推送的标签不移动、不覆盖；需要修代码时合并修复并调高 `VERSION` 后重新发版。
 - 只补充已发布版本的说明时，编辑对应 Release 正文，不重新构建、不改标签，并核对应用内说明是否需要同步。
 
 ## TODO 与交付

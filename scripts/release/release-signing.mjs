@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { rustEnvironment } from './rust-env.mjs'
-import { appVersion } from './version.mjs'
+import { rustEnvironment } from '../build/rust-env.mjs'
+import { appVersion } from '../build/version.mjs'
 
-const workspace = fileURLToPath(new URL('../', import.meta.url))
+const workspace = fileURLToPath(new URL('../../', import.meta.url))
 
 /** 应用内嵌的更新公钥（apps/desktop-gpui/src/updater.rs 编译时读取同一个文件）。 */
 export const PUBLIC_KEY_FILE = 'resources/updater.pub'
@@ -80,12 +80,12 @@ export function checkReleaseSigning(source = process.env, version = appVersion()
   } finally { rmSync(directory, { recursive: true, force: true }) }
 }
 
-// 用法：node scripts/release-signing.mjs（预检） | node scripts/release-signing.mjs sign <文件>...
+// 用法：node scripts/release/release-signing.mjs（预检） | node scripts/release/release-signing.mjs sign <文件>...
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...files] = process.argv.slice(2)
   try {
     if (command === 'sign' && files.length) { signFiles(files); console.log(`已签名 ${files.length} 个文件。`) }
     else if (!command) { checkReleaseSigning(); console.log('更新签名预检通过：密钥可解密，公私钥匹配。') }
-    else throw new Error('用法：node scripts/release-signing.mjs [sign <文件>...]')
+    else throw new Error('用法：node scripts/release/release-signing.mjs [sign <文件>...]')
   } catch (error) { console.error(error.message); process.exitCode = 1 }
 }

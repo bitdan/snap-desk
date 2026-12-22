@@ -64,11 +64,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     // PowerShell 发布脚本读取同一份清单，不在脚本里重复维护后缀。
     console.log(JSON.stringify(RELEASE_ASSETS.map(({ suffix, label, target }) => ({ suffix, label, update: Boolean(target) }))))
   } else if (command === 'collect' && output) {
-    const root = fileURLToPath(new URL('../', import.meta.url))
+    const root = fileURLToPath(new URL('../../', import.meta.url))
     const files = collectReleaseAssets({ platform: process.platform, arch: process.arch, version: appVersion(),
       releaseDirectory: resolve(root, 'target', 'release'), output: resolve(output) })
     for (const file of files) console.log(`已收集：${file}`)
   } else {
-    throw new Error('用法：node scripts/release-assets.mjs list | collect <output>')
+    throw new Error('用法：node scripts/build/release-assets.mjs list | collect <output>')
   }
 }

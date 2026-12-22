@@ -1,5 +1,5 @@
 // 包管理器分发清单：由正式版 GitHub Release 的附件生成 Scoop、Homebrew Cask、WinGet 与 AUR 的安装描述。
-// 附件名与 scripts/release-assets.mjs 的清单一致；哈希按实际附件计算，发布流程（.github/workflows/distribute.yml）
+// 附件名与 scripts/build/release-assets.mjs 的清单一致；哈希按实际附件计算，发布流程（.github/workflows/distribute.yml）
 // 再把清单推送到各渠道。测试版不进入包管理器。
 //
 // 渠道与安装方式：
@@ -8,12 +8,12 @@
 //   WinGet   NSIS 安装包，向 microsoft/winget-pkgs 提 PR  winget install bitdan.SnapDesk
 //   AUR      deb 解包，snap-desk-bin                     yay -S snap-desk-bin
 //
-// 用法：node scripts/distribution.mjs <版本> <附件目录> <输出目录>
+// 用法：node scripts/distribute/distribution.mjs <版本> <附件目录> <输出目录>
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELEASE_ASSETS } from './release-assets.mjs'
+import { RELEASE_ASSETS } from '../build/release-assets.mjs'
 
 export const REPOSITORY = 'bitdan/snap-desk'
 export const WINGET_ID = 'bitdan.SnapDesk'
@@ -149,7 +149,7 @@ ${tail}`,
   }
 }
 
-/** AUR 运行依赖：与 deb 的 Depends（scripts/package-gpui.mjs）对应的 Arch 包名。 */
+/** AUR 运行依赖：与 deb 的 Depends（scripts/build/package-gpui.mjs）对应的 Arch 包名。 */
 const AUR_DEPENDS = ['pipewire', 'libxcb', 'libxrandr', 'dbus', 'gstreamer', 'gst-plugins-base', 'gst-plugins-good',
   'libxkbcommon', 'libxkbcommon-x11', 'fontconfig', 'vulkan-icd-loader']
 
@@ -224,7 +224,7 @@ export function writeDistribution(version, hashes, output) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [version, assets, output] = process.argv.slice(2)
-  if (!version || !assets || !output) throw new Error('用法：node scripts/distribution.mjs <版本> <附件目录> <输出目录>')
+  if (!version || !assets || !output) throw new Error('用法：node scripts/distribute/distribution.mjs <版本> <附件目录> <输出目录>')
   if (!isStable(version)) throw new Error(`${version} 是测试版，不分发到包管理器。`)
   writeDistribution(version, hashAssets(resolve(assets), version), resolve(output))
   console.log(`分发清单：${resolve(output)}`)

@@ -19,11 +19,11 @@ function Find-Release {
     return $null
 }
 
-# 与签名、附件文件名和更新清单使用同一个版本（scripts/version.mjs 的 appVersion）。
+# 与签名、附件文件名和更新清单使用同一个版本（scripts/build/version.mjs 的 appVersion）。
 $version = $env:SNAP_DESK_VERSION
 if ($Tag -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$' -or $Tag -ne "v$version") { throw '发布标签与应用版本不一致。' }
 # 附件后缀和是否参与在线更新只在 release-assets.mjs 维护，这里不重复列举。
-$expected = @((node scripts/release-assets.mjs list) | ConvertFrom-Json)
+$expected = @((node scripts/build/release-assets.mjs list) | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0 -or $expected.Count -eq 0) { throw '读取发布附件清单失败。' }
 $release = Find-Release
 if ($release -and -not $release.draft) { throw '此版本已公开，不能覆盖发布附件。' }
@@ -58,7 +58,7 @@ foreach ($item in $expected) {
     if ($item.update) { $signed += $found[0].FullName }
 }
 # 私钥经 SNAP_DESK_SIGNING_PRIVATE_KEY 传给 tools/release-sign，签名绑定应用版本。
-node scripts/release-signing.mjs sign @signed
+node scripts/release/release-signing.mjs sign @signed
 if ($LASTEXITCODE -ne 0) { throw '安装包签名失败。' }
 
 if (-not $release) {
@@ -79,7 +79,7 @@ $assets = Join-Path $AssetDirectory 'update-assets.json'
 $manifest = Join-Path $AssetDirectory 'updater.json'
 $release.body | Set-Content -LiteralPath $notes -Encoding utf8
 ConvertTo-Json -InputObject @($release.assets) -Depth 10 | Set-Content -LiteralPath $assets -Encoding utf8
-node scripts/update-manifest.mjs $AssetDirectory $notes $manifest $assets
+node scripts/release/update-manifest.mjs $AssetDirectory $notes $manifest $assets
 if ($LASTEXITCODE -ne 0) { throw '生成更新清单失败。' }
 $uploads = @($manifest) + @($signed | ForEach-Object { "$_.sig" })
 gh release upload $Tag @uploads --clobber

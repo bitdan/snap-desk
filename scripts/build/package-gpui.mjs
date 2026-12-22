@@ -1,9 +1,9 @@
 // GPUI 版打包：Cargo 构建 snap-desk-gpui，复制为主程序 snap-desk(.exe)，再用 cargo-packager 生成安装包；
 // macOS 另把 .app 压成在线更新用的 .app.tar.gz。更新签名不在这里做，由发布流程对最终附件统一签名
-// （scripts/release-signing.mjs）。产物在 target/release/packages，Windows 独立 EXE 在 target/release。
+// （scripts/release/release-signing.mjs）。产物在 target/release/packages，Windows 独立 EXE 在 target/release。
 //
 // 需要先安装 cargo-packager：cargo install cargo-packager --version 0.11.8 --locked
-// 用法：node scripts/package-gpui.mjs [--debug] [--standalone]
+// 用法：node scripts/build/package-gpui.mjs [--debug] [--standalone]
 //   --standalone：只构建并生成 Windows 独立 EXE，不生成安装包，也不需要 cargo-packager（npm run desktop:standalone）。
 import { spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -170,11 +170,11 @@ function run(command, args, options) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const root = fileURLToPath(new URL('../', import.meta.url))
+  const root = fileURLToPath(new URL('../../', import.meta.url))
   const target = resolve(root, 'target')
   const { debug, standalone: standaloneOnly } = parseOptions(process.argv.slice(2))
   const releaseDirectory = resolve(target, debug ? 'debug' : 'release')
-  // CI 传入 SNAP_DESK_VERSION；本机打包没有指定时按当前提交算出 -dev 版本，同一版本编译进程序并写入安装包。
+  // CI 传入 SNAP_DESK_VERSION；本机打包没有指定时用 VERSION 加 -dev，同一版本编译进程序并写入安装包。
   const version = process.env.SNAP_DESK_VERSION ? appVersion() : channelVersion('dev', { root })
   const env = { ...rustEnvironment(), CARGO_TARGET_DIR: target, SNAP_DESK_VERSION: version }
   console.log(`版本：${version}`)

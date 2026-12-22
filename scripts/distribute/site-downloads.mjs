@@ -3,7 +3,7 @@
 // SHA-256 取自 GitHub 为每个附件记录的 digest（上传时由 GitHub 计算），不需要下载附件。
 //
 // 用法：gh api repos/bitdan/snap-desk/releases/latest > release.json
-//       node scripts/site-downloads.mjs release.json docs/_data/downloads.json
+//       node scripts/distribute/site-downloads.mjs release.json docs/_data/downloads.json
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,7 +25,7 @@ export function releaseDownloads(release) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [input, output] = process.argv.slice(2)
-  if (!input || !output) throw new Error('用法：node scripts/site-downloads.mjs <release.json> <输出文件>')
+  if (!input || !output) throw new Error('用法：node scripts/distribute/site-downloads.mjs <release.json> <输出文件>')
   const downloads = releaseDownloads(JSON.parse(readFileSync(input, 'utf8')))
   mkdirSync(dirname(resolve(output)), { recursive: true })
   writeFileSync(output, JSON.stringify(downloads, null, 2) + '\n')

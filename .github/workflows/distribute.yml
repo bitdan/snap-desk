@@ -3,7 +3,7 @@ run-name: 包管理器分发 · ${{ inputs.tag }}
 
 # 正式版发布后更新官网下载清单，并把安装描述推送到 Scoop / Homebrew、WinGet 与 AUR。
 # 由 release.yml 在 Release 公开后调用（GITHUB_TOKEN 创建的 Release 不会触发 release 事件），也可手动补发。
-# 清单由 scripts/distribution.mjs 按附件实际哈希生成；某个渠道的 secret 未配置时跳过该渠道。
+# 清单由 scripts/distribute/distribution.mjs 按附件实际哈希生成；某个渠道的 secret 未配置时跳过该渠道。
 #
 # secrets：
 #   TAP_TOKEN            对 bitdan/homebrew-snap-desk 有写权限的 PAT（Scoop bucket 与 Homebrew Cask）
@@ -55,7 +55,7 @@ jobs:
       - name: Generate manifests
         env:
           TAG: ${{ inputs.tag }}
-        run: node scripts/distribution.mjs "${TAG#v}" assets distribution
+        run: node scripts/distribute/distribution.mjs "${TAG#v}" assets distribution
 
       - uses: actions/upload-artifact@v4
         with:
@@ -154,7 +154,7 @@ jobs:
           name: distribution
           path: distribution
 
-      # PKGBUILD 与 .SRCINFO 都由 scripts/distribution.mjs 生成，不需要 Arch 环境里的 makepkg。
+      # PKGBUILD 与 .SRCINFO 都由 scripts/distribute/distribution.mjs 生成，不需要 Arch 环境里的 makepkg。
       - name: Push snap-desk-bin
         if: env.AUR_SSH_PRIVATE_KEY != ''
         env:
