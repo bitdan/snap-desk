@@ -42,7 +42,7 @@ impl SettingsView {
         for (index, (name, path)) in [
             (
                 "滚动截图结果目录",
-                data.as_ref().map(|d| d.join("scroll-results")),
+                snap_core::auto_save::scroll_results_dir(),
             ),
             ("剪贴板历史目录", clipboard),
         ]

@@ -444,12 +444,17 @@ pub(super) fn auto_save_composed(cx: &App, source: Arc<RgbaImage>, rect: Rect, s
         .detach();
 }
 
-/// 按保留天数删除到期的自动保存文件（启动时与每次自动保存后调用，在后台线程执行）。
+/// 按保留天数删除到期的自动保存文件与滚动截图结果（启动时、每次自动保存与滚动截图完成后调用，在后台线程执行）。
 pub(crate) fn clean_expired(days: u16) {
     match snap_core::auto_save::clean(days) {
         Ok(0) => {}
         Ok(count) => log::info!("event=gpui.auto_save_cleaned count={count}"),
         Err(error) => crate::logging::event("gpui.auto_save_clean_failed").message(&error).warn(),
+    }
+    match snap_core::auto_save::clean_scroll_results(days) {
+        Ok(0) => {}
+        Ok(count) => log::info!("event=gpui.scroll_results_cleaned count={count}"),
+        Err(error) => crate::logging::event("gpui.scroll_results_clean_failed").message(&error).warn(),
     }
 }
 

@@ -4,6 +4,8 @@
 //! 清理只删除这里自动保存的文件：每次保存把路径、大小与修改时间记进数据目录下的 `auto-saved.json`，
 //! 到期时文件仍与记录一致才删除；用户自己放进该目录的文件、被改过或移走的自动保存文件都不会被删，
 //! 后两种直接从记录中移除。记录损坏时当作空记录，最多是旧文件不再被清理。
+//!
+//! 滚动截图固定存一份 PNG 到数据目录的 `scroll-results`，按同一保留天数清理（[`clean_scroll_results`]）。
 use crate::{export, settings::ExportSettings};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
@@ -136,9 +138,113 @@ fn clean_record(record: &Path, days: u16, now: SystemTime) -> Result<usize, Stri
     Ok(removed)
 }
 
+/// 滚动截图结果目录（`scroll::write_png` 写入）。
+pub fn scroll_results_dir() -> Option<PathBuf> {
+    Some(crate::paths::local_data_dir()?.join("scroll-results"))
+}
+
+/// 删除 `scroll-results` 里超过 `days` 天、且保存后未被改动的长图；`days` 为 0 时不清理。返回删除的个数。
+pub fn clean_scroll_results(days: u16) -> Result<usize, String> {
+    match scroll_results_dir() {
+        Some(directory) => clean_scroll_directory(&directory, days, SystemTime::now()),
+        None => Ok(0),
+    }
+}
+
+/// 从 `scroll-<毫秒>.png` 或 `scroll-<毫秒>-<序号>.png` 取出保存时间（Unix 秒）；其他文件名返回 None。
+fn scroll_saved_at(name: &str) -> Option<u64> {
+    let stem = name.strip_prefix("scroll-")?.strip_suffix(".png")?;
+    let (stamp, attempt) = stem.split_once('-').map_or((stem, None), |(stamp, attempt)| (stamp, Some(attempt)));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(stamp) || attempt.is_some_and(|a| !digits(a)) {
+        return None;
+    }
+    stamp.parse::<u64>().ok().map(|millis| millis / 1000)
+}
+
+/// 旧版结果沿用临时文件名 `scroll-<6 位随机字母数字>.png`，名字里没有时间，按文件创建时间计算。
+/// 全小写的不算：随机名几乎不会如此，更可能是用户自己起的名字（如 `scroll-backup.png`）。
+fn is_legacy_scroll_name(name: &str) -> bool {
+    name.strip_prefix("scroll-").and_then(|rest| rest.strip_suffix(".png")).is_some_and(|random| {
+        random.len() == 6
+            && random.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !random.bytes().all(|b| b.is_ascii_lowercase())
+    })
+}
+
+fn clean_scroll_directory(directory: &Path, days: u16, now: SystemTime) -> Result<usize, String> {
+    if days == 0 {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+    };
+    let cutoff = seconds(now.checked_sub(Duration::from_secs(u64::from(days) * 86_400)).unwrap_or(UNIX_EPOCH));
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let (Some(name), Ok(metadata)) = (name.to_str(), entry.metadata()) else {
+            continue;
+        };
+        // 旧版文件取不到创建时间的文件系统上不清理。
+        let legacy = || is_legacy_scroll_name(name).then(|| metadata.created().ok().map(seconds)).flatten();
+        let Some(saved) = scroll_saved_at(name).or_else(legacy) else {
+            continue;
+        };
+        // 文件名里的时间在写完文件后才取，未改动的文件修改时间不会比它晚；留 2 秒余量给精度较低的文件系统
+        // 和旧版文件从创建到写完的间隔。
+        let unchanged =
+            metadata.is_file() && metadata.modified().is_ok_and(|modified| seconds(modified) <= saved + 2);
+        // 删不掉（被占用等）时留到下次再试。
+        if saved < cutoff && unchanged && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleans_only_expired_unchanged_scroll_results() {
+        let root = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let millis = |days: u64| (seconds(now) - days * 86_400) * 1000;
+        let write = |name: String, modified: SystemTime| {
+            let path = root.path().join(name);
+            fs::write(&path, b"png").unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+            path
+        };
+        let old = now - Duration::from_secs(10 * 86_400);
+        let expired = write(format!("scroll-{}.png", millis(10)), old);
+        let duplicate = write(format!("scroll-{}-1.png", millis(10)), old);
+        let edited = write(format!("scroll-{}-2.png", millis(10)), now);
+        let recent = write(format!("scroll-{}.png", millis(1)), now - Duration::from_secs(86_400));
+        let own = write("scroll-notes.png".into(), old);
+        let clean = |days| clean_scroll_directory(root.path(), days, now).unwrap();
+        assert_eq!(clean(0), 0);
+        assert_eq!(clean(30), 0);
+        assert_eq!(clean(7), 2);
+        assert!(!expired.exists() && !duplicate.exists());
+        assert!(edited.exists() && recent.exists() && own.exists());
+        assert_eq!(clean_scroll_directory(&root.path().join("missing"), 7, now), Ok(0));
+    }
+
+    #[test]
+    fn recognizes_scroll_result_names() {
+        assert_eq!(scroll_saved_at("scroll-1795423000060.png"), Some(1_795_423_000));
+        assert_eq!(scroll_saved_at("scroll-1795423000060-3.png"), Some(1_795_423_000));
+        for name in ["scroll-.png", "scroll-12-.png", "scroll-12-a.png", "scroll-0XUSF3.png", "shot-12.png"] {
+            assert_eq!(scroll_saved_at(name), None, "{name}");
+        }
+        assert!(is_legacy_scroll_name("scroll-0XUSF3.png"));
+        assert!(!is_legacy_scroll_name("scroll-backup.png") && !is_legacy_scroll_name("scroll-1795423000060.png"));
+    }
 
     #[test]
     fn saves_into_the_directory_and_cleans_only_unchanged_expired_files() {
