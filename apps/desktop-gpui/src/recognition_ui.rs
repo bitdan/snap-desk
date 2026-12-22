@@ -514,13 +514,13 @@ impl Panel {
                             c,
                         )
                         .on_click(cx.listener(
-                            move |p, _: &ClickEvent, _, cx| {
+                            move |p, _: &ClickEvent, window, cx| {
                                 if let Some(text) =
                                     p.codes.as_ref()
                                         .and_then(|items| items.get(index))
                                         .map(|i| i.text.clone())
                                 {
-                                    p.copy_code(text, cx);
+                                    p.copy_and_close(text, window, cx);
                                 }
                             },
                         )),
@@ -867,8 +867,7 @@ impl Render for Panel {
                             .on_click(cx.listener(
                                 |p, _: &ClickEvent, window, cx| {
                                     if let Some(text) = p.ready_draft(cx) {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        window.remove_window();
+                                        p.copy_and_close(text, window, cx);
                                     }
                                 },
                             )),

@@ -1204,9 +1204,16 @@ impl Render for Translator {
                             has_output,
                         )
                         .on_click(cx.listener(
-                            |view, _: &ClickEvent, _, cx| {
+                            |view, _: &ClickEvent, window, cx| {
                                 let text = view.translated.clone();
+                                if text.trim().is_empty() {
+                                    return;
+                                }
                                 view.copy_text(text, "译文已复制。", cx);
+                                // 复制译文即用完；置顶的窗口保留，方便边看边翻。
+                                if !view.pinned {
+                                    window.remove_window();
+                                }
                             },
                         )),
                     )

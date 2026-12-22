@@ -401,11 +401,16 @@ impl Panel {
         }
     }
 
-    fn copy_code(&mut self, value: String, cx: &mut Context<Self>) {
+    /// 复制后关闭窗口；置顶的窗口保留并提示“已复制”，可以接着复制别的内容。
+    fn copy_and_close(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         if value.trim().is_empty() {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(value));
+        if !self.pinned {
+            window.remove_window();
+            return;
+        }
         self.message = Some(self.t("已复制"));
         self.error = None;
         cx.notify();
