@@ -148,10 +148,10 @@ apps/desktop-gpui/     # 桌面应用（主程序 snap-desk-gpui，打包时复�
   src/cli.rs           # 命令行子命令的控制台对接与退出码
   src/theme.rs         # 界面配色：浅色 / 深色调色板、设置窗口配色、截图浮层的深色标签（hud）
   src/toast.rs · logging.rs · drag_out.rs  # 角落提示、日志、拖出文件
-  src/capture*.rs · selection.rs · magnifier.rs · countdown.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出、capture_history 截图历史）、取色放大镜、延时倒计时
+  src/capture*.rs · selection.rs · magnifier.rs · countdown.rs  # 截图浮层（capture_grab 拍屏、capture_size 尺寸面板、capture_output 导出、capture_history 截图历史、capture_session 会话状态、capture_probe 悬停探测、capture_input 鼠标键盘、capture_view 绘制）、取色放大镜、延时倒计时
   src/scroll.rs · scroll_result.rs · recording.rs  # 滚动截图与结果窗口、录屏
   src/annotate*.rs · live_annotate.rs  # 标注（annotate_layers 预览图层、annotate_toolbar 工具栏）
-  src/pins.rs · native.rs              # 桌面贴图（含画中画的实时刷新）与平台窗口能力
+  src/pins*.rs · native.rs             # 桌面贴图（pins_live 画中画、pins_menu 右键菜单、pins_toolbar 标注工具栏、pins_text 选择文字、pins_input 鼠标键盘、pins_view 绘制）与平台窗口能力
   src/polish_window.rs · polish_export.rs  # 录屏编辑窗口（录后编辑）与导出进度
   src/clipboard*.rs · shelf.rs         # 剪贴板历史与顶部暂存架
   src/recognition*.rs · translation_window.rs · inline_translate.rs  # 识别工作区、二维码 / 条形码、翻译窗口与截图 / 贴图原地翻译
