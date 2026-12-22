@@ -1580,13 +1580,7 @@ impl SettingsView {
         for (index, color) in COLORS.iter().enumerate() {
             let selected = a.shadow_color.eq_ignore_ascii_case(color);
             let value = u32::from_str_radix(&color[1..], 16).unwrap_or(0);
-            let mut swatch = div()
-                .id(("pin-shadow-color", index))
-                .size(px(20.0))
-                .rounded_full()
-                .bg(rgb(value))
-                .border_2()
-                .border_color(rgb(if selected { col::accent() } else { col::border() }));
+            let mut swatch = crate::color_dot::color_dot(value, col::accent(), selected).id(("pin-shadow-color", index));
             if enabled {
                 swatch = swatch.cursor_pointer().on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     view.change(cx, |s| s.pin_appearance.shadow_color = (*color).to_owned())

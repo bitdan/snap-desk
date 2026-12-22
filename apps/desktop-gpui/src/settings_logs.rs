@@ -47,6 +47,11 @@ fn read(level: Option<Level>, module: Option<Module>) -> Result<LogsView, String
     })
 }
 
+/// 列表里的日期与时间：`2026-12-22T14:06:39+08:00` → `12-22 14:06:39`。日志按大小轮转，只留近期内容，不显示年份。
+fn short_time(timestamp: &str) -> String {
+    timestamp.get(5..19).map_or_else(|| timestamp.to_owned(), |text| text.replacen('T', " ", 1))
+}
+
 /// 模块筛选。
 const MODULES: [(Module, &str); 9] = [
     (Module::App, "应用"),
@@ -367,7 +372,7 @@ impl SettingsView {
                         .px(px(12.0))
                         .py(px(4.0))
                         .when_first(first)
-                        .child(div().w(px(58.0)).flex_none().text_color(rgb(col::muted())).child(entry.timestamp.get(11..19).unwrap_or(&entry.timestamp).to_owned()))
+                        .child(div().w(px(102.0)).flex_none().whitespace_nowrap().text_color(rgb(col::muted())).child(short_time(&entry.timestamp)))
                         .child(div().w(px(46.0)).flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(level_color)).child(format!("{:?}", entry.level).to_uppercase()))
                         .child(div().w(px(84.0)).flex_none().text_color(rgb(col::muted())).child(format!("{:?}", entry.module).to_lowercase()))
                         .child(div().flex_1().min_w_0().truncate().child(entry.message.clone())),
@@ -451,3 +456,15 @@ trait FirstRow: Styled + Sized {
     }
 }
 impl<T: Styled> FirstRow for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::short_time;
+
+    #[test]
+    fn log_rows_show_date_and_time() {
+        assert_eq!(short_time("2026-12-22T14:06:39+08:00"), "12-22 14:06:39");
+        assert_eq!(short_time("2026-12-22T14:06:39.123456789+08:00"), "12-22 14:06:39");
+        assert_eq!(short_time("bad"), "bad");
+    }
+}

@@ -1137,17 +1137,12 @@ impl Render for PolishWindow {
                     continue;
                 }
                 let current = p.click_colors[field];
-                let mut swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
+                let mut swatches = div().flex().flex_wrap().items_center().gap(px(4.0));
                 for (index, color) in FX_COLORS.into_iter().enumerate() {
                     let value = (u32::from(color[0]) << 16) | (u32::from(color[1]) << 8) | u32::from(color[2]);
                     swatches = swatches.child(
-                        div()
+                        crate::color_dot::color_dot(value, c.active_fg, color == current)
                             .id(("fx-color", field * 16 + index))
-                            .size(px(18.0))
-                            .rounded_full()
-                            .bg(rgb(value))
-                            .border_2()
-                            .border_color(rgb(if color == current { c.active_fg } else { c.border }))
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.change(cx, |p| p.click_colors[field] = color))),
                     );
