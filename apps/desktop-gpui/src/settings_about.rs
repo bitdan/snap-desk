@@ -1,6 +1,6 @@
 //! 设置窗口“关于与帮助”页。
 //!
-//! 应用更新：测试版开关、检查更新间隔、下载镜像、更新代理、当前版本与“检查更新 / 有更新 /
+//! 应用更新：测试版开关、检查更新间隔、下载镜像、当前版本与“检查更新 / 有更新 /
 //! 重启并更新”；发现新版本后在下方展开更新面板（下载进度、重启并更新、下载失败时在浏览器中下载）。检查、下载、校验与安装在
 //! `crate::updater`，状态是全局的，离开页面后下载继续。
 use super::{SettingsView, card, col, heading, row};
@@ -273,11 +273,6 @@ impl SettingsView {
                     t("下载镜像"),
                     None,
                     self.text_input(&self.update_mirror, 240.0),
-                ),
-                row(
-                    t("更新代理"),
-                    None,
-                    self.text_input(&self.update_proxy, 240.0),
                 ),
                 row(
                     format!("v{}", view.current),

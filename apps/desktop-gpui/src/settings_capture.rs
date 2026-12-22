@@ -75,6 +75,14 @@ impl SettingsView {
                 |s, v| s.export.remember_directory = v,
             ),
         ));
+        // 文件引用依赖 CF_HDROP，只在 Windows 提供。
+        if cfg!(windows) {
+            export.push(row(
+                t("复制截图时附带图片文件"),
+                Some(t("可直接粘贴到资源管理器；部分软件会因此粘贴成文件，而不是图片")),
+                self.toggle("copy-file", s.export.copy_file, cx, |s, v| s.export.copy_file = v),
+            ));
+        }
         // 自动保存与快速保存（截图中 Shift+单击保存或 Ctrl/⌘+Shift+S）都存进“通用”页的截图保存目录。
         export.push(row(
             t("复制、贴图或滚动截图后自动保存"),

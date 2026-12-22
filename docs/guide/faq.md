@@ -58,6 +58,10 @@ tccutil reset All io.snapdesk.app
 
 文字识别可以：PaddleOCR、Windows OCR、Apple Vision 和实验性的 WeChat OCR 四种离线引擎，其中 PaddleOCR 和 WeChat OCR 目前仅 Windows 可用。翻译使用在线服务，想不联网可以接入本机运行的 Ollama 等兼容服务。详见[文字识别](../ocr/#engines)和[翻译](../translate/#services)。
 
+## 在线识别、翻译或更新连不上网络？ {#proxy}
+
+默认使用系统代理。需要单独指定时，在主界面“通用”页的“网络代理”填写地址，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`，在线识别、翻译、资源下载和应用更新都会使用它。本机和内网地址（如本机的 Ollama）始终直连，不走代理。
+
 ## 收费吗？ {#price}
 
 Snap Desk 免费开源（GPL-3.0-only）。你自己配置的第三方在线服务（如 DeepL、OpenAI）可能按其规则收费。

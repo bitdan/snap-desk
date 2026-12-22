@@ -129,7 +129,7 @@ impl Failure {
 /// 最终失败时给出原因、出错的主机和可行的办法；不包含代理账号等设置内容。
 fn failure_message(failure: &Failure, url: &Url) -> String {
     format!(
-        "下载更新失败：{}（{}）。可稍后重试，在“设置 → 应用更新”中填写代理或下载镜像，或在浏览器中下载安装包。",
+        "下载更新失败：{}（{}）。可稍后重试，在设置中填写网络代理或下载镜像，或在浏览器中下载安装包。",
         failure.reason(),
         url.host_str().unwrap_or("未知主机")
     )

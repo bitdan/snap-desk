@@ -5,6 +5,7 @@ pub mod image;
 mod openai_compatible;
 mod terminology;
 
+use crate::network::Route;
 use super::translation::AiSettings;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,7 +100,7 @@ async fn with_keys<T, F: Future<Output = Result<T, String>>>(
         }
         secrets.push(String::new());
     }
-    let client = client(settings.timeout_seconds)?;
+    let client = client(settings.timeout_seconds, Route::to(&endpoint))?;
     let count = secrets.len();
     for (index, secret) in secrets.into_iter().enumerate() {
         match call(client.clone(), secret).await {
@@ -162,22 +163,23 @@ fn runtime() -> Result<&'static tokio::runtime::Handle, String> {
         .map_err(Clone::clone)
 }
 
-/// 按超时设置复用的翻译客户端；超时改变时重建（旧连接池随旧客户端释放）。
-fn client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
-    static CLIENT: Mutex<Option<(u64, reqwest::Client)>> = Mutex::new(None);
+/// 按超时设置与出口复用的翻译客户端；任一改变时重建（旧连接池随旧客户端释放）。
+fn client(timeout_seconds: u64, route: Route) -> Result<reqwest::Client, String> {
+    static CLIENT: Mutex<Option<(u64, Route, reqwest::Client)>> = Mutex::new(None);
     let mut cached = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((timeout, client)) = cached.as_ref() {
-        if *timeout == timeout_seconds {
+    if let Some((timeout, cached_route, client)) = cached.as_ref() {
+        if *timeout == timeout_seconds && *cached_route == route {
             return Ok(client.clone());
         }
     }
-    let client = reqwest::Client::builder()
+    let client = route
+        .apply(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_seconds))
         .build()
         .map_err(|_| "无法初始化翻译网络客户端。")?;
-    *cached = Some((timeout_seconds, client.clone()));
+    *cached = Some((timeout_seconds, route, client.clone()));
     Ok(client)
 }
 

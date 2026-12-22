@@ -179,7 +179,8 @@ pub fn status(dir: &Path) -> Result<Status, String> {
 
 /// 下载客户端：只走 HTTPS，连接 20 秒、单文件 5 分钟上限。
 pub fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+    crate::network::Route::external()
+        .apply_blocking(reqwest::blocking::Client::builder())?
         .https_only(true)
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))

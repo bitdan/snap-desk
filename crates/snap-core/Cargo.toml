@@ -27,7 +27,7 @@ global-hotkey = { version = "0.8", features = ["serde"] }
 xcap = "=0.9.8"
 # 识别：本地 PP-OCR（OAR 前后处理 + ort CPU 推理）、在线 OCR/翻译、二维码与条形码、资源摘要与运行库解压。
 oar-ocr = { version = "=0.10.0", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks", "system-proxy"] }
 # 二维码与条形码只解码像素：不启用默认的图片读取（会锁死 image 版本）、结果解析与编码器；
 # encoding_rs 用于按 ECI 解出非 UTF-8 内容。
 rxing = { version = "=0.9.4", default-features = false, features = ["decoders", "multi_barcode_readers", "qrcode", "oned", "datamatrix", "pdf417", "aztec", "encoding_rs"] }

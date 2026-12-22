@@ -46,6 +46,8 @@ pub struct ExportSettings {
     pub auto_save: bool,
     /// 自动保存的截图与滚动截图结果的保留天数，到期由 `auto_save` 删除；0 为永久保留。只能取 [`AUTO_CLEAN_DAYS`] 中的值。
     pub auto_clean_days: u16,
+    /// 复制截图时同时放一份 PNG 文件引用，可直接粘贴到资源管理器（仅 Windows，见 `clipboard::copied_file`）。
+    pub copy_file: bool,
 }
 
 /// 自动保存截图可选的保留天数（0 为永久保留）。
@@ -63,6 +65,7 @@ impl Default for ExportSettings {
             remember_directory: true,
             auto_save: false,
             auto_clean_days: 0,
+            copy_file: false,
         }
     }
 }
@@ -439,9 +442,9 @@ pub struct Appearance {
     pub language: Language,
 }
 
-/// 应用更新的网络选项，均可留空。下载镜像是放在 github.com 地址前的前缀（如 `https://mirror.example/`）；
+/// 网络选项，均可留空；沿用旧字段名 `updateNetwork`，已有配置不受影响。下载镜像是放在 github.com 地址前的前缀（如 `https://mirror.example/`）；
 /// 镜像不受信任：版本列表仍从 GitHub 接口读取，安装包下载后必须通过签名校验。
-/// 代理只用于检查和下载更新，留空时沿用系统代理。
+/// 代理用于更新、在线 OCR、翻译与资源下载（见 `network`），留空时沿用系统代理。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct UpdateNetwork {

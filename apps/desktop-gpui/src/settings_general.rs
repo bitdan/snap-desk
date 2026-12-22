@@ -131,6 +131,14 @@ impl SettingsView {
                     })),
             )])
             .into_any_element(),
+            // 更新、在线 OCR、翻译与资源下载共用。
+            heading(t("网络")).into_any_element(),
+            card(vec![row(
+                t("网络代理"),
+                Some(t("留空时使用系统代理；本机和内网地址始终直连")),
+                self.text_input(&self.network_proxy, 240.0),
+            )])
+            .into_any_element(),
             // macOS 系统权限：屏幕录制、辅助功能、输入监控。
             div().children(self.permission_section(t, cx)).into_any_element(),
             heading(t("文件与存储")).into_any_element(),

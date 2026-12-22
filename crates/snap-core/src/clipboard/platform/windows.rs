@@ -181,7 +181,12 @@ pub fn snapshot(settings: &ClipboardSettings) -> Result<Option<Snapshot>, String
         }
         let png = RegisterClipboardFormatW(w!("PNG"));
         // 资源管理器复制图片文件时也可能附带其他格式；CF_HDROP 优先保留文件语义。
+        // 本应用附带文件的截图例外，仍记成图片。
+        let own_capture = super::super::windows_image::has_capture_with_file();
         for format in [15, png, 17, 8, 13] {
+            if format == 15 && own_capture {
+                continue;
+            }
             if format == 0 || IsClipboardFormatAvailable(format).is_err() {
                 continue;
             }

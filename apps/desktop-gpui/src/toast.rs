@@ -1,4 +1,4 @@
-//! 保存成功提示：主屏右下角的小提示窗，几秒后自动消失；单击在文件管理器中定位刚保存的文件。
+//! 角落提示：主屏右下角的小提示窗，几秒后自动消失；单击在文件管理器中定位刚保存的文件，或打开对应设置。
 //!
 //! 用于快速保存（截图浮层随即关闭，没有别处可以提示）。提示窗不抢焦点，也不排除在采集之外
 //! （排除的窗口紧接着截图时会在原位置留下黑块）；开始新的截图时先收起它，避免拍进截图。
@@ -17,8 +17,14 @@ impl Global for Current {}
 
 struct Toast {
     title: String,
-    name: String,
-    path: PathBuf,
+    detail: String,
+    target: Target,
+}
+
+/// 单击提示后的动作。
+enum Target {
+    Reveal(PathBuf),
+    ShelfSettings,
 }
 
 impl Render for Toast {
@@ -45,11 +51,17 @@ impl Render for Toast {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .child(self.name.clone()),
+                    .child(self.detail.clone()),
             )
-            .on_click(cx.listener(|toast, _: &ClickEvent, window, _| {
-                if let Err(error) = snap_core::platform::reveal_path(&toast.path) {
-                    crate::logging::event("gpui.toast_reveal_failed").message(&error).warn();
+            .on_click(cx.listener(|toast, _: &ClickEvent, window, cx| {
+                match &toast.target {
+                    Target::Reveal(path) => {
+                        if let Err(error) = snap_core::platform::reveal_path(path) {
+                            crate::logging::event("gpui.toast_reveal_failed").message(&error).warn();
+                        }
+                    }
+                    // 先让本次窗口更新结束，再打开另一个窗口。
+                    Target::ShelfSettings => cx.defer(crate::settings_window::open_shelf),
                 }
                 window.remove_window();
             }))
@@ -63,10 +75,21 @@ pub fn saved(cx: &mut App, path: PathBuf) {
 
 /// 显示一条提示（标题为界面词典键），单击在文件管理器中定位 `path`。
 pub fn show(cx: &mut App, title: &'static str, path: PathBuf) {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    present(cx, title, name, Target::Reveal(path));
+}
+
+/// 按了暂存架快捷键但暂存架未开启；单击打开设置。
+pub fn shelf_disabled(cx: &mut App) {
+    let language = crate::shell::settings(cx).appearance.language;
+    let detail = snap_core::i18n::for_language(&language, "单击打开设置").to_owned();
+    present(cx, "顶部暂存架未开启", detail, Target::ShelfSettings);
+}
+
+fn present(cx: &mut App, title: &'static str, detail: String, target: Target) {
     dismiss(cx);
     let language = crate::shell::settings(cx).appearance.language;
     let title = snap_core::i18n::for_language(&language, title).to_owned();
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let display = cx.primary_display();
     let Some(area) = display.as_ref().map(|d| d.visible_bounds()) else {
         return;
@@ -92,7 +115,7 @@ pub fn show(cx: &mut App, title: &'static str, path: PathBuf) {
         if let Err(error) = crate::native::set_topmost(window, true) {
             crate::logging::event("gpui.toast_topmost_failed").message(&error).warn();
         }
-        cx.new(|_| Toast { title, name, path })
+        cx.new(|_| Toast { title, detail, target })
     });
     let handle: AnyWindowHandle = match opened {
         Ok(handle) => handle.into(),

@@ -1,5 +1,6 @@
 //! 在线 OCR 适配：按用户已选服务直接上传裁剪图，供应商响应归一化，不下载返回的图片链接。
 use super::{ocr::{OcrLine, OcrResult}, services::RecognitionService};
+use crate::network::Route;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::ImageEncoder;
 use serde_json::{json, Value};
@@ -13,19 +14,21 @@ static ACTIVE: Mutex<()> = Mutex::new(());
 
 /// 在线 OCR 共用的阻塞客户端：连接池跨请求保留，连续识别不必每次重新建立 TLS 连接。
 /// 阻塞客户端自带一个后台线程，首次识别时才创建，之后常驻（空闲时挂起）。
-fn client() -> Result<reqwest::blocking::Client, String> {
-    static CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+/// 出口（代理设置或服务地址是否本机）变化时重建。
+fn client(route: Route) -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: Mutex<Option<(Route, reqwest::blocking::Client)>> = Mutex::new(None);
     let mut cached = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(client) = cached.as_ref() {
+    if let Some((_, client)) = cached.as_ref().filter(|(cached, _)| *cached == route) {
         return Ok(client.clone());
     }
-    let client = reqwest::blocking::Client::builder()
+    let client = route
+        .apply_blocking(reqwest::blocking::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|_| "无法初始化 OCR 网络客户端。")?;
-    *cached = Some(client.clone());
+    *cached = Some((route, client.clone()));
     Ok(client)
 }
 
@@ -78,7 +81,7 @@ fn recognize_inner(image: &image::RgbaImage, service: &RecognitionService, op: u
     // 服务来自用户已保存的 OCR 选择；单次请求沿用同一快照，不再重复弹出上传确认。
     let started = Instant::now();
     let (bytes, mime, compressed) = encode_image(image, service.protocol == "ocr-space")?;
-    let client = client()?;
+    let client = client(Route::to(&endpoint))?;
     let request_text = |key: Option<&str>| -> Result<String, String> {
     if service.protocol == "paddle-ocr"
         && super::paddle_ocr::is_jobs_endpoint(&service.endpoint)

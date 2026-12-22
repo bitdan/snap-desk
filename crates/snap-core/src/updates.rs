@@ -156,7 +156,7 @@ async fn fetch_small(client: &reqwest::Client, url: &Url, limit: usize) -> Resul
     let status = response.status();
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(
-            "GitHub 接口访问次数已达上限，请稍后重试，或在“设置 → 应用更新”中填写代理。".into(),
+            "GitHub 接口访问次数已达上限，请稍后重试，或在“设置 → 通用”中填写网络代理。".into(),
         );
     }
     if !status.is_success() {

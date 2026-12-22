@@ -167,6 +167,15 @@ pub fn open(cx: &mut App) {
 /// 打开设置并切到“通用”页（macOS 系统权限卡片所在页），供截图缺少授权时引导用户。
 #[cfg(target_os = "macos")]
 pub fn open_permissions(cx: &mut App) {
+    open_page(cx, Page::General);
+}
+
+/// 打开并切到“剪贴板”页（暂存架开关所在）。
+pub fn open_shelf(cx: &mut App) {
+    open_page(cx, Page::Clipboard);
+}
+
+fn open_page(cx: &mut App, page: Page) {
     open(cx);
     let handle = cx
         .try_global::<SettingsState>()
@@ -174,7 +183,7 @@ pub fn open_permissions(cx: &mut App) {
         .and_then(|w| w.downcast::<SettingsView>());
     if let Some(handle) = handle {
         let _ = handle.update(cx, |view, _, cx| {
-            view.page = Page::General;
+            view.page = page;
             cx.notify();
         });
     }
@@ -246,7 +255,7 @@ impl Page {
             Page::Pins => "阴影 边框 圆角 外观 历史 恢复 pin shadow border history restore",
             Page::Clipboard => "历史 记录 清理 粘贴 排除 暂存架 clipboard history shelf",
             Page::General => {
-                "外观 主题 深色 语言 开机 自启 字体 目录 导入 导出 配置 备份 theme language startup font directory import export"
+                "外观 主题 深色 语言 开机 自启 字体 目录 导入 导出 配置 备份 网络 代理 proxy network theme language startup font directory import export"
             }
             Page::Shortcuts => "按键 冲突 检测 shortcut hotkey",
             Page::Recognition => {
@@ -369,7 +378,7 @@ enum Field {
     RecordingPrefix,
     ExcludedApps,
     UpdateMirror,
-    UpdateProxy,
+    NetworkProxy,
 }
 
 impl Field {
@@ -379,7 +388,7 @@ impl Field {
             Field::RecordingPrefix => settings.recording_export.filename_prefix = value.to_owned(),
             Field::ExcludedApps => settings.clipboard.excluded_apps = excluded_apps(value),
             Field::UpdateMirror => settings.update_network.mirror = value.trim().to_owned(),
-            Field::UpdateProxy => settings.update_network.proxy = value.trim().to_owned(),
+            Field::NetworkProxy => settings.update_network.proxy = value.trim().to_owned(),
         }
     }
 }
@@ -419,7 +428,7 @@ struct SettingsView {
     numbers: Vec<(Number, Entity<InputState>)>,
     /// 下次渲染时把未聚焦的数字输入框同步为设置中的值（保存、修正或外部改动后）。
     sync_numbers: bool,
-    update_proxy: Entity<InputState>,
+    network_proxy: Entity<InputState>,
     /// 关于页的检查更新结果。
     /// 识别与翻译页：后台读取的语言与密钥状态、正在编辑的服务。
     recognition: recognition_page::RecognitionState,
@@ -493,7 +502,7 @@ impl SettingsView {
         let update_mirror = cx.new(|cx| {
             InputState::new(window, cx).placeholder(mirror_hint).default_value(settings.update_network.mirror.clone())
         });
-        let update_proxy = cx.new(|cx| {
+        let network_proxy = cx.new(|cx| {
             InputState::new(window, cx).placeholder(proxy_hint).default_value(settings.update_network.proxy.clone())
         });
         let log_search = {
@@ -528,7 +537,7 @@ impl SettingsView {
             (&recording_prefix, Field::RecordingPrefix),
             (&excluded, Field::ExcludedApps),
             (&update_mirror, Field::UpdateMirror),
-            (&update_proxy, Field::UpdateProxy),
+            (&network_proxy, Field::NetworkProxy),
         ] {
             subscriptions.push(cx.subscribe(
                 state,
@@ -557,7 +566,7 @@ impl SettingsView {
             update_mirror,
             numbers,
             sync_numbers: false,
-            update_proxy,
+            network_proxy,
             recognition: Default::default(),
             service_editor: None,
             managing_local: None,
@@ -1886,7 +1895,7 @@ impl Render for SettingsView {
                 ),
                 (&self.excluded, settings.clipboard.excluded_apps.join(", ")),
                 (&self.update_mirror, settings.update_network.mirror.clone()),
-                (&self.update_proxy, settings.update_network.proxy.clone()),
+                (&self.network_proxy, settings.update_network.proxy.clone()),
             ] {
                 state.update(cx, |state, cx| state.set_value(value, window, cx));
             }

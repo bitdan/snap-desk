@@ -147,10 +147,13 @@ fn is_visible(cx: &App) -> bool {
         })
 }
 
-/// 快捷键：展开时收起，否则展开；未开启暂存架时只记录。
+/// 快捷键与托盘：展开时收起，否则展开；未开启暂存架时提示去哪里开启。
 pub fn toggle(cx: &mut App) {
     if is_visible(cx) {
         hide(cx);
+    } else if settings(cx).is_some_and(|s| !s.enabled) && !crate::capture::active(cx) {
+        log::info!("event=gpui.shelf_disabled_hint");
+        crate::toast::shelf_disabled(cx);
     } else {
         show(cx, 0);
     }

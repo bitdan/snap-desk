@@ -16,6 +16,7 @@ pub mod history_store;
 pub mod i18n;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod network;
 pub mod paths;
 pub mod pins;
 pub mod platform;
