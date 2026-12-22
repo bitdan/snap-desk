@@ -269,7 +269,7 @@ pub(super) struct SwatchDrag(usize);
 pub(super) struct SwatchGhost(u32);
 impl Render for SwatchGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size(px(18.0)).rounded_full().border_2().border_color(rgb(active_fg())).bg(rgb(self.0))
+        crate::color_dot::color_dot(self.0, active_fg(), true)
     }
 }
 
@@ -290,18 +290,14 @@ pub(super) fn palette_group<T: 'static>(props: &ToolbarProps, host: &Host<T>, en
         .items_center()
         .gap(px(4.0))
         .child(div().flex_none().text_xs().text_color(rgb(muted())).child((props.text)("颜色")));
+    // 圆点含选中圈宽 20，间隔 2：每色共占 22，与 [`options_width`] 的估算一致。
+    let mut swatches = div().flex().flex_none().items_center().gap(px(2.0));
     for (index, color) in colors.iter().enumerate() {
         let current = e.style.color.eq_ignore_ascii_case(color);
         let value = hex_color(color);
         let tip = format!("{color} · {tip}");
-        let mut swatch = div()
+        let mut swatch = crate::color_dot::color_dot(value, active_fg(), current)
             .id(("annotation-color", index))
-            .size(px(18.0))
-            .flex_none()
-            .rounded_full()
-            .border_2()
-            .border_color(rgb(if current { active_fg() } else { border() }))
-            .bg(rgb(value))
             .cursor_pointer()
             .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone().into())).into());
         if enabled {
@@ -314,8 +310,9 @@ pub(super) fn palette_group<T: 'static>(props: &ToolbarProps, host: &Host<T>, en
                 }));
         }
         let swatch = on(swatch, Action::Style(StylePatch::Color(color.clone())), enabled, host);
-        group = group.child(on_right(swatch, Action::Ui(UiAction::RemoveColor(index)), enabled && removable, host));
+        swatches = swatches.child(on_right(swatch, Action::Ui(UiAction::RemoveColor(index)), enabled && removable, host));
     }
+    group = group.child(swatches);
     if props.can_pick {
         let pick = icon_button("annotation-pick", icons::PIPETTE, (props.text)("吸管：单击画面取色"), e.picking, !enabled).size(px(24.0));
         group = group.child(on(pick, Action::Ui(UiAction::Pick), enabled, host));
