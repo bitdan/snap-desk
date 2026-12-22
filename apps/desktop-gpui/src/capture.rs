@@ -318,12 +318,8 @@ fn begin(cx: &mut App, settings: &Settings, delay: Duration, purpose: Option<Rec
         return;
     }
     cx.default_global::<CaptureState>().starting = true;
-    // 截图识字、截图翻译，或“截图后动作”设为识字 / 翻译：框选完必然要识别，趁框选先加载引擎。
-    let recognizes = match purpose {
-        Some(mode) => mode != RecognitionMode::Qr,
-        None => !recording && matches!(settings.screenshot_after.as_str(), "ocr" | "translate"),
-    };
-    if recognizes {
+    // 截图识字、截图翻译：框选完必然要识别，趁框选先加载引擎。
+    if purpose.is_some_and(|mode| mode != RecognitionMode::Qr) {
         crate::recognition::prewarm(cx);
     }
     let include_cursor = settings.screenshot_cursor;
