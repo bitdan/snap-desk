@@ -43,7 +43,7 @@ lead: 全局快捷键可以在主界面“快捷键”页修改；窗口内的�
 | 单击尺寸标签 | 输入位置和尺寸、锁定比例、套用尺寸预设（<kbd>Enter</kbd> 应用，<kbd>Tab</kbd> 切换，<kbd>Esc</kbd> 放弃） |
 | <kbd>Esc</kbd> / 右键 | 逐级退出：取消正在画的图形 → 退出标注 → 清除选区 → 结束截图 |
 | 取色时 <kbd>C</kbd> | 复制当前颜色值 |
-| 取色时 <kbd>Shift</kbd> | 切换 HEX / RGB 格式 |
+| 取色时 <kbd>Shift</kbd> | 切换颜色格式（RGB / HEX / HSL / HSV / BGR） |
 | 取色时 <kbd>P</kbd> | 切换全局坐标 / 相对选区坐标 |
 
 ## 标注（截图与贴图通用） {#annotate}

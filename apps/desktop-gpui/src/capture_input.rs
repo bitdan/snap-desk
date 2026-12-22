@@ -611,7 +611,7 @@ impl Overlay {
         let only_shift = shift && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform;
         self.session.update(cx, |s, cx| {
             if only_shift && s.picking() && s.drag.is_none() {
-                s.picker.hex = !s.picker.hex;
+                s.picker.format = s.picker.format.next();
                 s.picker.copied = false;
                 cx.notify();
             }
