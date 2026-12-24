@@ -239,6 +239,7 @@ fn recording_pipeline_publishes_video_without_ui_shell() {
     let mut config = RecorderConfig::for_region(region);
     config.source = CaptureSource::SelectedMonitor;
     config.fps = 30;
+    config.polish = true;
     #[cfg(windows)]
     let _dpi = crate::capture::PhysicalDpi::enter().unwrap();
     let monitor = xcap::Monitor::all()
@@ -277,10 +278,25 @@ fn recording_pipeline_publishes_video_without_ui_shell() {
     );
     std::thread::sleep(Duration::from_millis(1500));
     assert!(host.0.request_stop(false));
+    // 界面看到终态就决定要不要打开编辑窗口，所以在终态出现的那一刻检查轨道，不等流水线线程结束。
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let view = loop {
+        let view = host.0.current().unwrap().unwrap();
+        if !view.phase.active() {
+            break view;
+        }
+        assert!(std::time::Instant::now() < deadline, "录屏没有在限时内收尾");
+        std::thread::yield_now();
+    };
+    let tracks_ready = view.path.as_ref().is_some_and(|path| {
+        let video = std::path::Path::new(path);
+        [sidecar::Kind::Cursor, sidecar::Kind::Input].into_iter().all(|kind| sidecar::read_path(video, kind).exists())
+    });
     worker.join().unwrap();
-    let view = host.0.current().unwrap().unwrap();
     assert_eq!(view.phase, Phase::Completed, "{}", view.message);
     let path = std::path::PathBuf::from(view.path.unwrap());
+    sidecar::remove(&path);
+    assert!(tracks_ready, "状态变为已完成时，光标与输入轨道必须已经写好");
     assert!(path.starts_with(root.path()));
     assert!(std::fs::metadata(&path).unwrap().len() > 1000);
     assert!(view.frames > 0);

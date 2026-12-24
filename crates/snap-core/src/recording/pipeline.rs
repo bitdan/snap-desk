@@ -471,8 +471,24 @@ pub fn collect(
     };
     host.release_annotations(id);
     let mut message = String::new();
-    // 成品路径与冻结后的时间轴，用于把光标样本投影到媒体时间。
-    let mut published: Option<(String, timeline::Timeline)> = None;
+    // 编辑数据先于终态写好：界面看到“已完成”就检查光标轨道，决定是否打开编辑窗口，晚写会让窗口不出现。
+    // 写文件时不持有状态锁；用冻结后的时间轴把光标样本投影到媒体时间。
+    if let Ok(path) = &result {
+        let clock = state.0.lock().ok().and_then(|mut guard| {
+            guard.as_mut().filter(|s| s.view.id == id).map(|s| {
+                s.freeze();
+                s.timeline.clone()
+            })
+        });
+        if let Some(clock) = clock {
+            if config.polish {
+                write_input_track(id, &config, origin, &inputs, path, &clock);
+            }
+            if let Some(collected) = cursor {
+                write_cursor_track(id, &config, origin, collected, path, &clock);
+            }
+        }
+    }
     if let Ok(mut guard) = state.0.lock() {
         if let Some(s) = guard.as_mut().filter(|s| s.view.id == id) {
             s.freeze();
@@ -528,22 +544,11 @@ pub fn collect(
                 st.gpu_readback_bytes as f64 / 1_048_576.0, st.cpu_frame_copy_bytes as f64 / 1_048_576.0,
                 st.peak_memory_bytes as f64 / 1_048_576.0);
             message = text.clone();
-            if let (Phase::Completed, Some(path)) = (phase, path.as_ref()) {
-                published = Some((path.clone(), s.timeline.clone()));
-            }
             s.view.phase = phase;
             s.view.message = text;
             s.view.path = path;
             s.view.revision += 1;
         }
-    }
-    if let Some((path, clock)) = &published {
-        if config.polish {
-            write_input_track(id, &config, origin, &inputs, path, clock);
-        }
-    }
-    if let (Some(collected), Some((path, clock))) = (cursor, published) {
-        write_cursor_track(id, &config, origin, collected, &path, &clock);
     }
     host.changed();
     // 成功后直接保留已经发布的成品；外壳收起录制交互窗口并发布结果消息。
