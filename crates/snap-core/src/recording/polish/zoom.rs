@@ -1,9 +1,11 @@
 //! 自动缩放：只用明确的点击与拖动生成缩放区间，不靠停留时间猜测。
 //!
-//! 规则参考 Recordly 的思路（只借鉴参数量级，不含其代码）：按时间把点击分组——下一次按下距上一次松开不超过
+//! 开启“跟随光标”时（见 [`following`]），点击只决定何时推近：间隔不长就一直保持推近，倍率固定为设定值，
+//! 不因为点击分散而降低；片段内对准哪里由分镜头决定（见 `shots`）。
+//!
+//! 关闭跟随时镜头在片段内不动，只能用一个焦点装下所有点击（见 [`fixed`]）。规则参考 Recordly 的思路（只借鉴参数量级，不含其代码）：按时间把点击分组——下一次按下距上一次松开不超过
 //! [`GROUP_GAP_MS`] 就算同一组，不按位置拆分；组前留 0.5 秒推近、组后留 1 秒停留，片段至少 2 秒，
-//! 相邻片段相隔不足 1.5 秒时合并。一组只有一个焦点（点击外接框中心），镜头在片段内只靠“跟随”缓慢修正，
-//! 不会因为点到画面另一侧就首尾相接地来回平移。
+//! 相邻片段相隔不足 1.5 秒时合并。一组只有一个焦点（点击外接框中心）。
 //!
 //! 倍率按“全屏等效”理解：Recordly 默认录整个屏幕，而 Snap Desk 常录一个窗口或小区域，同样 1.8× 在小区域上
 //! 看到的界面范围小得多。因此推近幅度按画面短边取对数衰减：短边不超过 480 像素不缩放，到 1080 像素（全屏）
@@ -29,6 +31,10 @@ const FULL_SHORT_SIDE: f64 = 1080.0;
 const NO_ZOOM_SHORT_SIDE: f64 = 480.0;
 /// 录制结束前这段时间内的按下不生成缩放：来不及推近，而且多半是点“停止”。
 const TAIL_MS: f64 = 1000.0;
+/// 跟随时：点击前这么久开始推近（推近约一秒到位），松开后停留这么久，两段间隔不足这么久就保持推近。
+const FOLLOW_LEAD_MS: f64 = 900.0;
+const FOLLOW_HOLD_MS: f64 = 1700.0;
+const FOLLOW_MERGE_GAP_MS: f64 = 2000.0;
 
 /// 设定倍率在这个画面尺寸上的实际倍率：录制区域越小推得越少，按短边对数过渡。
 pub fn effective_scale(max_scale: f64, size: (f64, f64)) -> f64 {
@@ -46,6 +52,10 @@ pub struct Region {
     pub end_ms: f64,
     pub focus: (f64, f64),
     pub scale: f64,
+    /// 自动生成且没有手动改过焦点：跟随光标时按分镜头移动。手动选的焦点与旧版保存的片段为 false，
+    /// 镜头对准焦点，光标贴边才跟过去。
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// 一次按下到松开：时间与经过的范围。
@@ -69,6 +79,9 @@ impl Bounds {
     fn add(&mut self, x: f64, y: f64) {
         self.min = (self.min.0.min(x), self.min.1.min(y));
         self.max = (self.max.0.max(x), self.max.1.max(y));
+    }
+    fn center(self) -> (f64, f64) {
+        ((self.min.0 + self.max.0) / 2.0, (self.min.1 + self.max.1) / 2.0)
     }
     fn union(self, other: Bounds) -> Self {
         let mut out = self;
@@ -134,17 +147,39 @@ pub fn normalize(regions: &mut Vec<Region>, size: (f64, f64), duration_ms: f64) 
     regions.retain(|r| r.end_ms - r.start_ms >= MIN_EDITED_MS);
 }
 
-/// 由光标轨道生成缩放区间（按时间排序、互不重叠）。`max_scale` 为全屏等效的倍率上限（≥ 1）。
-pub fn suggest(track: &Track, max_scale: f64) -> Vec<Region> {
+/// 由光标轨道生成缩放区间（按时间排序、互不重叠）。`max_scale` 为全屏等效的倍率上限（≥ 1），
+/// `follow` 为是否跟随光标。
+pub fn suggest(track: &Track, max_scale: f64, follow: bool) -> Vec<Region> {
     let size = (f64::from(track.width), f64::from(track.height));
     let top = effective_scale(max_scale, size);
     if top < MIN_SCALE {
-        return Vec::new();
+        Vec::new()
+    } else if follow {
+        following(track, top)
+    } else {
+        fixed(track, size, top)
     }
+}
+
+/// 跟随光标的片段：倍率固定；焦点取第一次点击的位置，供聚光与时间轴上手动调整时作起点。
+fn following(track: &Track, scale: f64) -> Vec<Region> {
+    let end = track.records.last().map_or(0.0, |r| f64::from(r.t_ms));
+    let mut regions: Vec<Region> = Vec::new();
+    for item in interactions(track) {
+        let (start_ms, end_ms) = ((item.press - FOLLOW_LEAD_MS).max(0.0), (item.release + FOLLOW_HOLD_MS).min(end));
+        match regions.last_mut() {
+            Some(previous) if start_ms - previous.end_ms <= FOLLOW_MERGE_GAP_MS => previous.end_ms = previous.end_ms.max(end_ms),
+            _ => regions.push(Region { start_ms, end_ms, focus: item.bounds.center(), scale, auto: true }),
+        }
+    }
+    regions
+}
+
+/// 镜头不动的片段：一个焦点装下整组点击。
+fn fixed(track: &Track, size: (f64, f64), top: f64) -> Vec<Region> {
     let region_for = |start: f64, end: f64, bounds: Bounds| {
         let extent = ((bounds.max.0 - bounds.min.0).max(1.0), (bounds.max.1 - bounds.min.1).max(1.0));
         let scale = (FILL * size.0 / extent.0).min(FILL * size.1 / extent.1).clamp(MIN_SCALE, top);
-        let focus = ((bounds.min.0 + bounds.max.0) / 2.0, (bounds.min.1 + bounds.max.1) / 2.0);
         let (mut start, mut end) = (start - LEAD_MS, end + HOLD_MS);
         // 太短就以操作为中心向两侧补足。
         if end - start < MIN_DURATION_MS {
@@ -154,7 +189,7 @@ pub fn suggest(track: &Track, max_scale: f64) -> Vec<Region> {
         if start < 0.0 {
             (start, end) = (0.0, end - start);
         }
-        Region { start_ms: start, end_ms: end, focus, scale }
+        Region { start_ms: start, end_ms: end, focus: bounds.center(), scale, auto: true }
     };
     // 只按时间分组：位置不同也不拆，避免镜头在两处之间来回平移。
     let mut groups: Vec<(f64, f64, Bounds)> = Vec::new();
@@ -206,9 +241,30 @@ mod tests {
     }
 
     #[test]
+    fn following_keeps_the_set_scale_and_stays_zoomed_between_clicks() {
+        // 左上、右下相隔 4 秒点击：倍率不降低，也不在中间拉远；10 秒后的点击另起一段。
+        let t = track(&[
+            (2000, 100, 100, 1),
+            (2050, 100, 100, 0),
+            (6000, 1800, 1000, 1),
+            (6050, 1800, 1000, 0),
+            (16_000, 900, 500, 1),
+            (16_050, 900, 500, 0),
+            (17_400, 0, 0, 0),
+        ]);
+        let regions = suggest(&t, 1.8, true);
+        let spans: Vec<_> = regions.iter().map(|r| (r.start_ms, r.end_ms, r.scale, r.auto)).collect();
+        assert_eq!(spans, [(1100.0, 7750.0, 1.8, true), (15_100.0, 17_400.0, 1.8, true)], "结尾不超出录像");
+        assert_eq!(regions[0].focus, (100.0, 100.0));
+        assert!(suggest(&sized_track((300, 200), &[(1000, 100, 100, 1), (1050, 100, 100, 0), (9000, 0, 0, 0)]), 1.8, true).is_empty());
+        let saved: Region = serde_json::from_str(r#"{"startMs":0,"endMs":1000,"focus":[1,2],"scale":2}"#).unwrap();
+        assert!(!saved.auto, "旧版保存的片段按手动片段处理");
+    }
+
+    #[test]
     fn clicks_close_together_form_one_region_with_lead_and_hold() {
         let t = track(&[(1000, 100, 100, 1), (1050, 100, 100, 0), (3000, 200, 150, 1), (3050, 200, 150, 0), (20_000, 0, 0, 0)]);
-        let regions = suggest(&t, 2.5);
+        let regions = suggest(&t, 2.5, false);
         assert_eq!(regions.len(), 1);
         let r = regions[0];
         assert_eq!((r.start_ms, r.end_ms), (500.0, 4050.0));
@@ -228,7 +284,7 @@ mod tests {
             (3050, 120, 110, 0),
             (20_000, 0, 0, 0),
         ]);
-        let regions = suggest(&t, 2.0);
+        let regions = suggest(&t, 2.0, false);
         assert_eq!(regions.len(), 1, "{regions:?}");
         assert_eq!((regions[0].start_ms, regions[0].end_ms), (500.0, 4050.0));
         assert_eq!(regions[0].focus, (950.0, 550.0));
@@ -246,7 +302,7 @@ mod tests {
             (8300, 1700, 260, 0),
             (20_000, 0, 0, 0),
         ]);
-        let regions = suggest(&t, 2.5);
+        let regions = suggest(&t, 2.5, false);
         assert_eq!(regions.len(), 2);
         // 单击只有 1.6 秒，以操作为中心补足到 2 秒。
         assert_eq!((regions[0].start_ms, regions[0].end_ms), (300.0, 2300.0));
@@ -259,12 +315,12 @@ mod tests {
     fn nearby_regions_merge_and_respect_minimum_duration() {
         // 两组间隔 2.6 秒（超过分组间隔），区间之间不足 1.5 秒：合并为一段。
         let t = track(&[(1000, 100, 100, 1), (1010, 100, 100, 0), (3610, 120, 100, 1), (3620, 120, 100, 0), (20_000, 0, 0, 0)]);
-        let regions = suggest(&t, 2.0);
+        let regions = suggest(&t, 2.0, false);
         assert_eq!(regions.len(), 1);
         assert_eq!((regions[0].start_ms, regions[0].end_ms), (500.0, 4620.0));
-        let single = suggest(&track(&[(100, 10, 10, 1), (110, 10, 10, 0), (20_000, 0, 0, 0)]), 2.0);
+        let single = suggest(&track(&[(100, 10, 10, 1), (110, 10, 10, 0), (20_000, 0, 0, 0)]), 2.0, false);
         assert_eq!((single[0].start_ms, single[0].end_ms), (0.0, MIN_DURATION_MS), "开头处向后补足");
-        assert!(suggest(&track(&[(0, 1, 1, 0), (500, 2, 2, 0)]), 2.0).is_empty(), "没有点击就不缩放");
+        assert!(suggest(&track(&[(0, 1, 1, 0), (500, 2, 2, 0)]), 2.0, false).is_empty(), "没有点击就不缩放");
     }
 
     #[test]
@@ -276,14 +332,14 @@ mod tests {
         assert!(effective_scale(1.8, (800.0, 600.0)) < effective_scale(1.8, (1115.0, 729.0)));
         assert_eq!(effective_scale(1.8, (640.0, 480.0)), 1.0);
         let click = [(1000, 100, 100, 1), (1050, 100, 100, 0), (20_000, 0, 0, 0)];
-        let regions = suggest(&sized_track((1115, 729), &click), 1.8);
+        let regions = suggest(&sized_track((1115, 729), &click), 1.8, false);
         assert!((regions[0].scale - effective_scale(1.8, (1115.0, 729.0))).abs() < 1e-9);
-        assert!(suggest(&sized_track((300, 200), &click), 1.5).is_empty());
+        assert!(suggest(&sized_track((300, 200), &click), 1.5, false).is_empty());
     }
 
     #[test]
     fn normalize_sorts_trims_overlaps_and_drops_invalid_or_tiny_regions() {
-        let region = |start_ms, end_ms| Region { start_ms, end_ms, focus: (50.0, 50.0), scale: 2.0 };
+        let region = |start_ms, end_ms| Region { start_ms, end_ms, focus: (50.0, 50.0), scale: 2.0, auto: false };
         let mut regions = vec![
             region(3000.0, 5000.0),
             region(1000.0, 3500.0),
@@ -310,7 +366,7 @@ mod tests {
             (9500, 400, 300, 1),
             (9600, 400, 300, 1),
         ]);
-        let regions = suggest(&t, 2.0);
+        let regions = suggest(&t, 2.0, false);
         assert_eq!(regions.len(), 1);
         assert_eq!((regions[0].start_ms, regions[0].end_ms, regions[0].focus), (275.0, 2275.0, (100.0, 100.0)));
     }

@@ -9,6 +9,7 @@ pub mod cursor;
 mod gpu;
 pub mod playback;
 pub mod scrub;
+pub mod shots;
 pub mod zoom;
 
 use super::{
@@ -298,7 +299,7 @@ impl Params {
                 zoom::normalize(&mut regions, (f64::from(track.width), f64::from(track.height)), duration_ms);
                 regions
             }
-            None => zoom::suggest(track, self.zoom_scale),
+            None => zoom::suggest(track, self.zoom_scale, self.follow),
         }
     }
 }
@@ -309,6 +310,8 @@ pub struct Renderer<'a> {
     params: Params,
     track: &'a Track,
     regions: Vec<zoom::Region>,
+    /// 与 `regions` 一一对应的分镜头；手动片段、关闭跟随时为空。
+    shots: Vec<Vec<shots::Shot>>,
     composer: compose::Composer,
     sampler: cursor::Sampler<'a>,
     camera: camera::Camera,
@@ -409,10 +412,16 @@ impl<'a> Renderer<'a> {
     fn with_composer(track: &'a Track, params: &Params, composer: compose::Composer) -> Self {
         let size = (track.width, track.height);
         let end = track.records.last().map_or(f64::MAX, |r| f64::from(r.t_ms));
+        let regions = params.zoom_regions(track, end.max(1.0));
+        let shots = regions
+            .iter()
+            .map(|region| if params.follow && region.auto { shots::plan(track, region) } else { Vec::new() })
+            .collect();
         Self {
             params: params.clone(),
             track,
-            regions: params.zoom_regions(track, end.max(1.0)),
+            regions,
+            shots,
             composer,
             sampler: cursor::Sampler::new(track),
             camera: camera::Camera::with_speed(size.0, size.1, params.zoom_speed),
@@ -437,7 +446,7 @@ impl<'a> Renderer<'a> {
         let spotlight_mode = self.params.emphasis == Emphasis::Spotlight;
         // 聚光模式镜头不动；片段只决定何时照亮、照多大。
         let camera_regions: &[zoom::Region] = if spotlight_mode { &[] } else { &self.regions };
-        let view = self.camera.advance(t_ms, camera_regions, state.map(|_| smoothed), self.params.follow);
+        let view = self.camera.advance(t_ms, camera_regions, &self.shots, state.map(|_| smoothed), self.params.follow);
         let spotlight = spotlight_mode.then(|| {
             let active = self.regions.iter().find(|r| (r.start_ms..r.end_ms).contains(&t_ms));
             if let Some(region) = active {
@@ -2014,7 +2023,7 @@ mod tests {
         let legacy = dir.path().join("录屏.polish.json");
         std::fs::write(&legacy, r#"{"zoomScale": 2.0}"#).unwrap();
         assert_eq!(Params::load(&video).zoom_scale, 2.0);
-        let edited = vec![zoom::Region { start_ms: 100.0, end_ms: 900.0, focus: (10.0, 20.0), scale: 2.5 }];
+        let edited = vec![zoom::Region { start_ms: 100.0, end_ms: 900.0, focus: (10.0, 20.0), scale: 2.5, auto: false }];
         let custom = Params { zoom_scale: 2.5, background: Background::Solid([1, 2, 3]), ripple: false, regions: Some(edited), ..Params::default() };
         custom.save(&video).unwrap();
         assert!(!legacy.exists(), "保存后旧文件删除");
