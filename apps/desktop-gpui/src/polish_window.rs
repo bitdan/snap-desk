@@ -271,7 +271,9 @@ impl PolishWindow {
             cx.notify();
             return;
         }
-        let zoom_changed = (before.zoom, before.zoom_scale, &before.regions) != (self.params.zoom, self.params.zoom_scale, &self.params.regions);
+        // 是否跟随光标决定自动片段怎么划分（见 `zoom::suggest`）。
+        let zoom_key = |p: &Params| (p.zoom, p.zoom_scale, p.follow, p.regions.clone());
+        let zoom_changed = zoom_key(&before) != zoom_key(&self.params);
         if self.playing.is_some() {
             // 播放中：时段可能变了，先刷新概要，再从当前时刻按新设置重新播放。
             if zoom_changed {
@@ -578,6 +580,8 @@ impl PolishWindow {
         let half = |extent: f64| extent / region.scale.max(1.0) / 2.0;
         let x = fraction(position.x - rect.origin.x, rect.size.width) * source.0;
         let y = fraction(position.y - rect.origin.y, rect.size.height) * source.1;
+        // 手动选了位置，这一段不再按光标自动分镜头。
+        region.auto = false;
         region.focus = (x.clamp(half(source.0), source.0 - half(source.0)), y.clamp(half(source.1), source.1 - half(source.1)));
         cx.notify();
     }
@@ -628,7 +632,7 @@ impl PolishWindow {
         self.edit_regions(cx, |regions, _| {
             // 与已有片段重叠时让出位置：从当前片段结束处开始。
             let start = regions.iter().find(|r| (r.start_ms..r.end_ms).contains(&time)).map_or(time, |r| r.end_ms);
-            regions.push(Region { start_ms: start, end_ms: start + 2000.0, focus, scale });
+            regions.push(Region { start_ms: start, end_ms: start + 2000.0, focus, scale, auto: false });
         });
     }
 
@@ -637,6 +641,7 @@ impl PolishWindow {
         self.edit_regions(cx, |regions, selected| {
             if let Some(region) = selected.and_then(|i| regions.get_mut(i)) {
                 region.focus = focus;
+                region.auto = false;
             }
         });
     }
