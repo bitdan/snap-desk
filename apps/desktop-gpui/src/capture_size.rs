@@ -74,7 +74,8 @@ pub(super) fn size_panel_origin(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::size_panel_origin;
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn size_panel_avoids_a_toolbar_dragged_to_the_top_of_a_fullscreen_selection() {
