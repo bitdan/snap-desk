@@ -804,41 +804,36 @@ impl Render for Panel {
                 {
                     let text = self.draft.read(cx).value().to_string();
                     let filled = !text.trim().is_empty() && self.busy.is_none();
-                    let stats = format!(
-                        "{}{}",
-                        self.t("{0} 行 · {1} 字")
-                            .replace(
-                                "{0}",
-                                &text
-                                    .lines()
-                                    .filter(|l| !l.trim().is_empty())
-                                    .count()
-                                    .to_string()
-                            )
-                            .replace(
-                                "{1}",
-                                &text
-                                    .chars()
-                                    .filter(|c| !c.is_whitespace())
-                                    .count()
-                                    .to_string()
-                            ),
-                        self.ocr
-                            .as_ref()
-                            .map(|r| format!(" · {}", r.provider))
-                            .unwrap_or_default()
-                    );
+                    let stats = self.t("{0} 行 · {1} 字")
+                        .replace("{0}", &text.lines().filter(|l| !l.trim().is_empty()).count().to_string())
+                        .replace("{1}", &text.chars().filter(|c| !c.is_whitespace()).count().to_string());
+                    let engine = self.ocr.as_ref().filter(|_| self.busy.is_none()).map(|result| {
+                        use recognition::ocr::APPLE_VISION_ENGINE;
+
+                        let actual = match result.provider.as_str() {
+                            APPLE_VISION_ENGINE => "Apple Vision",
+                            "windows-media" => "Windows.Media.Ocr",
+                            provider => provider,
+                        };
+                        match result.selected_engine {
+                            Some(APPLE_VISION_ENGINE) => format!("{} ({actual})", self.t("macOS 系统 OCR")),
+                            Some("windows-media") => format!("{} ({actual})", self.t("Windows 系统 OCR")),
+                            _ => actual.to_owned(),
+                        }
+                    });
                     footer = footer
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .flex()
+                                .flex_col()
                                 .text_xs()
                                 .text_color(rgb(c.muted))
                                 .child(
                                     message(self)
-                                        .unwrap_or_else(|| div().child(stats).into_any_element()),
-                                ),
+                                        .unwrap_or_else(|| div().truncate().child(stats).into_any_element()),
+                                )
+                                .children(engine.map(|label| div().truncate().child(label))),
                         )
                         .child(div().flex_1())
                         .child(pin)

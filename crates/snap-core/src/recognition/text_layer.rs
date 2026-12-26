@@ -420,6 +420,7 @@ mod tests {
         OcrResult {
             request_id: String::new(),
             provider: "test".into(),
+            selected_engine: None,
             image_width: width,
             image_height: height,
             full_text: String::new(),

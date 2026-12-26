@@ -315,8 +315,9 @@ impl Panel {
                 match result {
                     Ok(result) => {
                         log::info!(
-                            "event=gpui.ocr_finished provider={} lines={} elapsed_ms={}",
+                            "event=gpui.ocr_finished provider={} op={} lines={} elapsed_ms={}",
                             result.provider,
+                            result.request_id,
                             result.lines.len(),
                             result.elapsed_ms
                         );
@@ -433,5 +434,39 @@ impl Panel {
                 window.remove_window();
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use image::RgbaImage;
+    use snap_core::{
+        recognition::{self, Engines},
+        settings::Settings,
+    };
+
+    #[test]
+    fn system_ocr_returns_its_input_error() {
+        let mut settings = Settings::default();
+        settings.ocr.provider = recognition::ocr_config::SYSTEM_OCR_SELECTION.into();
+        let result = recognition::recognize(&RgbaImage::new(0, 1), &settings, &Engines::default());
+        assert_eq!(result.unwrap_err(), "OCR 选区不能为空。");
+    }
+
+    /// 需要本机 Vision 和系统字体；桌面目标已链接 Vision 框架。
+    #[test]
+    #[ignore]
+    fn saved_system_ocr_selection_runs_apple_vision() {
+        let mut settings = Settings::default();
+        // 读入旧版保存的值，经过与截图和 CLI 相同的引擎调度入口。
+        settings.ocr = serde_json::from_str(r#"{"provider":"windows-media"}"#).unwrap();
+        let font = snap_core::pins::text::font_bytes(None).unwrap();
+        let image = snap_core::text_image::render("Snap Desk 2026", &font, 640, 16_000_000).unwrap();
+        let result = recognition::recognize(&image, &settings, &Engines::default()).unwrap();
+        assert!(result.full_text.contains("2026"));
+        assert!(result.lines.iter().any(|line| line.polygon.is_some()));
+        let json = serde_json::to_value(result).unwrap();
+        assert_eq!(json["selectedEngine"], "apple-vision");
+        assert_eq!(json["provider"], "apple-vision");
     }
 }

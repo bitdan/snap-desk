@@ -145,6 +145,7 @@ fn recognize_inner(image: &image::RgbaImage, service: &RecognitionService, op: u
     Ok(OcrResult {
         request_id: format!("ocr-{op}"),
         provider: service.protocol.clone(),
+        selected_engine: None,
         image_width: image.width(),
         image_height: image.height(),
         full_text: text,

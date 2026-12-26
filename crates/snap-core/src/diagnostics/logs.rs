@@ -382,9 +382,10 @@ pub fn sanitize(line: &str, commands: &[&str]) -> Option<Entry> {
                 }),
             "provider" => ["local", "cloud"].contains(&value),
             // 引擎只允许固定协议标识，不记录服务名称、地址、凭据或任意模型文字。
-            "engine" if module == Module::Ocr => [
+            "engine" | "selected_engine" if module == Module::Ocr => [
                 "local-ppocr",
                 "windows-media",
+                crate::recognition::ocr::APPLE_VISION_ENGINE,
                 "wechat-ocr",
                 "ocr-space",
                 "paddle-ocr",
@@ -508,6 +509,7 @@ mod tests {
         for engine in [
             "local-ppocr",
             "windows-media",
+            "apple-vision",
             "wechat-ocr",
             "ocr-space",
             "paddle-ocr",
@@ -521,6 +523,24 @@ mod tests {
                 format!("event=ocr.finished op=ocr-1 engine={engine}")
             );
         }
+        let vision = format!(
+            "{prefix} event=ocr.finished module=ocr selected_engine=apple-vision engine=apple-vision op=ocr-7 text=private"
+        );
+        assert_eq!(
+            check(&vision).unwrap().message,
+            "event=ocr.finished selected_engine=apple-vision engine=apple-vision op=ocr-7"
+        );
+        let failed = format!(
+            "{prefix} event=ocr.failed module=ocr selected_engine=apple-vision op=ocr-8 code=OCR_SYSTEM_FAILED message=private"
+        );
+        assert_eq!(
+            check(&failed).unwrap().message,
+            "event=ocr.failed selected_engine=apple-vision op=ocr-8 code=OCR_SYSTEM_FAILED"
+        );
+        let invalid = format!(
+            "{prefix} event=ocr.finished module=ocr engine=apple-vision selected_engine=private"
+        );
+        assert_eq!(check(&invalid).unwrap().message, "event=ocr.finished engine=apple-vision");
         for engine in ["local-ctranslate2", "online-llm", "deepl", "azure-translator"] {
             for event in [
                 "translation.started",
