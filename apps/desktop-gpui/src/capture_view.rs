@@ -973,7 +973,7 @@ impl Render for Overlay {
         } else {
             (trailing, None)
         };
-        let tools = annotate::tool_row(&props, leading, inline);
+        let tools = annotate::tool_row(&props, leading, inline, &host);
         let tools = if rows.wrap_tools {
             tools
                 .w(available)
