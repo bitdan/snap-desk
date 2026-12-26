@@ -439,7 +439,11 @@ impl Panel {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
+    use image::RgbaImage;
+    use snap_core::{
+        recognition::{self, Engines},
+        settings::Settings,
+    };
 
     #[test]
     fn system_ocr_returns_its_input_error() {
