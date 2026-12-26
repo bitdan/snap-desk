@@ -220,12 +220,19 @@ impl Shell {
                 crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn();
             }
         }
+        self.apply_runtime_settings(next);
+        log::info!("event=gpui.settings_saved registered={}", self.registered.len());
+        Ok(self.settings.clone())
+    }
+
+    /// 普通保存和导入都在设置事务成功后同步运行时状态。
+    fn apply_runtime_settings(&mut self, next: Settings) {
+        let language = (self.settings.appearance.language != next.appearance.language)
+            .then(|| next.appearance.language.clone());
         self.bindings = bindings(&next);
         self.settings = next;
         snap_core::network::set_proxy(&self.settings.update_network.proxy);
-        self.tray.set_checked(self.settings.shortcuts_enabled);
-        log::info!("event=gpui.settings_saved registered={}", self.registered.len());
-        Ok(self.settings.clone())
+        self.tray.update(language, self.settings.shortcuts_enabled);
     }
 
     /// 托盘“启用全局快捷键”：注册结果与磁盘写入是一笔事务。
@@ -254,7 +261,7 @@ impl Shell {
             Err(error) => crate::logging::event("gpui.shortcuts_toggle_failed").message(&error).error(),
         }
         // 原生勾选菜单点击时已自行切换外观；以实际生效的设置为准纠正。
-        self.tray.set_checked(self.settings.shortcuts_enabled);
+        self.tray.update(None, self.settings.shortcuts_enabled);
     }
 }
 
@@ -438,10 +445,7 @@ pub fn import_backup(cx: &mut App, mut backup: snap_core::settings::backup::Back
                 if let Some(warning) = warning {
                     crate::logging::event("gpui.shortcuts_unavailable").message(&warning).warn();
                 }
-                shell.bindings = bindings(&next);
-                shell.settings = next.clone();
-                snap_core::network::set_proxy(&next.update_network.proxy);
-                shell.tray.set_checked(next.shortcuts_enabled);
+                shell.apply_runtime_settings(next.clone());
                 Ok(())
             }
             Err(error) => {
@@ -649,58 +653,82 @@ pub fn run_action(cx: &mut App, action: ShortcutAction, source: &str) {
     }
 }
 
-/// 托盘图标（32×32，与安装包同一张）。
-/// 创建托盘图标与菜单，返回托盘和“启用全局快捷键”勾选项。必须在托盘所属的线程调用：
-/// Windows/macOS 是 GPUI 主线程，Linux 是 GTK 线程。
-fn build_tray(language: &settings::Language, checked: bool, icon: tray_icon::Icon) -> Result<(TrayIcon, CheckMenuItem), String> {
-    let text = |message: &'static str| snap_core::i18n::for_language(language, message).to_owned();
+const TRAY_SHORTCUTS_LABEL: &str = "启用全局快捷键";
+const TRAY_TOOLTIP: &str = "Snap Desk · 截图工具";
+
+/// 保留菜单项句柄，切换语言时只改文案，沿用原有图标、菜单项 ID 和事件绑定。
+struct TrayState {
+    icon: TrayIcon,
+    labels: Vec<(MenuItem, &'static str)>,
+    shortcuts_item: CheckMenuItem,
+}
+
+impl TrayState {
+    fn update(&self, language: Option<settings::Language>, checked: bool) {
+        if let Some(language) = language {
+            let text = |key: &'static str| snap_core::i18n::for_language(&language, key);
+            for (item, key) in &self.labels {
+                item.set_text(text(key));
+            }
+            self.shortcuts_item.set_text(text(TRAY_SHORTCUTS_LABEL));
+            let _ = self.icon.set_tooltip(Some(text(TRAY_TOOLTIP)));
+        }
+        self.shortcuts_item.set_checked(checked);
+    }
+}
+
+/// 必须在托盘所属的线程创建和访问原生菜单（Windows/macOS 为 GPUI 主线程，Linux 为 GTK 线程）。
+fn build_tray(
+    language: &settings::Language,
+    checked: bool,
+    icon: tray_icon::Icon,
+) -> Result<TrayState, String> {
+    let text = |key: &'static str| snap_core::i18n::for_language(language, key);
     let menu = Menu::new();
+    let mut labels = Vec::new();
+    let mut append = |id: &'static str, key: &'static str| -> Result<(), String> {
+        let item = MenuItem::with_id(id, text(key), true, None);
+        menu.append(&item).map_err(|e| e.to_string())?;
+        labels.push((item, key));
+        Ok(())
+    };
     for (id, label, _) in ACTIONS {
-        menu.append(&MenuItem::with_id(id, text(label), true, None))
-            .map_err(|e| e.to_string())?;
+        append(id, label)?;
         if id == "pin" {
-            menu.append(&MenuItem::with_id(PIN_RESTORE_ID, text("恢复关闭的贴图"), true, None))
-                .map_err(|e| e.to_string())?;
-            menu.append(&MenuItem::with_id(PIN_TOGGLE_ID, text("显示 / 隐藏所有贴图"), true, None))
-                .map_err(|e| e.to_string())?;
+            append(PIN_RESTORE_ID, "恢复关闭的贴图")?;
+            append(PIN_TOGGLE_ID, "显示 / 隐藏所有贴图")?;
         }
     }
-    let shortcuts_item = CheckMenuItem::with_id(SHORTCUTS_ID, text("启用全局快捷键"), true, checked, None);
-    // 托盘菜单：五个动作（贴图后接“恢复关闭的贴图”“显示 / 隐藏所有贴图”）、打开主界面（设置窗口）、全局快捷键开关、重启、退出。
-    menu.append_items(&[
-        &MenuItem::with_id(SETTINGS_ID, text("打开 Snap Desk"), true, None),
-        &shortcuts_item,
-        &MenuItem::with_id(RESTART_ID, text("重启"), true, None),
-        &MenuItem::with_id(QUIT_ID, text("退出"), true, None),
-    ])
-    .map_err(|e| e.to_string())?;
-    let tray = TrayIconBuilder::new()
+    append(SETTINGS_ID, "打开 Snap Desk")?;
+    let shortcuts_item = CheckMenuItem::with_id(
+        SHORTCUTS_ID,
+        text(TRAY_SHORTCUTS_LABEL),
+        true,
+        checked,
+        None,
+    );
+    menu.append(&shortcuts_item).map_err(|e| e.to_string())?;
+    append(RESTART_ID, "重启")?;
+    append(QUIT_ID, "退出")?;
+    let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         // 左键单击截图，右键弹菜单。
         .with_menu_on_left_click(false)
-        .with_tooltip(text("Snap Desk · 截图工具"))
+        .with_tooltip(text(TRAY_TOOLTIP))
         .with_icon(icon)
         .build()
         .map_err(|e| e.to_string())?;
-    Ok((tray, shortcuts_item))
+    Ok(TrayState { icon, labels, shortcuts_item })
 }
 
 /// Windows/macOS：托盘依赖创建线程的消息循环，直接在 GPUI 主线程创建并持有。
 #[cfg(not(target_os = "linux"))]
-struct Tray {
-    shortcuts_item: CheckMenuItem,
-    _icon: TrayIcon,
-}
+type Tray = TrayState;
 
 #[cfg(not(target_os = "linux"))]
-impl Tray {
+impl TrayState {
     fn start(language: settings::Language, checked: bool) -> Result<Self, String> {
-        let (icon, shortcuts_item) = build_tray(&language, checked, tray_icon()?)?;
-        Ok(Self { shortcuts_item, _icon: icon })
-    }
-
-    fn set_checked(&self, checked: bool) {
-        self.shortcuts_item.set_checked(checked);
+        build_tray(&language, checked, tray_icon()?)
     }
 }
 
@@ -713,7 +741,7 @@ struct Tray;
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static GTK_TRAY: std::cell::RefCell<Option<(TrayIcon, CheckMenuItem)>> = const { std::cell::RefCell::new(None) };
+    static GTK_TRAY: std::cell::RefCell<Option<TrayState>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
@@ -745,12 +773,12 @@ impl Tray {
         Ok(Self)
     }
 
-    fn set_checked(&self, checked: bool) {
+    fn update(&self, language: Option<settings::Language>, checked: bool) {
         // 默认 MainContext 由调用 gtk::init 的托盘线程持有，回调在该线程执行。
         gtk::glib::idle_add_once(move || {
             GTK_TRAY.with(|slot| {
-                if let Some((_, item)) = &*slot.borrow() {
-                    item.set_checked(checked);
+                if let Some(tray) = &*slot.borrow() {
+                    tray.update(language, checked);
                 }
             });
         });

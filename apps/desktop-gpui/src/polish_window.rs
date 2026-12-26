@@ -780,7 +780,7 @@ impl Render for PolishWindow {
         let (keep_from, keep_to) = self.params.trim(duration);
         let fraction = |ms: f64| if duration > 0.0 { (ms / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
 
-        // 控制条：左侧裁剪，中间时刻与上一处 / 播放 / 下一处，右侧导出时长。
+        // 控制条按裁剪、播放、导出时长三组排布，窄窗口时整组换行。
         let playing = self.playing.is_some();
         let round = |id: &'static str, icon: &'static [u8], size: f32, primary: bool| {
             div()
@@ -795,17 +795,21 @@ impl Render for PolishWindow {
                 .hover(|s| s.opacity(0.8))
                 .child(Icon::default().data(icon).size(px(size * 0.45)).text_color(rgb(if primary { c.surface } else { c.text })))
         };
-        let time_label = |ms: f64| div().w(px(52.0)).text_xs().text_color(rgb(c.muted)).child(clock_tenths(ms));
+        let time_label = |ms: f64| div().min_w(px(52.0)).whitespace_nowrap().text_xs().text_color(rgb(c.muted)).child(clock_tenths(ms));
         let trimming = self.params.trim_start_ms > 0.0 || self.params.trim_end_ms.is_some();
         let controls = div()
             .flex()
+            .flex_wrap()
             .items_center()
+            .justify_between()
+            .gap(px(8.0))
             .child(
                 div()
-                    .flex_1()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .whitespace_nowrap()
                     .child(chip("trim-start", self.t("设为开头"), false).on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                         let time = v.time_ms;
                         v.change(cx, |p| p.trim_start_ms = time)
@@ -825,6 +829,7 @@ impl Render for PolishWindow {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -839,9 +844,8 @@ impl Render for PolishWindow {
             )
             .child(
                 div()
-                    .flex_1()
-                    .flex()
-                    .justify_end()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_xs()
                     .text_color(rgb(c.muted))
                     .child(format!("{} {}", self.t("导出时长"), clock_tenths(keep_to - keep_from))),
@@ -957,7 +961,7 @@ impl Render for PolishWindow {
             .children(p.zoom.then_some(zoom_track))
             .child(playhead)
             .on_mouse_down(MouseButton::Left, cx.listener(|v, event: &MouseDownEvent, _, cx| v.scrub_begin(event.position.x, cx)));
-        let player = div().flex().flex_col().gap(px(8.0)).child(controls).child(tracks);
+        let player = div().flex_none().flex().flex_col().gap(px(8.0)).child(controls).child(tracks);
 
         let section = |title: String| div().mt(px(14.0)).mb(px(6.0)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.muted)).child(title);
         let row = || div().flex().flex_wrap().gap(px(6.0));
@@ -1261,12 +1265,13 @@ impl Render for PolishWindow {
         };
         let panel = div().w(px(PANEL)).h_full().flex().flex_col().gap(px(10.0)).child(content).child(actions);
 
-        // 图标栏：贴在最右侧，图标下方带简短文字。
+        // 图标栏：由最宽的本地化标签决定宽度，所有按钮等宽。
         let rail_item = |tab: Tab, icon: &'static [u8], label: String, id: &'static str| {
             let on = self.tab == tab;
             div()
                 .id(id)
-                .w(px(52.0))
+                .min_w(px(52.0))
+                .px(px(8.0))
                 .py(px(8.0))
                 .flex()
                 .flex_col()
@@ -1275,6 +1280,7 @@ impl Render for PolishWindow {
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .text_size(px(10.0))
+                .whitespace_nowrap()
                 .text_color(rgb(if on { c.active_fg } else { c.muted }))
                 .bg(rgb(if on { c.active_bg } else { c.surface }))
                 .hover(|s| s.bg(rgb(c.hover)))
@@ -1287,6 +1293,7 @@ impl Render for PolishWindow {
         };
         let rail = div()
             .h_full()
+            .flex_none()
             .pl(px(10.0))
             .border_l_1()
             .border_color(rgb(c.border))

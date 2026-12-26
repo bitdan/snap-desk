@@ -40,7 +40,7 @@ pub(super) fn size_panel_size(presets: usize) -> Size<Pixels> {
 }
 
 /// 位置与尺寸条的左上角：与选区左边对齐、不超出屏幕；依次尝试选区上方、选区下方、工具栏下方、工具栏上方，
-/// 取第一个放得下且不压住选区和工具栏的位置；都不行时放进选区内左上角。
+/// 优先避开选区和工具栏；需要放进选区时，仍尽量避开拖动后的工具栏。
 pub(super) fn size_panel_origin(
     selection: Bounds<Pixels>,
     viewport: Size<Pixels>,
@@ -54,15 +54,37 @@ pub(super) fn size_panel_origin(
         tops.push(toolbar.origin.y + toolbar.size.height + gap);
         tops.push(toolbar.origin.y - gap - panel.height);
     }
-    let free = |top: Pixels| {
+    let fits = |top: Pixels| {
         let bounds = Bounds::new(point(left, top), panel);
         top >= px(4.0)
             && top + panel.height <= viewport.height - px(4.0)
-            && !bounds.intersects(&selection)
             && toolbar.is_none_or(|toolbar| !bounds.intersects(&toolbar))
     };
-    let top = tops.into_iter().find(|&top| free(top)).unwrap_or((selection.origin.y + gap).max(px(4.0)));
+    let inside = (selection.origin.y + gap)
+        .min(viewport.height - panel.height - px(4.0))
+        .max(px(4.0));
+    let top = tops
+        .iter()
+        .copied()
+        .find(|&top| fits(top) && !Bounds::new(point(left, top), panel).intersects(&selection))
+        .or_else(|| std::iter::once(inside).chain(tops.iter().copied()).find(|&top| fits(top)))
+        .unwrap_or(inside);
     point(left, top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_panel_origin;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn size_panel_avoids_a_toolbar_dragged_to_the_top_of_a_fullscreen_selection() {
+        let viewport = size(px(1024.0), px(768.0));
+        let selection = Bounds::new(point(px(0.0), px(0.0)), viewport);
+        let toolbar = Bounds::new(point(px(8.0), px(8.0)), size(px(900.0), px(86.0)));
+        let panel = size(px(550.0), px(96.0));
+        assert_eq!(size_panel_origin(selection, viewport, panel, Some(toolbar)), point(px(4.0), px(100.0)));
+    }
 }
 
 /// 位置与尺寸条：第一行输入 X、Y、宽、高与单位，第二行锁定比例，第三行套用 / 保存尺寸预设。

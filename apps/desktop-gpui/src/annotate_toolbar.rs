@@ -393,16 +393,9 @@ pub(super) fn tips_group<T: 'static>(props: &ToolbarProps, host: &Host<T>, enabl
     group
 }
 
-/// 工具行：全部工具 + 撤销/重做/删除/清空；`leading`、`trailing` 由宿主追加（移动按钮、导出动作等）。
-pub fn tool_row<T: 'static>(
-    props: &ToolbarProps,
-    leading: Vec<AnyElement>,
-    trailing: Vec<AnyElement>,
-    host: &Host<T>,
-) -> Div {
-    let e = props.editor;
-    let locked = props.disabled || e.pending || e.interacting();
-    let mut row = div()
+/// 工具行与窄屏独立导出行使用相同的胶囊样式。
+pub fn toolbar_strip() -> Div {
+    div()
         .h(px(ROW_HEIGHT))
         .px(px(5.0))
         .flex()
@@ -414,7 +407,18 @@ pub fn tool_row<T: 'static>(
         .border_color(rgb(border()))
         .bg(rgb(surface()))
         .shadow_lg()
-        .children(leading);
+}
+
+/// 工具行：全部工具 + 撤销/重做/删除/清空；`leading`、`trailing` 由宿主追加（移动按钮、导出动作等）。
+pub fn tool_row<T: 'static>(
+    props: &ToolbarProps,
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+    host: &Host<T>,
+) -> Div {
+    let e = props.editor;
+    let locked = props.disabled || e.pending || e.interacting();
+    let mut row = toolbar_strip().children(leading);
     if props.grouped {
         for (index, (name, tools)) in GROUPS.into_iter().enumerate() {
             let current = if tools.contains(&e.tool) { e.tool } else { e.group_tools[index] };

@@ -2,7 +2,7 @@
 use super::*;
 
 /// 右键菜单尺寸（逻辑像素）；打开时窗口临时扩大以容纳菜单，关闭后恢复。
-pub(super) const MENU_WIDTH: f32 = 272.0;
+pub(super) const MENU_WIDTH: f32 = 284.0;
 pub(super) const ITEM_HEIGHT: f32 = 28.0;
 pub(super) const SEPARATOR_HEIGHT: f32 = 9.0;
 pub(super) const OPACITIES: [f32; 4] = [1.0, 0.8, 0.6, 0.4];
@@ -189,13 +189,17 @@ impl Render for PinMenu {
             let (hover_bg, hover_text) = (menu.hover_bg, menu.hover_text);
             let (item, pin) = (entry.item, self.pin);
             if !entry.segments.is_empty() {
-                let mut segments = div().flex_1().flex().gap(px(2.0)).h(px(ITEM_HEIGHT - 6.0));
+                let recognize = item == Item::Row(Row::Recognize);
+                let segments = div().flex_1().flex();
+                let mut segments = if recognize {
+                    segments.gap(px(4.0)).h(px(24.0))
+                } else {
+                    segments.gap(px(2.0)).h(px(ITEM_HEIGHT - 6.0))
+                };
                 for (position, segment) in entry.segments.iter().enumerate() {
                     let item = segment.item;
                     let mut button = div()
                         .id(("pin-menu-segment", index * 8 + position))
-                        .flex_1()
-                        .min_w_0()
                         .h_full()
                         .flex()
                         .items_center()
@@ -215,6 +219,12 @@ impl Render for PinMenu {
                                 pin.select(item, window, cx);
                             });
                         });
+                    // 识别操作的英文长度差异较大，按各自的文字宽度分配空间。
+                    button = if recognize {
+                        button.flex_grow(1.0).px(px(3.0))
+                    } else {
+                        button.flex_1().min_w_0()
+                    };
                     if segment.checked {
                         button = button.border_color(rgb(0x2563eb)).text_color(rgb(0x2563eb));
                     }
