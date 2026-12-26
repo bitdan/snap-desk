@@ -416,6 +416,7 @@ struct SettingsView {
     /// 侧栏搜索框与当前打开的下拉选择。
     nav_search: Entity<InputState>,
     open_select: Option<&'static str>,
+    placeholder_language: Option<Language>,
     /// 识别与翻译页的页签（0 文字识别、1 翻译、2 服务管理）。
     recognition_tab: usize,
     _nav_search: Subscription,
@@ -474,9 +475,7 @@ struct SettingsView {
 
 impl SettingsView {
     fn new(settings: &Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_placeholder =
-            snap_core::i18n::for_language(&settings.appearance.language, "搜索").to_owned();
-        let nav_search = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
+        let nav_search = cx.new(|cx| InputState::new(window, cx));
         let search_changed =
             cx.subscribe(&nav_search, |_: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -492,23 +491,10 @@ impl SettingsView {
             window,
             cx,
         );
-        let placeholder = |key: &str| snap_core::i18n::for_language(&settings.appearance.language, key).to_owned();
-        // 设置行不写说明小字，填写格式放进占位文字。
-        let excluded_hint = placeholder("程序文件名，逗号分隔");
-        let excluded = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(excluded_hint).default_value(settings.clipboard.excluded_apps.join(", "))
-        });
-        let (mirror_hint, proxy_hint) = (placeholder("可选，如 https://mirror.example/"), placeholder("可选，如 http://127.0.0.1:7890"));
-        let update_mirror = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(mirror_hint).default_value(settings.update_network.mirror.clone())
-        });
-        let network_proxy = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(proxy_hint).default_value(settings.update_network.proxy.clone())
-        });
-        let log_search = {
-            let placeholder = snap_core::i18n::for_language(&settings.appearance.language, "搜索事件名、错误码").to_owned();
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-        };
+        let excluded = input(settings.clipboard.excluded_apps.join(", "), window, cx);
+        let update_mirror = input(settings.update_network.mirror.clone(), window, cx);
+        let network_proxy = input(settings.update_network.proxy.clone(), window, cx);
+        let log_search = cx.new(|cx| InputState::new(window, cx));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_global::<crate::pins::HistoryList>(|_, cx| cx.notify()));
         let numbers: Vec<(Number, Entity<InputState>)> = Number::ALL
@@ -578,6 +564,7 @@ impl SettingsView {
             probe: Default::default(),
             nav_search,
             open_select: None,
+            placeholder_language: None,
             recognition_tab: 0,
             _nav_search: search_changed,
             generation: 0,
@@ -773,6 +760,29 @@ impl SettingsView {
 
     fn language(cx: &App) -> Language {
         crate::shell::settings(cx).appearance.language
+    }
+
+    /// 重绘页面时会沿用输入框实体，切换语言时原地更新提示以保留已输入的值和焦点。
+    fn sync_input_placeholders(
+        &mut self,
+        language: &Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.placeholder_language.as_ref() == Some(language) {
+            return;
+        }
+        for (state, key) in [
+            (&self.nav_search, "搜索"),
+            (&self.excluded, "程序文件名，逗号分隔"),
+            (&self.update_mirror, "可选，如 https://mirror.example/"),
+            (&self.network_proxy, "可选，如 http://127.0.0.1:7890"),
+            (&self.log_search, "搜索事件名、错误码"),
+        ] {
+            let placeholder = snap_core::i18n::for_language(language, key).to_owned();
+            state.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+        }
+        self.placeholder_language = Some(language.clone());
     }
 
     /// 修改并保存；失败时显示原因（设置保持原状）。
@@ -1894,7 +1904,8 @@ impl Render for SettingsView {
                 state.update(cx, |state, cx| state.set_value(value, window, cx));
             }
         }
-        let language = Self::language(cx);
+        let language = settings.appearance.language.clone();
+        self.sync_input_placeholders(&language, window, cx);
         let words = language.clone();
         let update = crate::updater::view(cx);
         let has_update = update.has_update();

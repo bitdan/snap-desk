@@ -235,6 +235,97 @@ pub(super) fn local(rect: Rect, region: Rect, scale: f32) -> Bounds<Pixels> {
     )
 }
 
+/// 把显示器工作区换算到截图窗口内的逻辑坐标。窗口可能伸出工作区（如 macOS 的菜单栏或 Dock），
+/// 冻结画面仍铺满整个窗口，可点击的工具栏只使用两者相交的范围。
+fn toolbar_viewport(
+    viewport: Bounds<Pixels>,
+    window_origin: Point<Pixels>,
+    work_area: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let origin = work_area.origin - window_origin;
+    let left = origin.x.max(viewport.origin.x);
+    let top = origin.y.max(viewport.origin.y);
+    let right = (origin.x + work_area.size.width).min(viewport.right());
+    let bottom = (origin.y + work_area.size.height).min(viewport.bottom());
+    if right <= left || bottom <= top {
+        return viewport;
+    }
+    Bounds::new(point(left, top), size(right - left, bottom - top))
+}
+
+/// 优先放在选区下方，再翻到上方，最后贴近选区的内侧底边。拖动后按可见范围约束位置。
+fn toolbar_bounds(
+    selection: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    dimensions: Size<Pixels>,
+    offset: Point<Pixels>,
+) -> Bounds<Pixels> {
+    let gap = px(6.0);
+    let margin = px(8.0);
+    let width = dimensions.width.min((viewport.size.width - margin * 2.0).max(px(0.0)));
+    let min_x = viewport.origin.x + margin;
+    let min_y = viewport.origin.y + margin;
+    let max_x = (viewport.right() - margin - width).max(min_x);
+    let max_y = (viewport.bottom() - margin - dimensions.height).max(min_y);
+    let below = selection.bottom() + gap;
+    let above = selection.origin.y - gap - dimensions.height;
+    let top = if below <= max_y {
+        below
+    } else if above >= min_y {
+        above
+    } else {
+        selection.bottom().min(viewport.bottom()) - margin - dimensions.height
+    };
+    let left = (selection.right() - width).max(min_x).min(max_x);
+    let top = top.max(min_y).min(max_y);
+    let left = (left + offset.x).max(min_x).min(max_x);
+    let top = (top + offset.y).max(min_y).min(max_y);
+    Bounds::new(point(left, top), size(width, dimensions.height))
+}
+
+struct ToolbarRows {
+    split: bool,
+    wrap_tools: bool,
+    tools_width: Pixels,
+    tools_height: Pixels,
+    exports_width: Pixels,
+}
+
+impl ToolbarRows {
+    fn width(&self) -> Pixels {
+        self.tools_width.max(self.exports_width)
+    }
+
+    fn height(&self) -> Pixels {
+        self.tools_height + if self.split { px(annotate::ROW_HEIGHT + 6.0) } else { px(0.0) }
+    }
+}
+
+/// 常用宽度保留一行，窄屏先把导出按钮分到单独一行，再按需要将标注工具排成两行。
+fn toolbar_rows(available: Pixels, grouped: bool, exports: usize) -> ToolbarRows {
+    let tools = px(if grouped { 650.0 } else { 900.0 });
+    // 按钮 30、间隔 2、胶囊内边距与边框 12。合并时另有分隔线，但只需一套胶囊边框。
+    let exports_width = px(10.0 + 32.0 * exports as f32);
+    let inline = tools + exports_width + px(3.0);
+    let split = inline > available;
+    // 520px 足以把最长的工具行排成两行，且分组按钮都能留在第一行。
+    let wrap_tools = split && available >= px(520.0) && tools > available;
+    ToolbarRows {
+        split,
+        wrap_tools,
+        tools_width: if wrap_tools { available } else if split { tools } else { inline },
+        tools_height: px(if wrap_tools { 74.0 } else { annotate::ROW_HEIGHT }),
+        exports_width: if split { exports_width } else { px(0.0) },
+    }
+}
+
+fn toolbar_popover_up(viewport: Bounds<Pixels>, row_top: Pixels, row_height: Pixels) -> bool {
+    let below = viewport.bottom() - row_top - row_height;
+    let above = row_top - viewport.origin.y;
+    // 两边都放不下时选空间较多的一边。
+    below < px(150.0) && above > below
+}
+
 pub(super) fn shade(bounds: Bounds<Pixels>, mask: u32) -> Div {
     div()
         .absolute()
@@ -786,42 +877,9 @@ impl Render for Overlay {
         }
         let text = |key: &'static str| s.text(key);
         let grouped = !annotate::expanded();
-        // 分组下拉默认向下弹出；选区下方放不下下拉时改为向上。
-        let popover_up = b.origin.y + b.size.height + px(6.0 + annotate::ROW_HEIGHT + 150.0) > viewport.height;
-        let props = ToolbarProps {
-            editor: &s.editor,
-            active: s.annotating,
-            disabled: s.busy,
-            compact: false,
-            grouped,
-            collapsible: true,
-            popover_up,
-            can_pick: true,
-            text: &text,
-        };
-        let host = annotate::Host { view: &view, window, dispatch: Self::action };
-        let grip = annotate::icon_button("capture-grip", annotate::icons::GRIP, s.text("拖动工具栏；双击恢复位置"), false, false)
-            .w(px(20.0))
-            .cursor_grab()
-            .on_mouse_down(MouseButton::Left, window.listener_for(&view, |this: &mut Self, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                this.session.update(cx, |s, _| {
-                    if event.click_count >= 2 {
-                        s.toolbar_offset = (0.0, 0.0);
-                        s.toolbar_drag = None;
-                    } else {
-                        s.toolbar_drag = Some((event.position, s.toolbar_offset));
-                    }
-                });
-                cx.notify();
-            }));
-        let leading = vec![
-            grip.into_any_element(),
-            annotate::icon_button("capture-select", annotate::icons::MOVE, s.text("调整选区"), !s.annotating, false)
-                .on_click(window.listener_for(&view, Self::select_mode))
-                .into_any_element(),
-            annotate::divider().into_any_element(),
-        ];
+        let visible_area = window.display(cx).map_or(full, |display| {
+            toolbar_viewport(full, window.bounds().origin, display.visible_bounds())
+        });
         let trailing = if s.recording {
             vec![
                 export_button("capture-cancel", annotate::icons::CLOSE, s.text("取消"), false, |cx, _| cancel(cx)),
@@ -856,68 +914,218 @@ impl Render for Overlay {
             ]);
             actions
         };
-        let tools = annotate::tool_row(&props, leading, trailing, &host);
-        let options = annotate::options_row(&props, &host);
-        let error = s.editor.error.clone();
-        let notice = s.notice.clone();
+        let available = (visible_area.size.width - px(16.0)).max(px(0.0));
+        let rows = toolbar_rows(available, grouped, trailing.len());
+        let show_options = s.annotating && (s.editor.tool != Tool::Edit || s.editor.selected.is_some());
+        let options_width = if show_options { px(annotate::options_width(&s.editor)) } else { px(0.0) };
+        let record_width = if s.recording { px(900.0) } else { px(0.0) };
+        let record_height = if s.recording { px(annotate::OPTIONS_HEIGHT + 6.0) } else { px(0.0) };
+        let support_height = px(annotate::OPTIONS_HEIGHT + 6.0);
+        let status_height = px(56.0);
+        let status_rows = u8::from(s.editor.error.is_some()) + u8::from(s.notice.is_some());
+        // 提示支持多行。预留上限和行间距，避免长错误把按钮或提示挤出工作区。
+        let height = record_height + rows.height()
+            + if show_options { support_height } else { px(0.0) }
+            + (status_height + px(6.0)) * f32::from(status_rows);
+        let dimensions = size(rows.width().max(record_width).max(options_width), height);
+        let base = toolbar_bounds(b, visible_area, dimensions, point(px(0.0), px(0.0)));
+        let area = toolbar_bounds(b, visible_area, dimensions, point(px(s.toolbar_offset.0), px(s.toolbar_offset.1)));
+        let offset = area.origin - base.origin;
+        // 分组按钮与色板位于不同的行，各自按对应行到屏幕边缘的距离选择弹出方向。
+        let tools_top = area.origin.y + record_height;
+        let options_top = tools_top + rows.height() + px(6.0);
+        let props = ToolbarProps {
+            editor: &s.editor,
+            active: s.annotating,
+            disabled: s.busy,
+            compact: false,
+            grouped,
+            collapsible: true,
+            popover_up: toolbar_popover_up(visible_area, tools_top, px(annotate::ROW_HEIGHT)),
+            can_pick: true,
+            text: &text,
+        };
+        let host = annotate::Host { view: &view, window, dispatch: Self::action };
+        let grip = annotate::icon_button("capture-grip", annotate::icons::GRIP, s.text("拖动工具栏；双击恢复位置"), false, false)
+            .w(px(20.0))
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, window.listener_for(&view, move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.session.update(cx, |s, _| {
+                    if event.click_count >= 2 {
+                        s.toolbar_offset = (0.0, 0.0);
+                        s.toolbar_drag = None;
+                    } else {
+                        s.toolbar_drag = Some((event.position, (f32::from(offset.x), f32::from(offset.y))));
+                    }
+                });
+                cx.notify();
+            }));
+        let leading = vec![
+            grip.into_any_element(),
+            annotate::icon_button("capture-select", annotate::icons::MOVE, s.text("调整选区"), !s.annotating, false)
+                .on_click(window.listener_for(&view, Self::select_mode))
+                .into_any_element(),
+            annotate::divider().into_any_element(),
+        ];
+        let (inline, exports) = if rows.split {
+            (Vec::new(), Some(annotate::toolbar_strip().children(trailing)))
+        } else {
+            (trailing, None)
+        };
+        let tools = annotate::tool_row(&props, leading, inline);
+        let tools = if rows.wrap_tools {
+            tools
+                .w(available)
+                .h(rows.tools_height)
+                .py(px(5.0))
+                .flex_wrap()
+        } else {
+            tools
+        };
+        let options_props = ToolbarProps {
+            popover_up: toolbar_popover_up(visible_area, options_top, px(annotate::OPTIONS_HEIGHT)),
+            ..props
+        };
+        let options = annotate::options_row(&options_props, &host);
         let window_choice = s.selected_window().map(|_| s.record_window);
         let record_row = s.recording.then(|| record_options(&self.session, &s.record, window_choice, &text));
-        let height = annotate::ROW_HEIGHT
-            + record_row.as_ref().map_or(0.0, |_| annotate::OPTIONS_HEIGHT + 6.0)
-            + options.as_ref().map_or(0.0, |_| annotate::OPTIONS_HEIGHT + 6.0)
-            + error.as_ref().map_or(0.0, |_| 30.0)
-            + notice.as_ref().map_or(0.0, |_| 30.0);
-        let right = b.origin.x + b.size.width;
-        let bottom = b.origin.y + b.size.height;
-        let top = if bottom + px(height + 8.0) <= viewport.height {
-            bottom + px(6.0)
-        } else if b.origin.y - px(height + 8.0) >= px(0.0) {
-            b.origin.y - px(height + 6.0)
-        } else {
-            (bottom.min(viewport.height) - px(height + 8.0)).max(px(8.0))
-        };
-        // 右对齐到选区右边；选区太靠左时改为从屏幕左边起排，避免工具栏被挤出屏幕。
-        let min_width = if grouped { 760.0 } else { 1040.0 };
-        // 每一行自己拦截按下（否则会冒泡成新建选区或绘制）；行与行之间的间隙、短行旁的空白照常穿到浮层。
-        let row = |element: AnyElement| {
-            div()
+        // 极窄的工作区可横向滚动单行；行间和短行旁的空白仍把点击交还给浮层。
+        let row = |id: &'static str, element: AnyElement, width: Pixels| {
+            let row = div()
+                .id(id)
+                .flex()
+                .flex_none()
                 .cursor_default()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(element)
+                .child(div().flex_none().child(element));
+            if width > available {
+                row.w(available).overflow_x_scroll()
+            } else {
+                row
+            }
+        };
+        let status = |id: &'static str, content: Div| {
+            row(
+                id,
+                content
+                    .id("message")
+                    .max_w(available.min(px(640.0)))
+                    .max_h(status_height)
+                    .overflow_y_scroll()
+                    .into_any_element(),
+                px(0.0),
+            )
         };
         let mut toolbar = div()
             .id("capture-toolbar")
             .absolute()
-            .top(top + px(s.toolbar_offset.1))
+            .top(area.origin.y)
             .flex()
             .flex_col()
             .items_end()
             .gap(px(6.0))
-            .children(record_row.map(|r| row(r.into_any_element())))
-            .child(row(tools.into_any_element()))
-            .children(options.map(|r| row(r.into_any_element())))
-            .children(error.map(|e| row(annotate::error_row(e).into_any_element())))
-            .children(notice.map(|n| row(annotate::notice_row(n).into_any_element())));
+            .children(record_row.map(|r| row("capture-record-options", r, record_width)))
+            .child(row("capture-tools", tools.into_any_element(), rows.tools_width))
+            .children(exports.map(|r| row("capture-exports", r.into_any_element(), rows.exports_width)))
+            .children(options.map(|r| row("capture-style-options", r.into_any_element(), options_width)))
+            .children(s.editor.error.clone().map(|e| status("capture-error", annotate::error_row(e))))
+            .children(s.notice.clone().map(|n| status("capture-notice", annotate::notice_row(n))));
         // 选区放不下工具栏、它被放进选区里时，画图或拖动图形经过它也要看得见：按住期间淡出。
         if s.editor.pressing() {
             toolbar = toolbar.opacity(0.12);
         }
-        let dx = px(s.toolbar_offset.0);
-        // 工具栏的大致范围（宽度按最小排布宽度估算），供尺寸条避让。
-        let toolbar_left = if right >= px(min_width) {
-            toolbar = toolbar.right((viewport.width - right).max(px(8.0)) - dx);
-            right.min(viewport.width - px(8.0)) + dx - px(min_width)
+        // 右对齐到选区右边；选区太靠左时从左起排。滚动行按工作区宽度右对齐。
+        toolbar = if area.size.width < dimensions.width || base.origin.x > visible_area.origin.x + px(8.0) {
+            toolbar.right(viewport.width - area.right())
         } else {
-            toolbar = toolbar.left(px(8.0) + dx).items_start();
-            px(8.0) + dx
+            toolbar.left(area.origin.x).items_start()
         };
         root = root.child(toolbar);
         if let Some(panel) = panel {
-            let area = Bounds::new(point(toolbar_left, top + px(s.toolbar_offset.1)), size(px(min_width), px(height)));
             let origin = size_panel_origin(b, viewport, panel_size, Some(area));
             root = root.child(panel.left(origin.x).top(origin.y));
         }
         root.children(loupe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{toolbar_bounds, toolbar_popover_up, toolbar_rows, toolbar_viewport};
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn toolbar_fits_inside_fullscreen_selection_when_window_exceeds_work_area() {
+        // 报告中的 2940 × 1912 物理像素全屏选区，按 2x 换算到浮层逻辑坐标。
+        let overlay = Bounds::new(point(px(0.0), px(0.0)), size(px(1470.0), px(956.0)));
+        // 验证机上的工作区避开菜单栏与 Dock，窗口可能被系统挪到菜单栏下方。
+        let work_area = Bounds::new(point(px(0.0), px(33.0)), size(px(1470.0), px(843.0)));
+        for window_y in [0.0, 33.0] {
+            let visible = toolbar_viewport(overlay, point(px(0.0), px(window_y)), work_area);
+            let rows = toolbar_rows(visible.size.width - px(16.0), true, 12);
+            assert!(!rows.split);
+            let dimensions = size(rows.width(), rows.height());
+            let area = toolbar_bounds(overlay, visible, dimensions, point(px(0.0), px(0.0)));
+            assert_eq!(area.right(), px(1462.0));
+            assert_eq!(area.bottom() + px(window_y), px(868.0));
+        }
+    }
+
+    #[test]
+    fn toolbar_flips_at_work_area_edge_and_clamps_dragging() {
+        // 第二屏工作区在全局坐标中位于主屏左侧，下方预留了系统区域。
+        let overlay = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+        let work_area = Bounds::new(point(px(-1280.0), px(24.0)), size(px(1280.0), px(728.0)));
+        let visible = toolbar_viewport(overlay, point(px(-1280.0), px(0.0)), work_area);
+        assert_eq!(visible.origin, point(px(0.0), px(24.0)));
+        let dimensions = size(px(1040.0), px(82.0));
+        let high = Bounds::new(point(px(400.0), px(90.0)), size(px(700.0), px(350.0)));
+        let low = Bounds::new(point(px(400.0), px(300.0)), size(px(700.0), px(400.0)));
+        assert_eq!(toolbar_bounds(high, visible, dimensions, point(px(0.0), px(0.0))).origin.y, px(446.0));
+        assert_eq!(toolbar_bounds(low, visible, dimensions, point(px(0.0), px(0.0))).bottom(), px(294.0));
+        let dragged_down = toolbar_bounds(low, visible, dimensions, point(px(999.0), px(999.0)));
+        assert_eq!(dragged_down.right(), px(1272.0));
+        assert_eq!(dragged_down.bottom(), px(744.0));
+        let dragged_up = toolbar_bounds(low, visible, dimensions, point(px(-999.0), px(-999.0)));
+        assert_eq!(dragged_up.origin, point(px(8.0), px(32.0)));
+    }
+
+    #[test]
+    fn narrow_work_area_splits_exports_and_keeps_both_rows_on_screen() {
+        let visible = Bounds::new(point(px(40.0), px(0.0)), size(px(1024.0), px(768.0)));
+        let available = visible.size.width - px(16.0);
+        let rows = toolbar_rows(available, false, 12);
+        assert!(rows.split);
+        assert!(!rows.wrap_tools);
+        assert!(rows.tools_width <= available);
+        assert!(rows.exports_width <= available);
+        assert_eq!(rows.height(), px(86.0));
+        let area = toolbar_bounds(visible, visible, size(rows.width(), rows.height()), point(px(0.0), px(0.0)));
+        assert!(area.origin.x >= px(48.0));
+        assert_eq!(area.right(), px(1056.0));
+        assert_eq!(area.bottom(), px(760.0));
+    }
+
+    #[test]
+    fn narrower_area_wraps_tools_before_falling_back_to_scroll() {
+        let wrapped = toolbar_rows(px(600.0), false, 12);
+        assert!(wrapped.split && wrapped.wrap_tools);
+        assert_eq!(wrapped.tools_width, px(600.0));
+        assert_eq!(wrapped.height(), px(120.0));
+
+        let scroll = toolbar_rows(px(500.0), false, 12);
+        assert!(scroll.split && !scroll.wrap_tools);
+        assert!(scroll.tools_width > px(500.0));
+        assert!(scroll.exports_width < px(500.0));
+    }
+
+    #[test]
+    fn tool_and_style_popovers_use_their_own_row_positions() {
+        let visible = Bounds::new(point(px(0.0), px(24.0)), size(px(1024.0), px(768.0)));
+        assert!(!toolbar_popover_up(visible, px(580.0), px(40.0)));
+        assert!(toolbar_popover_up(visible, px(626.0), px(36.0)));
+        assert!(toolbar_popover_up(visible, px(730.0), px(40.0)));
     }
 }

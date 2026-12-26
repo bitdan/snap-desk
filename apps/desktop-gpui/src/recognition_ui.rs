@@ -1,6 +1,7 @@
 //! 截图识别结果窗口的界面：文字识别、翻译与二维码 / 条形码结果。
 //!
 //! 文字识别：左侧浅底原图（识别框描边），右侧整理工具条与可编辑文字，底栏为行数/字数与“翻译文字”“复制文字”。
+//! 窄窗口的状态独占一行，底栏按钮继续右对齐。
 //! “翻译文字”把草稿交给文字翻译窗口；图片翻译在截图浮层与贴图上原地完成，不经过本窗口。
 //! 原图栏可缩放（滚轮 / Ctrl +/-）、放大后拖动平移，双击或点右上角比例还原。
 //! 二维码 / 条形码：按原图阅读顺序排列的结果卡片（格式名、链接或文本、内容与操作）与底栏。
@@ -11,6 +12,11 @@ use gpui_kit::{
     *,
 };
 use snap_core::recognition;
+
+// 底栏高度同时用于计算原图栏尺寸，缩放和平移使用相同的坐标。
+const OCR_FOOTER_STACK_WIDTH: f32 = 680.0;
+const OCR_FOOTER_HEIGHT: f32 = 52.0;
+const OCR_FOOTER_STACKED_HEIGHT: f32 = 76.0;
 
 mod icons {
     macro_rules! icon {
@@ -733,8 +739,8 @@ impl Render for Panel {
                         .gap(px(4.0))
                         .text_xs()
                         .text_color(rgb(c.success))
-                        .child(icon(icons::CHECK, 14.0, c.success))
-                        .child(m)
+                        .child(div().flex_none().child(icon(icons::CHECK, 14.0, c.success)))
+                        .child(div().min_w_0().child(m))
                         .into_any_element()
                 })
             }
@@ -779,10 +785,17 @@ impl Render for Panel {
                 (self.codes_body(cx, &c).into_any_element(), footer)
             }
             Mode::Ocr | Mode::Translate => {
+                let stacked = width < OCR_FOOTER_STACK_WIDTH;
+                let footer_height = if stacked {
+                    OCR_FOOTER_STACKED_HEIGHT
+                } else {
+                    OCR_FOOTER_HEIGHT
+                };
                 let main_width = (width * 0.45).max(320.0).min(width);
                 let pane_width = (width - main_width).max(0.0);
-                self.view = (pane_width, height - 52.0);
-                let image = self.image_pane(pane_width, height - 52.0, &c, cx);
+                let pane_height = (height - footer_height).max(0.0);
+                self.view = (pane_width, pane_height);
+                let image = self.image_pane(pane_width, pane_height, &c, cx);
                 let main = self.ocr_main(cx, &c);
                 let content = div()
                     .flex_1()
@@ -791,88 +804,73 @@ impl Render for Panel {
                     .children(image)
                     .child(main)
                     .into_any_element();
-                let mut footer = div()
+                let text = self.draft.read(cx).value().to_string();
+                let filled = !text.trim().is_empty() && self.busy.is_none();
+                let status = div()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(message(self).unwrap_or_else(|| {
+                        let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+                        let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+                        let mut stats = self
+                            .t("{0} 行 · {1} 字")
+                            .replace("{0}", &lines.to_string())
+                            .replace("{1}", &chars.to_string());
+                        if let Some(result) = &self.ocr {
+                            stats.push_str(" · ");
+                            stats.push_str(&result.provider);
+                        }
+                        div().child(stats).into_any_element()
+                    }));
+                let actions = div()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .justify_end()
                     .gap(px(8.0))
-                    .min_h(px(52.0))
+                    .child(pin)
+                    .child(
+                        footer_button(
+                            "ocr-translate",
+                            Some(icons::TRANSLATE),
+                            self.t("翻译文字"),
+                            false,
+                            filled,
+                            &c,
+                        )
+                        .on_click(cx.listener(
+                            |p, _: &ClickEvent, window, cx| p.open_translation(window, cx),
+                        )),
+                    )
+                    .child(
+                        footer_button(
+                            "ocr-copy",
+                            Some(icons::COPY),
+                            self.t("复制文字"),
+                            true,
+                            filled,
+                            &c,
+                        )
+                        .on_click(cx.listener(|p, _: &ClickEvent, window, cx| {
+                            if let Some(text) = p.ready_draft(cx) {
+                                p.copy_and_close(text, window, cx);
+                            }
+                        })),
+                    );
+                let footer = div()
+                    .flex()
+                    .flex_none()
+                    .h(px(footer_height))
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_t_1()
                     .border_color(rgb(c.border));
-                {
-                    let text = self.draft.read(cx).value().to_string();
-                    let filled = !text.trim().is_empty() && self.busy.is_none();
-                    let stats = format!(
-                        "{}{}",
-                        self.t("{0} 行 · {1} 字")
-                            .replace(
-                                "{0}",
-                                &text
-                                    .lines()
-                                    .filter(|l| !l.trim().is_empty())
-                                    .count()
-                                    .to_string()
-                            )
-                            .replace(
-                                "{1}",
-                                &text
-                                    .chars()
-                                    .filter(|c| !c.is_whitespace())
-                                    .count()
-                                    .to_string()
-                            ),
-                        self.ocr
-                            .as_ref()
-                            .map(|r| format!(" · {}", r.provider))
-                            .unwrap_or_default()
-                    );
-                    footer = footer
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(c.muted))
-                                .child(
-                                    message(self)
-                                        .unwrap_or_else(|| div().child(stats).into_any_element()),
-                                ),
-                        )
-                        .child(div().flex_1())
-                        .child(pin)
-                        .child(
-                            footer_button(
-                                "ocr-translate",
-                                Some(icons::TRANSLATE),
-                                self.t("翻译文字"),
-                                false,
-                                filled,
-                                &c,
-                            )
-                            .on_click(cx.listener(
-                                |p, _: &ClickEvent, window, cx| p.open_translation(window, cx),
-                            )),
-                        )
-                        .child(
-                            footer_button(
-                                "ocr-copy",
-                                Some(icons::COPY),
-                                self.t("复制文字"),
-                                true,
-                                filled,
-                                &c,
-                            )
-                            .on_click(cx.listener(
-                                |p, _: &ClickEvent, window, cx| {
-                                    if let Some(text) = p.ready_draft(cx) {
-                                        p.copy_and_close(text, window, cx);
-                                    }
-                                },
-                            )),
-                        );
-                }
+                let footer = if stacked {
+                    footer.flex_col().gap(px(6.0)).child(status).child(actions)
+                } else {
+                    footer.items_center().gap(px(8.0)).child(status.flex_1()).child(actions)
+                };
                 (content, footer)
             }
         };
