@@ -1,7 +1,6 @@
 //! Windows.Media.Ocr：直接从内存灰度像素识别，不写 PNG、不加载 Paddle/ONNX 模型。
 use super::{ocr::{OcrLine, OcrResult, PolygonPoint}, ocr_config::OcrLanguage};
 use crate::winrt::Runtime;
-use std::time::Instant;
 use windows::{
     core::HSTRING,
     Globalization::Language,
@@ -29,31 +28,7 @@ pub fn languages() -> Result<Vec<OcrLanguage>, String> {
         .collect()
 }
 
-pub fn recognize(image: &image::RgbaImage, language: &str) -> Result<OcrResult, String> {
-    let started = Instant::now();
-    let op = super::ocr::next_request();
-    let result = recognize_inner(image, language, format!("ocr-{op}"));
-    match result {
-        Ok(mut result) => {
-            result.elapsed_ms = started.elapsed().as_millis() as u64;
-            log::info!(
-                "event=ocr.finished module=ocr engine=windows-media op=ocr-{op} duration_ms={} lines={}",
-                result.elapsed_ms,
-                result.lines.len()
-            );
-            Ok(result)
-        }
-        Err(error) => {
-            log::error!(
-                "event=ocr.failed module=ocr engine=windows-media op=ocr-{op} code=OCR_SYSTEM_FAILED duration_ms={}",
-                started.elapsed().as_millis()
-            );
-            Err(error)
-        }
-    }
-}
-
-fn recognize_inner(
+pub(super) fn recognize(
     image: &image::RgbaImage,
     language: &str,
     request_id: String,
@@ -157,6 +132,7 @@ fn recognize_inner(
     Ok(OcrResult {
         request_id,
         provider: "windows-media".into(),
+        selected_engine: None,
         image_width: image.width(),
         image_height: image.height(),
         full_text: lines
@@ -185,9 +161,11 @@ mod tests {
         let image = crate::text_image::render("Snap Desk 2026", &font, 640, 16_000_000).unwrap();
         assert!(!super::languages().unwrap().is_empty(), "未安装系统 OCR 语言包");
         for round in 1..=9 {
-            let result = super::recognize(&image, "auto").unwrap();
+            let result = crate::recognition::system_ocr(&image, "auto").unwrap();
             eprintln!("{round}: {:?} ({} ms)", result.full_text, result.elapsed_ms);
             assert!(result.full_text.contains("2026"));
+            assert_eq!(result.selected_engine, Some("windows-media"));
+            assert_eq!(result.provider, "windows-media");
         }
     }
 }

@@ -25,6 +25,7 @@ pub mod windows_ocr;
 
 use crate::settings::Settings;
 use ocr::{LocalOcr, OcrResult};
+use ocr_config::SYSTEM_OCR_SELECTION;
 use wechat_ocr::WechatOcr;
 
 /// 进程内常驻的本地识别引擎（由应用外壳持有）。
@@ -63,12 +64,33 @@ fn local_models() -> Result<std::path::PathBuf, String> {
     crate::resources::ocr_models(&crate::resources::directory().ok_or("无法定位资源目录。")?)
 }
 
-/// 系统 OCR：Windows 为 Windows.Media.Ocr，macOS 为 Apple Vision（沿用同一提供方标识）。
+/// 由平台路由解析系统 OCR 的选择，成功日志中的实际引擎来自执行结果。
 pub fn system_ocr(image: &image::RgbaImage, language: &str) -> Result<OcrResult, String> {
-    #[cfg(windows)]
-    return windows_ocr::recognize(image, language);
-    #[cfg(target_os = "macos")]
-    return vision_ocr::recognize(image, language);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        #[cfg(target_os = "macos")]
+        let (selected_engine, recognize) = (ocr::APPLE_VISION_ENGINE, vision_ocr::recognize);
+        #[cfg(windows)]
+        let (selected_engine, recognize) = ("windows-media", windows_ocr::recognize);
+        let started = std::time::Instant::now();
+        let op = ocr::next_request();
+        let mut result = recognize(image, language, format!("ocr-{op}")).inspect_err(|_| {
+            // 输入校验也会失败，此时只有所选引擎，没有执行结果可报告。
+            log::error!(
+                "event=ocr.failed module=ocr selected_engine={selected_engine} op=ocr-{op} code=OCR_SYSTEM_FAILED duration_ms={}",
+                started.elapsed().as_millis()
+            );
+        })?;
+        result.selected_engine = Some(selected_engine);
+        result.elapsed_ms = started.elapsed().as_millis() as u64;
+        log::info!(
+            "event=ocr.finished module=ocr selected_engine={selected_engine} engine={} op=ocr-{op} duration_ms={} lines={}",
+            result.provider,
+            result.elapsed_ms,
+            result.lines.len()
+        );
+        Ok(result)
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (image, language);
@@ -90,7 +112,7 @@ pub fn system_ocr_languages() -> Result<Vec<ocr_config::OcrLanguage>, String> {
 /// 不必白白上传一次；配置无效时返回与识别相同的错误。
 pub fn locates_text(settings: &Settings) -> Result<bool, String> {
     let (ocr, service) = ocr_config::snapshot(settings)?;
-    Ok(service.is_none() && matches!(ocr.provider.as_str(), "local-ppocr" | "windows-media" | "wechat-ocr"))
+    Ok(service.is_none() && matches!(ocr.provider.as_str(), "local-ppocr" | SYSTEM_OCR_SELECTION | "wechat-ocr"))
 }
 
 /// 按已保存的 OCR 设置识别；严格使用所选引擎，不跨引擎重试或自动联网。
@@ -100,7 +122,7 @@ pub fn recognize(image: &image::RgbaImage, settings: &Settings, engines: &Engine
     let mut result = match (service, ocr.provider.as_str()) {
         (Some(service), _) => online_ocr::recognize(image, &service)?,
         (None, "local-ppocr") => engines.local.recognize(image, local_models)?,
-        (None, "windows-media") => system_ocr(image, &ocr.language)?,
+        (None, SYSTEM_OCR_SELECTION) => system_ocr(image, &ocr.language)?,
         (None, "wechat-ocr") => engines.wechat.recognize(image)?,
         _ => return Err("此 OCR 引擎尚未接入。".into()),
     };

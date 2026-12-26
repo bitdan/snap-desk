@@ -1,13 +1,16 @@
 //! OCR 引擎选择与语言配置；引擎选择独立于文本翻译设置，不做自动回退。
 use serde::{Deserialize, Serialize};
 
+/// 历史配置键表示当前平台的系统 OCR。保留旧设置和跨平台备份兼容性。
+pub const SYSTEM_OCR_SELECTION: &str = "windows-media";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct OcrSettings {
     pub provider: String,
     /// 空值保留旧本地配置；在线识别通过服务 ID 解析连接。
     pub service_id: String,
-    /// auto 使用 Windows 用户语言优先级；其他值是系统已安装 OCR 语言的 BCP-47 标签。
+    /// auto 由当前系统引擎选择识别语言；其他值是引擎支持的 BCP-47 标签。
     pub language: String,
     /// 识别完成后的整理动作由前端执行；这里只保存开关，随识别结果下发给截图和贴图窗口。
     pub auto_copy: bool,
@@ -26,7 +29,7 @@ impl Default for OcrSettings {
 }
 impl OcrSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if !["local-ppocr", "windows-media", "wechat-ocr", "service"].contains(&self.provider.as_str()) {
+        if !["local-ppocr", SYSTEM_OCR_SELECTION, "wechat-ocr", "service"].contains(&self.provider.as_str()) {
             return Err("此 OCR 引擎尚未接入。".into());
         }
         if self.language.is_empty()
