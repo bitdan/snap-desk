@@ -10,6 +10,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub const APPLE_VISION_ENGINE: &str = "apple-vision";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PolygonPoint {
     pub x: f32,
@@ -33,7 +35,11 @@ pub struct OcrLine {
 #[serde(rename_all = "camelCase")]
 pub struct OcrResult {
     pub request_id: String,
+    /// 实际执行并返回结果的引擎标识。
     pub provider: String,
+    /// 系统 OCR 的平台选择，由调度入口填入。配置文件中的兼容键不参与结果展示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_engine: Option<&'static str>,
     pub image_width: u32,
     pub image_height: u32,
     pub full_text: String,
@@ -294,6 +300,7 @@ fn recognize_regions(engine: &OAROCR, image: &image::RgbaImage) -> Result<OcrRes
     Ok(OcrResult {
         request_id: String::new(), // 外层在识别完成后统一填入本次任务编号。
         provider: "local-ppocr".into(),
+        selected_engine: None,
         image_width: image.width(),
         image_height: image.height(),
         full_text: lines

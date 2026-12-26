@@ -348,6 +348,7 @@ mod platform {
         Ok(OcrResult {
             request_id: format!("ocr-{op}"),
             provider: "wechat-ocr".into(),
+            selected_engine: None,
             image_width: image.width(),
             image_height: image.height(),
             full_text: lines

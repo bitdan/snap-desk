@@ -16,7 +16,7 @@ use snap_core::recognition;
 // 底栏高度同时用于计算原图栏尺寸，缩放和平移使用相同的坐标。
 const OCR_FOOTER_STACK_WIDTH: f32 = 680.0;
 const OCR_FOOTER_HEIGHT: f32 = 52.0;
-const OCR_FOOTER_STACKED_HEIGHT: f32 = 76.0;
+const OCR_FOOTER_STACKED_HEIGHT: f32 = 92.0;
 
 mod icons {
     macro_rules! icon {
@@ -806,23 +806,36 @@ impl Render for Panel {
                     .into_any_element();
                 let text = self.draft.read(cx).value().to_string();
                 let filled = !text.trim().is_empty() && self.busy.is_none();
+                let engine = self.ocr.as_ref().filter(|_| self.busy.is_none()).map(|result| {
+                    use recognition::ocr::APPLE_VISION_ENGINE;
+
+                    let actual = match result.provider.as_str() {
+                        APPLE_VISION_ENGINE => "Apple Vision",
+                        "windows-media" => "Windows.Media.Ocr",
+                        provider => provider,
+                    };
+                    match result.selected_engine {
+                        Some(APPLE_VISION_ENGINE) => format!("{} ({actual})", self.t("macOS 系统 OCR")),
+                        Some("windows-media") => format!("{} ({actual})", self.t("Windows 系统 OCR")),
+                        _ => actual.to_owned(),
+                    }
+                });
                 let status = div()
                     .min_w_0()
+                    .flex()
+                    .flex_col()
                     .text_xs()
                     .text_color(rgb(c.muted))
                     .child(message(self).unwrap_or_else(|| {
                         let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
                         let chars = text.chars().filter(|c| !c.is_whitespace()).count();
-                        let mut stats = self
+                        let stats = self
                             .t("{0} 行 · {1} 字")
                             .replace("{0}", &lines.to_string())
                             .replace("{1}", &chars.to_string());
-                        if let Some(result) = &self.ocr {
-                            stats.push_str(" · ");
-                            stats.push_str(&result.provider);
-                        }
-                        div().child(stats).into_any_element()
-                    }));
+                        div().truncate().child(stats).into_any_element()
+                    }))
+                    .children(engine.map(|label| div().truncate().child(label)));
                 let actions = div()
                     .flex()
                     .flex_none()
