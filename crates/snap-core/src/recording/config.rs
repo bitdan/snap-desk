@@ -278,8 +278,7 @@ impl RecorderCapabilities {
             } else {
                 vec![]
             },
-            // macOS 的录制器固定包含光标，不能按设置关闭，因此不提供该选项。
-            capture_cursor: available && !cfg!(target_os = "macos"),
+            capture_cursor: available,
             // MP4 提供声音选项；实际 AAC 编码与声音设备（WASAPI / ScreenCaptureKit、麦克风授权）
             // 在 start_recording 准备时校验；Linux 为 PulseAudio / PipeWire 与 GStreamer AAC 插件。
             system_audio: audio_supported,
@@ -307,7 +306,7 @@ mod tests {
                 "reason": null,
                 "sources": ["primaryMonitor", "selectedMonitor", "selectedWindow"],
                 "frameRates": [10, 20, 30, 60],
-                "captureCursor": !cfg!(target_os = "macos"),
+                "captureCursor": true,
                 "systemAudio": cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")),
                 "microphone": cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")),
                 "formats": ["mp4", "gif"],
