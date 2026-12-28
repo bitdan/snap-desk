@@ -240,6 +240,7 @@ fn recording_pipeline_publishes_video_without_ui_shell() {
     config.source = CaptureSource::SelectedMonitor;
     config.fps = 30;
     config.polish = true;
+    config.capture_cursor = false;
     #[cfg(windows)]
     let _dpi = crate::capture::PhysicalDpi::enter().unwrap();
     let monitor = xcap::Monitor::all()
@@ -248,7 +249,7 @@ fn recording_pipeline_publishes_video_without_ui_shell() {
         .find(|m| m.is_primary().unwrap_or(false))
         .unwrap();
     let (x, y) = (monitor.x().unwrap(), monitor.y().unwrap());
-    let size = (monitor.width().unwrap(), monitor.height().unwrap());
+    let size = capture::source_dimensions(capture::NativeSource::Monitor { x, y }).unwrap();
     capture::supported().unwrap();
     let (kind, encoding, fallback) = encoder::probe(
         root.path(), 320, 240, 30, config.target_bitrate(), config.target_quality(), config.encoding, config.format, false,

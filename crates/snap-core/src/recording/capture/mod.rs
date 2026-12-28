@@ -1,5 +1,5 @@
-//! 平台采集边界：Windows 使用 WGC，macOS 显示器使用 AVCaptureScreenInput（经 xcap）、
-//! 单窗口使用 ScreenCaptureKit；Linux X11 没有系统录屏接口，按帧率经 MIT-SHM 抓取根窗口；
+//! 平台采集边界：Windows 使用 WGC，macOS 带光标的显示器录制使用 xcap，
+//! 无光标录制和单窗口录制使用 ScreenCaptureKit；Linux X11 没有系统录屏接口，按帧率经 MIT-SHM 抓取根窗口；
 //! 其他平台明确拒绝。
 use super::{config::RecorderConfig, frame::VideoFrame};
 

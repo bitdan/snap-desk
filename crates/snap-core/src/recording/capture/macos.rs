@@ -1,16 +1,12 @@
-//! macOS 录制来源：显示器复用 xcap 的 AVCaptureScreenInput 录制器取整屏帧再裁剪为选区；
-//! 单窗口使用 ScreenCaptureKit（见 `macos_window.rs`）。
-//!
-//! 坐标约定与截图一致：`NativeSource::Monitor` 的 x/y 与选区都是“点坐标 × 该屏缩放”的物理像素。
-//! xcap 每帧给出整屏 RGBA；这里只复制选区并转回 BGRA，交给与 Windows 共用的合成与编码流水线。
-//! xcap 录制器固定包含光标，因此能力中不提供关闭光标的选项。
+//! macOS 显示器录制：xcap 固定叠加光标和点击效果，关闭光标时改用 ScreenCaptureKit。
+//! 两条路径都按整屏物理像素裁剪选区，与录后编辑的光标轨迹坐标一致。
 use super::{
     super::frame::{BgraImage, FramePool},
     CaptureBackend, NativeSource, RecorderConfig, VideoFrame,
 };
 use crate::capture::Rect;
-#[path = "macos_window.rs"]
-mod window;
+#[path = "macos_stream.rs"]
+mod stream;
 
 use std::{
     sync::{mpsc::Receiver, Arc, Mutex},
@@ -43,7 +39,7 @@ pub fn source_dimensions(source: NativeSource) -> Result<(u32, u32), String> {
             ))
         }
         NativeSource::Window { id, pid } => {
-            let geometry = window::geometry(id, pid)?;
+            let geometry = stream::geometry(id, pid)?;
             Ok((geometry.width, geometry.height))
         }
     }
@@ -74,10 +70,10 @@ pub fn prepare(
 ) -> Result<Box<dyn CaptureBackend>, String> {
     supported()?;
     Ok(match source {
-        NativeSource::Monitor { .. } => Box::new(Capture::new(config, size, source, pool)?),
-        NativeSource::Window { id, pid } => {
-            Box::new(window::WindowCapture::new(config, size, id, pid, pool)?)
+        NativeSource::Monitor { .. } if config.capture_cursor => {
+            Box::new(Capture::new(config, size, source, pool)?)
         }
+        _ => Box::new(stream::StreamCapture::new(config, size, source, pool)?),
     })
 }
 
