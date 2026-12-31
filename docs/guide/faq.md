@@ -1,7 +1,7 @@
 ---
 title: 常见问题
 permalink: /guide/faq/
-description: Snap Desk 常见问题：快捷键无效、macOS 截图黑屏与权限、离线识别翻译、费用、Linux Wayland 限制，以及如何反馈问题。
+description: Snap Desk 常见问题：快捷键无效、macOS 截图黑屏与权限、识别与翻译的联网要求、费用、Linux Wayland 限制，以及如何反馈问题。
 lead: 遇到问题先看看这里。没有找到答案，欢迎到 GitHub 提交 Issue。
 ---
 
@@ -55,9 +55,9 @@ tccutil reset All io.snapdesk.app
 
 见[剪贴板历史的常见问题](../clipboard/#faq)。
 
-## 识别和翻译可以离线用吗？ {#offline}
+## 识别和翻译需要联网吗？ {#offline}
 
-文字识别可以：PaddleOCR、Windows OCR、Apple Vision 和实验性的 WeChat OCR 四种离线引擎，其中 PaddleOCR 和 WeChat OCR 目前仅 Windows 可用。翻译使用在线服务，想不联网可以接入本机运行的 Ollama 等兼容服务。详见[文字识别](../ocr/#engines)和[翻译](../translate/#services)。
+取决于你分别选择的[识别引擎](../ocr/#engines)和[翻译服务](../translate/#services)。Windows 系统 OCR 需要对应的语言包，macOS 可使用 Apple Vision。系统识别在本机完成，后续选择在线翻译仍会发送文字。翻译也可以接入你自行运行的 Ollama 等本机服务。
 
 ## 在线识别、翻译或更新连不上网络？ {#proxy}
 

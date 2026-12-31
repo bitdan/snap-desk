@@ -27,11 +27,11 @@ Before using an online feature, check your recognition and translation settings 
 
 Providers may also receive the model name, authentication details and network information such as your IP address. Their privacy policies and your account settings govern how they log, use and retain requests. Deleting local history cannot recall content already sent. Contact the provider to request deletion of remote data.
 
-To keep content on your device, choose offline OCR and a local translation engine, and check that the local service does not forward requests. Obtain any necessary permission before processing other people's information.
+To keep content on your device, verify that both recognition and translation run locally and that neither service forwards requests. If unsure, avoid processing sensitive content with these features. Obtain any necessary permission before processing other people's information.
 
 ## Updates and resource downloads
 
-Scheduled and manual update checks and downloads of the app, offline engines or models connect to GitHub Pages, GitHub Releases or the relevant resource host. The host can see your IP address, request time and requested resource. These requests do not require screenshots, recordings or clipboard content. You can adjust the update check interval in settings.
+Scheduled and manual update checks and downloads of the app, components or models connect to GitHub Pages, GitHub Releases or the relevant resource host. The host can see your IP address, request time and requested resource. These requests do not require screenshots, recordings or clipboard content. You can adjust the update check interval in settings.
 
 ## API keys and data security
 

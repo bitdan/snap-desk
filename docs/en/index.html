@@ -61,7 +61,7 @@
         <article class="exhibit"><div class="art-frame">{% include art/scroll.svg %}</div><h3>Scrolling capture</h3><p>Stitch vertical or horizontal content as you scroll, even continuously, with a live preview; blank ends are cropped automatically before export.</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/pin.svg %}</div><h3>Pin to desktop</h3><p>Keep screenshots, images, or clipboard content on top of your desktop; adjust opacity, zoom, or annotations. Picture in Picture shows a window or screen region live.</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/record.svg %}</div><h3>Screen recording</h3><p>Record a region, window, or screen to MP4 / GIF with pause/resume, live annotations, and system and microphone audio. Afterwards, add click zoom, a redrawn cursor, backgrounds, and input effects in the editor before exporting.</p></article>
-        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>OCR &amp; translation</h3><p>Choose offline OCR engines such as PaddleOCR, Windows OCR, or Apple Vision, or configure optional online recognition and translation APIs. Screenshot translation draws the result over the original text.</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>OCR &amp; translation</h3><p>Select an area of your screen to extract text, then copy or translate it. You can also display translations directly over the original text in a screenshot.</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/clipboard.svg %}</div><h3>Clipboard history</h3><p>Find text, images, and file paths with categories, search, favorites, preview, and export options.</p></article>
       </div>
     </section>
@@ -103,7 +103,7 @@
           <tbody>
             <tr><th scope="row">Capture &amp; annotate</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes">✓<small>Single display on Wayland</small></td></tr>
             <tr><th scope="row">Pin to desktop</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td></tr>
-            <tr><th scope="row">OCR &amp; translation</th><td class="yes" aria-label="Supported">✓</td><td class="yes">✓<small>Offline OCR via Apple Vision</small></td><td class="yes" aria-label="Supported">✓</td></tr>
+            <tr><th scope="row">OCR &amp; translation</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td></tr>
             <tr><th scope="row">Scrolling capture</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes">✓<small>X11</small></td></tr>
             <tr><th scope="row">Screen recording</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes">✓<small>ScreenCast portal on Wayland</small></td></tr>
             <tr><th scope="row">Clipboard history</th><td class="yes" aria-label="Supported">✓</td><td class="yes" aria-label="Supported">✓</td><td class="yes">✓<small>Through Xwayland on Wayland</small></td></tr>
@@ -111,7 +111,7 @@
           </tbody>
         </table>
       </div>
-      <p class="fineprint">Online OCR and image translation may send images to your selected provider. Online text translation sends text. See the <a href="{{ '/en/privacy/' | relative_url }}">Privacy Policy</a>. Pricing and quotas are determined by the provider. Offline OCR and translation engines are installed in the app as needed. See GitHub Releases for the current version.</p>
+      <p class="fineprint">Online OCR sends images to your selected provider. Online translation sends your text or image to the translation provider. Providers set their own prices and quotas. See the <a href="{{ '/en/privacy/' | relative_url }}">Privacy Policy</a>.</p>
     </section>
 
     <section class="container closing">
