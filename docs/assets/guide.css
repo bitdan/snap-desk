@@ -108,3 +108,5 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border: 1px sol
   .pager { flex-direction: column; }
   .pager-link { max-width: none; }
 }
+.privacy { max-width: 760px; padding-block: clamp(36px, 6vw, 72px) 88px; }
+.privacy h2 { margin-top: 40px; }
