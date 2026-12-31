@@ -176,7 +176,6 @@ footer { margin-top: 112px; background: var(--bg-alt); border-top: 1px solid var
 }
 @media (max-width: 600px) {
   .container { width: min(100% - 32px, 1120px); }
-  .bar nav { gap: 16px; }
   .bar nav .wide { display: none; }
   .lead, .plaque p { font-size: 17px; }
   .exhibits { grid-template-columns: 1fr; gap: 14px; }
@@ -187,6 +186,9 @@ footer { margin-top: 112px; background: var(--bg-alt); border-top: 1px solid var
   .matrix tbody th { font-size: 14px; }
   .closing { padding: 52px 18px; border-radius: 22px; }
   main > section + section { margin-top: 80px; }
+}
+@media (max-width: 700px) {
+  .bar nav { gap: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
