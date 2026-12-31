@@ -39,12 +39,22 @@ test('WinGet 清单包含三个文件且哈希为大写', () => {
   assert.match(files[`${WINGET_ID}.installer.yaml`], new RegExp(`InstallerSha256: ${hashes.setup.toUpperCase()}`))
 })
 
-test('WinGet 清单以对应类型的 schema 注释开头', () => {
+test('WinGet 三份清单使用对应类型的 1.28.0 schema 和相同的 ManifestVersion', () => {
   const files = wingetManifests('1.2.3', hashes)
-  const header = (type) => new RegExp(`^# yaml-language-server: \\$schema=https://aka\\.ms/winget-manifest\\.${type}\\.1\\.9\\.0\\.schema\\.json\\n`)
+  const header = (type) => new RegExp(`^# yaml-language-server: \\$schema=https://aka\\.ms/winget-manifest\\.${type}\\.1\\.28\\.0\\.schema\\.json\\n`)
+  for (const manifest of Object.values(files)) {
+    assert.match(manifest, /^ManifestVersion: 1\.28\.0$/m)
+  }
   assert.match(files[`${WINGET_ID}.yaml`], header('version'))
   assert.match(files[`${WINGET_ID}.installer.yaml`], header('installer'))
   assert.match(files[`${WINGET_ID}.locale.en-US.yaml`], header('defaultLocale'))
+})
+
+test('WinGet 仅在默认语言清单中提供英文隐私政策链接', () => {
+  const files = wingetManifests('1.2.3', hashes)
+  assert.match(files[`${WINGET_ID}.locale.en-US.yaml`], /^PrivacyUrl: https:\/\/bitdan\.github\.io\/snap-desk\/en\/privacy\/$/m)
+  assert.doesNotMatch(files[`${WINGET_ID}.yaml`], /^PrivacyUrl:/m)
+  assert.doesNotMatch(files[`${WINGET_ID}.installer.yaml`], /^PrivacyUrl:/m)
 })
 
 test('AUR PKGBUILD 与 .SRCINFO 版本和哈希一致', () => {
