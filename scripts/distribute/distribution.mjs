@@ -17,7 +17,7 @@ import { RELEASE_ASSETS } from '../build/release-assets.mjs'
 
 export const REPOSITORY = 'bitdan/snap-desk'
 export const WINGET_ID = 'bitdan.SnapDesk'
-const WINGET_MANIFEST_VERSION = '1.9.0'
+const WINGET_MANIFEST_VERSION = '1.28.0'
 const HOMEPAGE = `https://github.com/${REPOSITORY}`
 const DESCRIPTION = 'Screenshot, pin, OCR and translation tool'
 
@@ -131,6 +131,7 @@ ${tail}`,
     [`${WINGET_ID}.locale.en-US.yaml`]: `${schema('defaultLocale')}${head}PackageLocale: en-US
 Publisher: bitdan
 PublisherUrl: https://github.com/bitdan
+PrivacyUrl: https://bitdan.github.io/snap-desk/en/privacy/
 PackageName: Snap Desk
 PackageUrl: ${HOMEPAGE}
 License: GPL-3.0-only
