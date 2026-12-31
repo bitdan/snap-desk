@@ -62,7 +62,7 @@
         <article class="exhibit"><div class="art-frame">{% include art/scroll.svg %}</div><h3>滚动截图</h3><p>纵向或横向连续滚动，自动拼接与实时预览，完成后自动裁掉两端空白，导出长图。</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/pin.svg %}</div><h3>桌面贴图</h3><p>将截图、图片或剪贴板内容固定在桌面，支持置顶、透明度、缩放与继续标注；画中画实时显示一个窗口或一块屏幕区域。</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/record.svg %}</div><h3>录屏</h3><p>录制区域、窗口或显示器为 MP4 / GIF，支持暂停恢复、实时标注与系统音频及麦克风；录完在编辑窗口加上点击缩放、光标、背景圆角和键鼠特效再导出。</p></article>
-        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>识别与翻译</h3><p>可选择 PaddleOCR、Windows OCR、Apple Vision 等离线引擎，或自行配置在线识别及翻译 API；截图翻译把译文直接画回原文位置。</p></article>
+        <article class="exhibit"><div class="art-frame">{% include art/ocr.svg %}</div><h3>识别与翻译</h3><p>框选屏幕上的文字，识别后即可复制或翻译。截图翻译可将译文直接显示在原文位置。</p></article>
         <article class="exhibit"><div class="art-frame">{% include art/clipboard.svg %}</div><h3>剪贴板历史</h3><p>保存文本、图片与文件路径历史，提供分类、搜索、收藏、预览与导出。</p></article>
       </div>
     </section>
@@ -104,7 +104,7 @@
           <tbody>
             <tr><th scope="row">截图与标注</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes">✓<small>Wayland 仅单屏</small></td></tr>
             <tr><th scope="row">桌面贴图</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td></tr>
-            <tr><th scope="row">识别与翻译</th><td class="yes" aria-label="支持">✓</td><td class="yes">✓<small>离线识别用 Apple Vision</small></td><td class="yes" aria-label="支持">✓</td></tr>
+            <tr><th scope="row">识别与翻译</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td></tr>
             <tr><th scope="row">滚动截图</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes">✓<small>X11</small></td></tr>
             <tr><th scope="row">录屏</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes">✓<small>Wayland 经屏幕共享门户</small></td></tr>
             <tr><th scope="row">剪贴板历史</th><td class="yes" aria-label="支持">✓</td><td class="yes" aria-label="支持">✓</td><td class="yes">✓<small>Wayland 经 Xwayland</small></td></tr>
@@ -112,7 +112,7 @@
           </tbody>
         </table>
       </div>
-      <p class="fineprint">在线 OCR 和图片翻译可向所选服务发送图片，在线文本翻译会发送文字。<a href="{{ '/privacy/' | relative_url }}">查看隐私政策</a>。费用及额度由对应服务商决定。离线 OCR 或翻译引擎需要在应用内按需安装相关资源。当前发布版本以 GitHub Releases 为准。</p>
+      <p class="fineprint">在线 OCR 会将图片发送给所选服务商，在线翻译会发送待翻译的文字或图片。费用和额度由服务商决定。<a href="{{ '/privacy/' | relative_url }}">查看隐私政策</a>。</p>
     </section>
 
     <section class="container closing">
