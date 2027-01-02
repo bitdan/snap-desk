@@ -203,13 +203,19 @@ scoop bucket add snap-desk https://github.com/bitdan/homebrew-snap-desk
 scoop install snap-desk/snap-desk
 ```
 
+**Windows x64 · WinGet**
+
+```powershell
+winget install --id bitdan.SnapDesk
+```
+
 **macOS Apple 芯片 · Homebrew**
 
 ```sh
 brew install --cask bitdan/snap-desk/snap-desk
 ```
 
-WinGet [正在审核](https://github.com/microsoft/winget-pkgs/pull/488147)，AUR 暂未上架。
+AUR 暂未上架。
 
 <details>
 <summary><strong>macOS 与 Linux 说明</strong></summary>
